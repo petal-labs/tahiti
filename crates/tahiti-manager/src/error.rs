@@ -1,0 +1,107 @@
+use std::{error::Error, fmt};
+
+use tahiti_protocol::{ErrorCode, ErrorEnvelope, ProtocolVersion};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ManagerErrorCode {
+    InvalidRequest,
+    Conflict,
+    NotFound,
+    StaleLease,
+    InvalidTransition,
+    Persistence,
+    Internal,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ManagerError {
+    code: ManagerErrorCode,
+    envelope: ErrorEnvelope,
+}
+
+impl ManagerError {
+    pub(crate) fn invalid_request() -> Self {
+        Self::new(
+            ManagerErrorCode::InvalidRequest,
+            ErrorCode::InvalidRequest,
+            "manager request is invalid",
+        )
+    }
+
+    pub(crate) fn conflict() -> Self {
+        Self::new(
+            ManagerErrorCode::Conflict,
+            ErrorCode::InvalidRequest,
+            "sandbox already has an active lease",
+        )
+    }
+
+    pub(crate) fn not_found() -> Self {
+        Self::new(
+            ManagerErrorCode::NotFound,
+            ErrorCode::Forbidden,
+            "lease is unavailable",
+        )
+    }
+
+    pub(crate) fn stale_lease() -> Self {
+        Self::new(
+            ManagerErrorCode::StaleLease,
+            ErrorCode::Forbidden,
+            "lease is no longer active",
+        )
+    }
+
+    pub(crate) fn invalid_transition() -> Self {
+        Self::new(
+            ManagerErrorCode::InvalidTransition,
+            ErrorCode::InvalidRequest,
+            "sandbox state transition is invalid",
+        )
+    }
+
+    pub(crate) fn persistence() -> Self {
+        Self::new(
+            ManagerErrorCode::Persistence,
+            ErrorCode::Internal,
+            "manager state is unavailable",
+        )
+    }
+
+    pub(crate) fn internal() -> Self {
+        Self::new(
+            ManagerErrorCode::Internal,
+            ErrorCode::Internal,
+            "manager operation failed",
+        )
+    }
+
+    fn new(code: ManagerErrorCode, protocol_code: ErrorCode, message: &str) -> Self {
+        Self {
+            code,
+            envelope: ErrorEnvelope {
+                version: ProtocolVersion::current(),
+                code: protocol_code,
+                message: message.to_owned(),
+            },
+        }
+    }
+
+    #[must_use]
+    pub const fn code(&self) -> ManagerErrorCode {
+        self.code
+    }
+
+    #[must_use]
+    pub const fn envelope(&self) -> &ErrorEnvelope {
+        &self.envelope
+    }
+}
+
+impl fmt::Display for ManagerError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.envelope.message)
+    }
+}
+
+impl Error for ManagerError {}
