@@ -1,5 +1,6 @@
 use std::{collections::BTreeMap, sync::Mutex};
 
+use tahiti_auth::AuthorizationContext;
 use tahiti_protocol::{SandboxSpec, SandboxState, SandboxStatus, Validate, negotiate};
 
 use crate::{
@@ -8,8 +9,26 @@ use crate::{
 
 #[derive(Clone)]
 struct Record {
+    owner: Owner,
     spec: SandboxSpec,
     status: SandboxStatus,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+struct Owner {
+    tenant: String,
+    workspace: String,
+    run: String,
+}
+
+impl From<&AuthorizationContext> for Owner {
+    fn from(context: &AuthorizationContext) -> Self {
+        Self {
+            tenant: context.tenant().to_owned(),
+            workspace: context.workspace().to_owned(),
+            run: context.run().to_owned(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -32,7 +51,12 @@ impl FakeSandboxDriver {
         Box::pin(async move { self.transition_now(target, state, cancellation) })
     }
 
-    fn create_now(&self, spec: &SandboxSpec, cancellation: &CancellationToken) -> DriverResult {
+    fn create_now(
+        &self,
+        authorization: &AuthorizationContext,
+        spec: &SandboxSpec,
+        cancellation: &CancellationToken,
+    ) -> DriverResult {
         check_cancelled(cancellation)?;
         spec.validate()
             .map_err(|_error| DriverError::invalid_request())?;
@@ -42,7 +66,9 @@ impl FakeSandboxDriver {
             .lock()
             .map_err(|_error| DriverError::internal())?;
         if let Some(record) = records.get(&spec.sandbox_id) {
-            return if record.spec == *spec {
+            return if record.owner != Owner::from(authorization) {
+                Err(DriverError::not_found())
+            } else if record.spec == *spec {
                 Ok(record.status.clone())
             } else {
                 Err(DriverError::conflict())
@@ -57,6 +83,7 @@ impl FakeSandboxDriver {
         records.insert(
             spec.sandbox_id.clone(),
             Record {
+                owner: Owner::from(authorization),
                 spec: spec.clone(),
                 status: status.clone(),
             },
@@ -64,7 +91,12 @@ impl FakeSandboxDriver {
         Ok(status)
     }
 
-    fn status_now(&self, target: &SandboxTarget, cancellation: &CancellationToken) -> DriverResult {
+    fn status_now(
+        &self,
+        authorization: &AuthorizationContext,
+        target: &SandboxTarget,
+        cancellation: &CancellationToken,
+    ) -> DriverResult {
         check_cancelled(cancellation)?;
         let records = self
             .records
@@ -72,12 +104,14 @@ impl FakeSandboxDriver {
             .map_err(|_error| DriverError::internal())?;
         records
             .get(target.sandbox_id())
+            .filter(|record| record.owner == Owner::from(authorization))
             .map(|record| with_version(&record.status, target.version()))
             .ok_or_else(DriverError::not_found)
     }
 
     fn destroy_now(
         &self,
+        authorization: &AuthorizationContext,
         target: &SandboxTarget,
         cancellation: &CancellationToken,
     ) -> DriverResult {
@@ -88,6 +122,7 @@ impl FakeSandboxDriver {
             .map_err(|_error| DriverError::internal())?;
         let record = records
             .get_mut(target.sandbox_id())
+            .filter(|record| record.owner == Owner::from(authorization))
             .ok_or_else(DriverError::not_found)?;
         check_cancelled(cancellation)?;
         record.status.state = SandboxState::Stopped;
@@ -120,26 +155,29 @@ impl FakeSandboxDriver {
 impl SandboxDriver for FakeSandboxDriver {
     fn create<'a>(
         &'a self,
+        authorization: &'a AuthorizationContext,
         spec: &'a SandboxSpec,
         cancellation: &'a CancellationToken,
     ) -> DriverFuture<'a> {
-        Box::pin(async move { self.create_now(spec, cancellation) })
+        Box::pin(async move { self.create_now(authorization, spec, cancellation) })
     }
 
     fn status<'a>(
         &'a self,
+        authorization: &'a AuthorizationContext,
         target: &'a SandboxTarget,
         cancellation: &'a CancellationToken,
     ) -> DriverFuture<'a> {
-        Box::pin(async move { self.status_now(target, cancellation) })
+        Box::pin(async move { self.status_now(authorization, target, cancellation) })
     }
 
     fn destroy<'a>(
         &'a self,
+        authorization: &'a AuthorizationContext,
         target: &'a SandboxTarget,
         cancellation: &'a CancellationToken,
     ) -> DriverFuture<'a> {
-        Box::pin(async move { self.destroy_now(target, cancellation) })
+        Box::pin(async move { self.destroy_now(authorization, target, cancellation) })
     }
 }
 

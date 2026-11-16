@@ -18,6 +18,9 @@ boundary. Cached output must never replace a required verification command.
 - Allow packages only from crates.io by default. Deny unknown registries, Git
   sources, wildcard dependencies, known advisories, and yanked packages.
 - Use a reviewed license allowlist in `deny.toml`. Changes to it require review.
+  The Kubernetes client graph additionally permits Apache-2.0 with LLVM
+  exception for build tooling and CDLA-Permissive-2.0 for public root
+  certificate data; neither permits a copyleft dependency to enter the graph.
 - Fetch locked dependencies before running cargo-deny offline against the
   pinned advisory database.
 - Forbid unsafe Rust through both the workspace lint and a CI-wide

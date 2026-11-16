@@ -75,6 +75,12 @@ impl IdentityBinding {
         })
     }
 
+    /// Borrows the validated authorization context carried by this binding.
+    #[must_use]
+    pub const fn context(&self) -> &AuthorizationContext {
+        &self.context
+    }
+
     pub(crate) fn into_context(self) -> AuthorizationContext {
         self.context
     }

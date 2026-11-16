@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
@@ -9,6 +10,8 @@ struct FixtureDir {
     path: PathBuf,
 }
 
+static FIXTURE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
 impl FixtureDir {
     fn new() -> Self {
         let nonce = SystemTime::now()
@@ -16,8 +19,9 @@ impl FixtureDir {
             .expect("clock should follow the Unix epoch")
             .as_nanos();
         let path = std::env::temp_dir().join(format!(
-            "tahiti-threat-harness-{}-{nonce}",
-            std::process::id()
+            "tahiti-threat-harness-{}-{nonce}-{}",
+            std::process::id(),
+            FIXTURE_SEQUENCE.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir(&path).expect("fixture directory should be created");
         Self { path }

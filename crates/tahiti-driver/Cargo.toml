@@ -8,6 +8,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+tahiti-auth = { version = "0.1.0", path = "../tahiti-auth" }
 tahiti-protocol = { version = "0.1.0", path = "../tahiti-protocol" }
 
 [lints]

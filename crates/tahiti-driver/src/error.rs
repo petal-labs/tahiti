@@ -20,7 +20,8 @@ pub struct DriverError {
 }
 
 impl DriverError {
-    pub(crate) fn invalid_request() -> Self {
+    #[must_use]
+    pub fn invalid_request() -> Self {
         Self::new(
             DriverErrorCode::InvalidRequest,
             ErrorCode::InvalidRequest,
@@ -28,7 +29,8 @@ impl DriverError {
         )
     }
 
-    pub(crate) fn unknown_driver() -> Self {
+    #[must_use]
+    pub fn unknown_driver() -> Self {
         Self::new(
             DriverErrorCode::UnknownDriver,
             ErrorCode::Configuration,
@@ -36,7 +38,8 @@ impl DriverError {
         )
     }
 
-    pub(crate) fn cancelled() -> Self {
+    #[must_use]
+    pub fn cancelled() -> Self {
         Self::new(
             DriverErrorCode::Cancelled,
             ErrorCode::InvalidRequest,
@@ -44,7 +47,8 @@ impl DriverError {
         )
     }
 
-    pub(crate) fn conflict() -> Self {
+    #[must_use]
+    pub fn conflict() -> Self {
         Self::new(
             DriverErrorCode::Conflict,
             ErrorCode::InvalidRequest,
@@ -52,7 +56,8 @@ impl DriverError {
         )
     }
 
-    pub(crate) fn not_found() -> Self {
+    #[must_use]
+    pub fn not_found() -> Self {
         Self::new(
             DriverErrorCode::NotFound,
             ErrorCode::InvalidRequest,
@@ -60,7 +65,8 @@ impl DriverError {
         )
     }
 
-    pub(crate) fn invalid_transition() -> Self {
+    #[must_use]
+    pub fn invalid_transition() -> Self {
         Self::new(
             DriverErrorCode::InvalidTransition,
             ErrorCode::InvalidRequest,
@@ -68,7 +74,8 @@ impl DriverError {
         )
     }
 
-    pub(crate) fn internal() -> Self {
+    #[must_use]
+    pub fn internal() -> Self {
         Self::new(
             DriverErrorCode::Internal,
             ErrorCode::Internal,
