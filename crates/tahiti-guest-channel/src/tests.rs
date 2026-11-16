@@ -21,8 +21,9 @@ use tokio::{
 use tokio_rustls::TlsConnector;
 
 use crate::{
-    GuestBundle, GuestChannelErrorCode, GuestCredentialIssuer, GuestServer, IssuedCredentials,
-    MAX_REQUEST_FRAME_BYTES, ManagerCredential, clock::ClockTimeProvider, crypto_provider,
+    ExecConfig, GuestBundle, GuestChannelErrorCode, GuestCredentialIssuer, GuestServer,
+    IssuedCredentials, MAX_REQUEST_FRAME_BYTES, ManagerCredential, clock::ClockTimeProvider,
+    crypto_provider,
 };
 
 const NOW_MS: u64 = 1_800_000_000_000;
@@ -78,10 +79,25 @@ impl Fixture {
     }
 
     async fn guest_with_workspace(&self, bundle: &GuestBundle, workspace: &Path) -> SocketAddr {
-        let server = GuestServer::with_workspace(bundle, workspace, self.clock.clone())
-            .expect("guest server");
+        let config = ExecConfig::new(workspace, &shim_path()).expect("exec config");
+        let server =
+            GuestServer::with_exec(bundle, config, self.clock.clone()).expect("guest server");
         serve(server).await
     }
+}
+
+/// The `tahiti-guest` binary doubles as the exec shim. Unit tests cannot use
+/// `CARGO_BIN_EXE_*`, so search the test executable's ancestors for it; this
+/// works for both Cargo build-directory layouts. Building with `--all-targets`
+/// (as CI does) produces the binary.
+fn shim_path() -> PathBuf {
+    let executable = std::env::current_exe().expect("test executable");
+    executable
+        .ancestors()
+        .skip(1)
+        .map(|directory| directory.join("tahiti-guest"))
+        .find(|candidate| candidate.is_file())
+        .expect("build the tahiti-guest binary (cargo test --all-targets) before unit tests")
 }
 
 async fn serve(server: GuestServer) -> SocketAddr {
@@ -526,5 +542,34 @@ async fn guest_drops_structurally_invalid_exec_frames() {
             response.is_empty(),
             "structurally invalid exec must not run"
         );
+    }
+}
+
+#[tokio::test]
+async fn guest_cancels_on_cancel_frame_or_any_further_input() {
+    let fixture = Fixture::new();
+    let target = fixture.lease("lease-1", "sandbox-1");
+    let (bundle, credential) = fixture.issue(&target).into_parts();
+    let workspace = TempWorkspace::new("cancel");
+    let address = fixture.guest_with_workspace(&bundle, &workspace.path).await;
+    let mut sleeper = valid_exec();
+    sleeper["argv"] = serde_json::json!(["/bin/sleep", "30"]);
+
+    let cancel = format!("{{\"version\":{EXEC_VERSION},\"operation\":\"cancel\"}}\n");
+    for trailer in [cancel.as_bytes(), b"garbage\n".as_slice()] {
+        let mut frames = exec_frame(&sleeper);
+        frames.extend_from_slice(trailer);
+        let started = std::time::Instant::now();
+        let response = raw_exchange(
+            address,
+            bundle.binding_name(),
+            manager_identity(&credential),
+            &fixture.clock,
+            &frames,
+        )
+        .await;
+        assert_eq!(frame_kinds(&response), ["exit"]);
+        assert!(String::from_utf8_lossy(&response).contains("\"status\":\"cancelled\""));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 }

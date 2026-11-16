@@ -15,6 +15,8 @@ pub const MAX_REQUEST_FRAME_BYTES: usize = 65_536;
 pub(crate) enum GuestOperation {
     Health,
     Exec,
+    /// Sent after an exec request to stop it; never valid as a first frame.
+    Cancel,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -40,6 +42,14 @@ impl GuestRequest {
             version: ProtocolVersion::current(),
             operation: GuestOperation::Exec,
             exec: Some(request),
+        }
+    }
+
+    pub(crate) const fn cancel() -> Self {
+        Self {
+            version: ProtocolVersion::current(),
+            operation: GuestOperation::Cancel,
+            exec: None,
         }
     }
 }
@@ -93,6 +103,7 @@ enum TerminationStatus {
     Signaled,
     TimedOut,
     OutputLimitExceeded,
+    Cancelled,
 }
 
 /// One streamed exec event. Output data is base64 so frames stay line-delimited.
@@ -140,6 +151,7 @@ impl ExecFrame {
             ExecTermination::OutputLimitExceeded => {
                 (TerminationStatus::OutputLimitExceeded, None, None)
             }
+            ExecTermination::Cancelled => (TerminationStatus::Cancelled, None, None),
         };
         Self {
             status: Some(status),
@@ -187,6 +199,7 @@ impl ExecFrame {
                     (TerminationStatus::OutputLimitExceeded, None, None) => {
                         ExecTermination::OutputLimitExceeded
                     }
+                    (TerminationStatus::Cancelled, None, None) => ExecTermination::Cancelled,
                     _ => return None,
                 };
                 Some(ExecEvent::Exit(termination))
@@ -217,6 +230,7 @@ pub(crate) fn decode_request(frame: &[u8]) -> Option<(GuestRequest, ProtocolVers
     let well_formed = match request.operation {
         GuestOperation::Health => request.exec.is_none(),
         GuestOperation::Exec => request.exec.is_some(),
+        GuestOperation::Cancel => false,
     };
     if !well_formed {
         return None;

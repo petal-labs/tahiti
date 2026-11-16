@@ -6,13 +6,14 @@ use std::{
 
 use tahiti_protocol::{ExecRequest, ProtocolVersion, Validate};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    process::{Child, Command},
+    io::{AsyncBufRead, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    process::{Child, ChildStdin, Command},
 };
 
 use crate::{
     GuestChannelError,
-    wire::{ExecFrame, MAX_FRAME_BYTES, encode_frame},
+    shim::shim_args,
+    wire::{ExecFrame, MAX_FRAME_BYTES, MAX_REQUEST_FRAME_BYTES, encode_frame, read_frame},
 };
 
 /// Scope a request must declare before the channel executes it.
@@ -22,6 +23,8 @@ pub const MAX_OUTPUT_BYTES: usize = 1_048_576;
 
 const OUTPUT_CHUNK_BYTES: usize = 2_048;
 const CHILD_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
+/// Time the shim has to kill and reap the process tree after being stopped.
+const CONTAINMENT_GRACE: Duration = Duration::from_secs(2);
 
 /// Output stream that produced a chunk.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -37,6 +40,74 @@ pub enum ExecTermination {
     Signaled { signal: i32 },
     TimedOut,
     OutputLimitExceeded,
+    Cancelled,
+}
+
+/// In-guest limits applied to every command and its descendants. Runtime
+/// CPU, memory, and storage limits outside the guest remain authoritative.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ExecLimits {
+    /// `RLIMIT_NPROC` for the command (Linux): processes of the guest user.
+    pub max_processes: u64,
+    /// `RLIMIT_FSIZE` for the command: largest file it may write.
+    pub max_file_bytes: u64,
+}
+
+impl Default for ExecLimits {
+    fn default() -> Self {
+        Self {
+            max_processes: 512,
+            max_file_bytes: 1_073_741_824,
+        }
+    }
+}
+
+/// Guest exec configuration: canonical workspace, shim binary, and limits.
+#[derive(Clone, Debug)]
+pub struct ExecConfig {
+    workspace: PathBuf,
+    shim: PathBuf,
+    limits: ExecLimits,
+}
+
+impl ExecConfig {
+    /// Validates the workspace directory and the shim binary.
+    ///
+    /// The shim is the `tahiti-guest` binary itself; the helper passes its own
+    /// executable path.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidConfiguration` unless `workspace` canonicalizes to a
+    /// directory and `shim` to a regular file.
+    pub fn new(workspace: &Path, shim: &Path) -> Result<Self, GuestChannelError> {
+        let workspace = std::fs::canonicalize(workspace)
+            .ok()
+            .filter(|path| path.is_dir())
+            .ok_or_else(GuestChannelError::invalid_configuration)?;
+        let shim = std::fs::canonicalize(shim)
+            .ok()
+            .filter(|path| path.is_file())
+            .ok_or_else(GuestChannelError::invalid_configuration)?;
+        Ok(Self {
+            workspace,
+            shim,
+            limits: ExecLimits::default(),
+        })
+    }
+
+    /// Replaces the default limits.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidConfiguration` for a zero limit.
+    pub fn with_limits(mut self, limits: ExecLimits) -> Result<Self, GuestChannelError> {
+        if limits.max_processes == 0 || limits.max_file_bytes == 0 {
+            return Err(GuestChannelError::invalid_configuration());
+        }
+        self.limits = limits;
+        Ok(self)
+    }
 }
 
 /// Checks argv and protocol limits shared by manager and guest.
@@ -63,41 +134,69 @@ fn resolve_cwd(workspace: &Path, cwd: Option<&str>) -> Option<PathBuf> {
     (canonical.starts_with(workspace) && canonical.is_dir()).then_some(canonical)
 }
 
+/// The shim cannot report a spawn failure distinctly from an exit status, so
+/// a program that is not an executable regular file is rejected up front.
+fn is_executable(program: &str) -> bool {
+    std::fs::metadata(program).is_ok_and(|metadata| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+        }
+        #[cfg(not(unix))]
+        {
+            metadata.is_file()
+        }
+    })
+}
+
 /// Runs one request and streams its frames. Any refusal is a single
 /// `rejected` frame that does not say which check failed.
-pub(crate) async fn run<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    workspace: Option<&Path>,
+///
+/// Anything further read from the manager after the request, including a
+/// cancel frame, end of stream, or an error, cancels the command.
+pub(crate) async fn run<R, W>(
+    mut reader: R,
+    mut writer: W,
+    config: Option<&ExecConfig>,
     request: &ExecRequest,
     version: ProtocolVersion,
-) -> Option<()> {
-    let Some(mut child) = spawn(workspace, request) else {
-        write_frame(writer, &ExecFrame::rejected(version)).await?;
+    deadline: Duration,
+) -> Option<()>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let Some(mut child) = spawn(config, request) else {
+        write_frame(&mut writer, &ExecFrame::rejected(version)).await?;
         return writer.shutdown().await.ok();
     };
-    let timeout = Duration::from_millis(u64::from(request.timeout_ms));
-    let termination = stream_child(writer, &mut child, timeout, version).await?;
-    write_frame(writer, &ExecFrame::exit(version, termination)).await?;
+    let cancelled = async move {
+        let _ignored = read_frame(&mut reader, MAX_REQUEST_FRAME_BYTES).await;
+    };
+    let termination = stream_child(&mut writer, &mut child, deadline, cancelled, version).await?;
+    write_frame(&mut writer, &ExecFrame::exit(version, termination)).await?;
     writer.shutdown().await.ok()
 }
 
-fn spawn(workspace: Option<&Path>, request: &ExecRequest) -> Option<Child> {
-    let workspace = workspace?;
+fn spawn(config: Option<&ExecConfig>, request: &ExecRequest) -> Option<Child> {
+    let config = config?;
     validate_exec_request(request).ok()?;
-    if !has_exec_scope(request) {
+    if !has_exec_scope(request) || !is_executable(&request.argv[0]) {
         return None;
     }
-    let cwd = resolve_cwd(workspace, request.cwd.as_deref())?;
-    Command::new(&request.argv[0])
-        .args(&request.argv[1..])
+    let cwd = resolve_cwd(&config.workspace, request.cwd.as_deref())?;
+    // No `kill_on_drop`: dropping the session closes the shim's stdin, which
+    // makes the shim kill the whole tree. A SIGKILLed shim could not.
+    Command::new(&config.shim)
+        .args(shim_args(config.limits, &request.argv))
         .current_dir(cwd)
         .env_clear()
         .env("PATH", CHILD_PATH)
-        .env("HOME", workspace)
-        .stdin(Stdio::null())
+        .env("HOME", &config.workspace)
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
         .spawn()
         .ok()
 }
@@ -106,8 +205,10 @@ async fn stream_child<W: AsyncWrite + Unpin>(
     writer: &mut W,
     child: &mut Child,
     timeout: Duration,
+    cancelled: impl Future<Output = ()>,
     version: ProtocolVersion,
 ) -> Option<ExecTermination> {
+    let mut control = child.stdin.take();
     let mut stdout = child.stdout.take();
     let mut stderr = child.stderr.take();
     let mut stdout_buffer = vec![0_u8; OUTPUT_CHUNK_BYTES];
@@ -115,21 +216,26 @@ async fn stream_child<W: AsyncWrite + Unpin>(
     let mut remaining = MAX_OUTPUT_BYTES;
     let deadline = tokio::time::sleep(timeout);
     tokio::pin!(deadline);
+    tokio::pin!(cancelled);
 
     loop {
         if stdout.is_none() && stderr.is_none() {
-            return tokio::select! {
+            let termination = tokio::select! {
                 status = child.wait() => status.ok().map(termination),
-                () = &mut deadline => {
-                    stop(child).await;
-                    Some(ExecTermination::TimedOut)
-                }
+                () = &mut deadline => Some(ExecTermination::TimedOut),
+                () = &mut cancelled => Some(ExecTermination::Cancelled),
             };
+            stop(child, &mut control).await;
+            return termination;
         }
         let chunk = tokio::select! {
             () = &mut deadline => {
-                stop(child).await;
+                stop(child, &mut control).await;
                 return Some(ExecTermination::TimedOut);
+            }
+            () = &mut cancelled => {
+                stop(child, &mut control).await;
+                return Some(ExecTermination::Cancelled);
             }
             read = read_chunk(&mut stdout, &mut stdout_buffer), if stdout.is_some() => {
                 match read {
@@ -167,7 +273,7 @@ async fn stream_child<W: AsyncWrite + Unpin>(
             remaining -= allowed;
         }
         if allowed < length {
-            stop(child).await;
+            stop(child, &mut control).await;
             return Some(ExecTermination::OutputLimitExceeded);
         }
     }
@@ -180,9 +286,16 @@ async fn read_chunk<R: AsyncRead + Unpin>(
     pipe.as_mut()?.read(buffer).await.ok()
 }
 
-async fn stop(child: &mut Child) {
-    // Kills the direct child and reaps it; process-tree cleanup is TH-02.3.
-    let _reaped = child.kill().await;
+/// Closes the shim's control pipe so it kills the process tree, then waits
+/// for the shim; a shim that does not finish in time is killed directly.
+async fn stop(child: &mut Child, control: &mut Option<ChildStdin>) {
+    drop(control.take());
+    if tokio::time::timeout(CONTAINMENT_GRACE, child.wait())
+        .await
+        .is_err()
+    {
+        let _reaped = child.kill().await;
+    }
 }
 
 async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, frame: &ExecFrame) -> Option<()> {

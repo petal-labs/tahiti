@@ -5,7 +5,10 @@ use std::{
     time::Duration,
 };
 
-use tahiti_guest_channel::{GuestBundle, GuestChannelError, GuestServer, StartupEnvironment};
+use tahiti_guest_channel::{
+    ExecConfig, GuestBundle, GuestChannelError, GuestServer, SHIM_FLAG, StartupEnvironment,
+    exec_shim_main,
+};
 use tahiti_manager::SystemClock;
 use tokio::net::TcpListener;
 
@@ -39,7 +42,11 @@ impl From<GuestChannelError> for Failure {
 }
 
 fn main() -> ExitCode {
-    match run() {
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if args.first().is_some_and(|flag| flag == SHIM_FLAG) {
+        return exec_shim_main(&args);
+    }
+    match run(args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(failure) => {
             let _ignored = writeln!(std::io::stderr(), "tahiti-guest: {failure}");
@@ -51,16 +58,18 @@ fn main() -> ExitCode {
     }
 }
 
-fn run() -> Result<(), Failure> {
-    let (bundle_path, workspace, listen) = parse_args(std::env::args_os().skip(1))?;
+fn run(args: Vec<OsString>) -> Result<(), Failure> {
+    let (bundle_path, workspace, listen) = parse_args(args.into_iter())?;
     StartupEnvironment::current().verify_unprivileged()?;
     let bundle = GuestBundle::load(&bundle_path)?;
+    let shim = std::env::current_exe().map_err(|_error| Failure::Runtime)?;
+    let exec = ExecConfig::new(&workspace, &shim)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|_error| Failure::Runtime)?;
     runtime.block_on(async move {
-        let server = GuestServer::with_workspace(&bundle, &workspace, SystemClock)?;
+        let server = GuestServer::with_exec(&bundle, exec, SystemClock)?;
         let listener = TcpListener::bind(listen)
             .await
             .map_err(|_error| Failure::Listener)?;
