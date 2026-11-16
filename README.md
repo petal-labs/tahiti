@@ -9,6 +9,16 @@ later changes.
 Install [Rustup](https://rustup.rs/). Cargo automatically selects the pinned
 toolchain from `rust-toolchain.toml`.
 
+Install the pinned dependency-policy tool and advisory database:
+
+```sh
+cargo install cargo-deny --version 0.20.2 --locked
+git clone https://github.com/RustSec/advisory-db.git .advisory-db/advisory-db-3157b0e258782691
+git -C .advisory-db/advisory-db-3157b0e258782691 checkout 02e2517f457a359fc6d3440ea4560c8ea188fee8
+cargo fetch --locked
+cargo fetch --manifest-path tests/fixtures/vulnerable/Cargo.toml --locked
+```
+
 ## Development checks
 
 ```sh
@@ -16,9 +26,16 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace --all-targets --all-features
 cargo build --workspace --all-targets --all-features
+./scripts/check-unsafe.sh
+cargo deny --offline --locked --all-features check advisories bans licenses sources
 ./tests/bootstrap_contract.sh
 ./scripts/test-bootstrap-gates.sh
+./tests/repository_policy_contract.sh
+./scripts/test-security-gates.sh unsafe
+./scripts/test-security-gates.sh dependency
 ```
 
 Bootstrap conventions are recorded in
 [`docs/adr/001-bootstrap-conventions.md`](docs/adr/001-bootstrap-conventions.md).
+Supply-chain and cache policy is recorded in
+[`docs/adr/010-supply-chain-policy.md`](docs/adr/010-supply-chain-policy.md).
