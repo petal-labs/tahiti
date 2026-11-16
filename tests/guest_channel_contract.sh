@@ -15,6 +15,9 @@ for file in \
   crates/tahiti-guest-channel/src/issuer.rs \
   crates/tahiti-guest-channel/src/server.rs \
   crates/tahiti-guest-channel/src/client.rs \
+  crates/tahiti-guest-channel/src/exec.rs \
+  crates/tahiti-guest-channel/tests/guest_exec.rs \
+  docs/adr/013-guest-exec.md \
   crates/tahiti-guest-channel/src/startup.rs \
   crates/tahiti-guest-channel/src/main.rs \
   crates/tahiti-guest-channel/src/tests.rs \
@@ -55,6 +58,20 @@ fi
 if grep -Eq '^[[:space:]]+[a-z_]*(ca_private_key|signing_key|token|endpoint)[a-z_]*: ' \
   "${ROOT_DIR}/crates/tahiti-guest-channel/src/bundle.rs"; then
   fail 'guest bundle can represent control-plane credential material'
+fi
+
+EXEC_SOURCE="${ROOT_DIR}/crates/tahiti-guest-channel/src/exec.rs"
+grep -Fq '.env_clear()' "${EXEC_SOURCE}" || fail 'exec does not clear the child environment'
+grep -Fq '.kill_on_drop(true)' "${EXEC_SOURCE}" || fail 'exec children survive a dropped session'
+grep -Fq 'pub const MAX_OUTPUT_BYTES: usize = 1_048_576;' "${EXEC_SOURCE}" ||
+  fail 'exec output budget is missing'
+grep -Fq 'canonical.starts_with(workspace)' "${EXEC_SOURCE}" ||
+  fail 'exec cwd is not confined to the canonical workspace'
+if grep -R -Eq '"(/bin/|/usr/bin/)?(ba|da|z)?sh"|"-c"' "${ROOT_DIR}/crates/tahiti-guest-channel/src"; then
+  fail 'guest channel invokes a shell'
+fi
+if grep -Eq 'pub (env|environment|shell):' "${ROOT_DIR}/crates/tahiti-protocol/src/model.rs"; then
+  fail 'exec request schema accepts environment or shell input'
 fi
 
 printf 'guest channel contract passed\n'
