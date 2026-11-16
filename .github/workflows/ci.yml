@@ -29,6 +29,8 @@ jobs:
         run: ./scripts/test-bootstrap-gates.sh
       - name: Verify repository policy contract
         run: ./tests/repository_policy_contract.sh
+      - name: Verify protocol schema contract
+        run: ./tests/protocol_schema_contract.sh
 
   format:
     name: Format
@@ -151,4 +153,41 @@ jobs:
         run: cargo deny --offline --locked --all-features check advisories bans licenses sources
       - name: Verify vulnerable fixture is rejected
         run: ./scripts/test-security-gates.sh dependency
+
+  protocol:
+    name: Protocol interoperability
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Set up pinned Go toolchain
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: .go-version
+          cache: false
+      - name: Restore locked Cargo downloads
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+          key: ${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - name: Run Rust protocol contract
+        run: cargo test -p tahiti-protocol --test protocol_contract
+      - name: Download locked Go modules
+        working-directory: protocol/go
+        run: |
+          go mod download
+          go mod verify
+      - name: Regenerate Go protocol models
+        working-directory: protocol/go
+        run: go generate ./...
+      - name: Reject generated model drift
+        run: git diff --exit-code -- protocol/go/model.gen.go
+      - name: Run Go fixture tests
+        working-directory: protocol/go
+        run: go test ./...
 

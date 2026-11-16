@@ -1,0 +1,72 @@
+use std::collections::HashSet;
+
+use crate::ProtocolError;
+
+pub trait Validate {
+    /// Checks stable semantic limits after structural deserialization.
+    ///
+    /// # Errors
+    ///
+    /// Returns a sanitized protocol error when the value violates its schema.
+    fn validate(&self) -> Result<(), ProtocolError>;
+}
+
+pub(crate) fn validate_identifier(value: &str) -> Result<(), ProtocolError> {
+    let valid_length = !value.is_empty() && value.len() <= 64;
+    let valid_chars = value
+        .bytes()
+        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"_-".contains(&byte));
+    if !valid_length || !valid_chars {
+        return Err(ProtocolError::invalid_request());
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_image(value: &str) -> Result<(), ProtocolError> {
+    if value.is_empty() || value.len() > 512 || value.bytes().any(|byte| byte.is_ascii_control()) {
+        return Err(ProtocolError::invalid_request());
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_argv(argv: &[String]) -> Result<(), ProtocolError> {
+    if argv.is_empty() || argv.len() > 128 {
+        return Err(ProtocolError::invalid_request());
+    }
+    if argv
+        .iter()
+        .any(|argument| argument.len() > 4_096 || argument.contains('\0'))
+    {
+        return Err(ProtocolError::invalid_request());
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_scopes(scopes: &[String]) -> Result<(), ProtocolError> {
+    if scopes.len() > 32 {
+        return Err(ProtocolError::invalid_request());
+    }
+    let mut unique = HashSet::with_capacity(scopes.len());
+    for scope in scopes {
+        if !validate_scope(scope) || !unique.insert(scope) {
+            return Err(ProtocolError::invalid_request());
+        }
+    }
+    Ok(())
+}
+
+fn validate_scope(scope: &str) -> bool {
+    if scope.is_empty() || scope.len() > 64 {
+        return false;
+    }
+    let mut previous_was_separator = true;
+    for byte in scope.bytes() {
+        let is_separator = b"._:-".contains(&byte);
+        let is_value = byte.is_ascii_lowercase() || byte.is_ascii_digit();
+        if !is_value && !is_separator || is_separator && previous_was_separator {
+            return false;
+        }
+        previous_was_separator = is_separator;
+    }
+    !previous_was_separator && scope.as_bytes()[0].is_ascii_lowercase()
+}

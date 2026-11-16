@@ -1,0 +1,26 @@
+# Tahiti protocol 1.0
+
+The public schema is [`openapi.yaml`](openapi.yaml). JSON request bodies are
+limited to 65,536 bytes and use closed object schemas. Tenant identity is never
+part of a request model; the service derives it from authenticated transport
+context.
+
+Clients send `Tahiti-Protocol-Version: <major>.<minor>`. A server accepts the
+current major and selects the lower supported minor. A different major fails
+with HTTP 426 and an `incompatible_version` error envelope.
+
+Regenerate and test the Go interoperability fixture with the pinned Go version:
+
+```sh
+cd protocol/go
+go generate ./...
+git diff --exit-code -- model.gen.go
+go test ./...
+```
+
+Run the Rust contract tests from the repository root:
+
+```sh
+cargo test -p tahiti-protocol --test protocol_contract
+```
+

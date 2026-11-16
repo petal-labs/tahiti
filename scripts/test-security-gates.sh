@@ -20,8 +20,7 @@ case "$1" in
   unsafe)
     cp "${ROOT_DIR}/Cargo.toml" "${ROOT_DIR}/Cargo.lock" \
       "${ROOT_DIR}/rust-toolchain.toml" "${FIXTURE_DIR}/"
-    mkdir -p "${FIXTURE_DIR}/crates"
-    cp -R "${ROOT_DIR}/crates/tahiti" "${FIXTURE_DIR}/crates/"
+    cp -R "${ROOT_DIR}/crates" "${FIXTURE_DIR}/"
     cat >"${FIXTURE_DIR}/crates/tahiti/src/main.rs" <<'EOF'
 fn main() {
     unsafe {

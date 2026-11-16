@@ -13,7 +13,8 @@ boundary. Cached output must never replace a required verification command.
 ## Decision
 
 - Pin the Rust toolchain, CI actions, cargo-deny release, and RustSec advisory
-  database revision. Run cargo-deny 0.20.2 with its published lockfile.
+  database revision. Run cargo-deny 0.20.2 with its published lockfile. Pin Go
+  tools and modules with `go.mod` and verify their checksums with `go.sum`.
 - Allow packages only from crates.io by default. Deny unknown registries, Git
   sources, wildcard dependencies, known advisories, and yanked packages.
 - Use a reviewed license allowlist in `deny.toml`. Changes to it require review.

@@ -31,7 +31,7 @@ assert_file docs/adr/001-bootstrap-conventions.md
 assert_file scripts/test-bootstrap-gates.sh
 
 assert_contains Cargo.toml '^resolver = "3"$'
-assert_contains Cargo.toml '^members = \["crates/tahiti"\]$'
+assert_contains Cargo.toml '^members = \["crates/tahiti", "crates/tahiti-protocol"\]$'
 assert_contains Cargo.toml '^edition = "2024"$'
 assert_contains rust-toolchain.toml '^channel = "1\.100\.0"$'
 assert_contains .github/workflows/ci.yml 'cargo fmt --all --check'

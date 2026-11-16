@@ -1,0 +1,241 @@
+openapi: 3.0.3
+info:
+  title: Tahiti Sandbox Protocol
+  version: 1.0.0
+  description: |
+    Versioned control-plane models for Tahiti sandboxes. Tenant identity is
+    derived from authenticated transport context and is never accepted in a
+    request body.
+servers:
+  - url: https://localhost
+paths:
+  /v1/sandboxes:
+    post:
+      operationId: createSandbox
+      parameters:
+        - $ref: "#/components/parameters/RequestedProtocolVersion"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SandboxSpec"
+      responses:
+        "200":
+          description: Current sandbox status
+          headers:
+            Tahiti-Protocol-Version:
+              $ref: "#/components/headers/NegotiatedProtocolVersion"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SandboxStatus"
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "413":
+          $ref: "#/components/responses/MessageTooLarge"
+        "426":
+          $ref: "#/components/responses/IncompatibleVersion"
+  /v1/exec:
+    post:
+      operationId: execSandbox
+      parameters:
+        - $ref: "#/components/parameters/RequestedProtocolVersion"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ExecRequest"
+      responses:
+        "202":
+          description: Execution accepted
+          headers:
+            Tahiti-Protocol-Version:
+              $ref: "#/components/headers/NegotiatedProtocolVersion"
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "413":
+          $ref: "#/components/responses/MessageTooLarge"
+        "426":
+          $ref: "#/components/responses/IncompatibleVersion"
+  /v1/leases/{lease_id}:
+    get:
+      operationId: getLease
+      parameters:
+        - $ref: "#/components/parameters/RequestedProtocolVersion"
+        - name: lease_id
+          in: path
+          required: true
+          schema:
+            $ref: "#/components/schemas/Identifier"
+      responses:
+        "200":
+          description: Current lease
+          headers:
+            Tahiti-Protocol-Version:
+              $ref: "#/components/headers/NegotiatedProtocolVersion"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Lease"
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "426":
+          $ref: "#/components/responses/IncompatibleVersion"
+components:
+  parameters:
+    RequestedProtocolVersion:
+      name: Tahiti-Protocol-Version
+      in: header
+      required: true
+      description: Requested major and minor protocol version.
+      schema:
+        type: string
+        pattern: "^[0-9]+[.][0-9]+$"
+        maxLength: 11
+  headers:
+    NegotiatedProtocolVersion:
+      description: Negotiated major and minor protocol version.
+      required: true
+      schema:
+        type: string
+        pattern: "^[0-9]+[.][0-9]+$"
+        maxLength: 11
+  responses:
+    InvalidRequest:
+      description: The closed request schema or a stable validation rule failed.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+    MessageTooLarge:
+      description: The request exceeded the 65536-byte protocol limit.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+    IncompatibleVersion:
+      description: The requested major protocol version is unsupported.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+  schemas:
+    ProtocolVersion:
+      type: object
+      additionalProperties: false
+      required: [major, minor]
+      properties:
+        major:
+          type: integer
+          format: uint16
+          minimum: 0
+          maximum: 65535
+        minor:
+          type: integer
+          format: uint16
+          minimum: 0
+          maximum: 65535
+    Identifier:
+      type: string
+      minLength: 1
+      maxLength: 64
+      pattern: "^[a-z0-9_-]+$"
+    Scope:
+      type: string
+      minLength: 1
+      maxLength: 64
+      pattern: "^[a-z][a-z0-9]*([._:-][a-z0-9]+)*$"
+    SandboxSpec:
+      type: object
+      additionalProperties: false
+      required: [version, sandbox_id, image, scopes]
+      properties:
+        version:
+          $ref: "#/components/schemas/ProtocolVersion"
+        sandbox_id:
+          $ref: "#/components/schemas/Identifier"
+        image:
+          type: string
+          minLength: 1
+          maxLength: 512
+          pattern: "^[^\\u0000-\\u001F\\u007F]+$"
+        scopes:
+          type: array
+          maxItems: 32
+          uniqueItems: true
+          items:
+            $ref: "#/components/schemas/Scope"
+    SandboxStatus:
+      type: object
+      additionalProperties: false
+      required: [version, sandbox_id, state]
+      properties:
+        version:
+          $ref: "#/components/schemas/ProtocolVersion"
+        sandbox_id:
+          $ref: "#/components/schemas/Identifier"
+        state:
+          type: string
+          enum: [pending, ready, stopped, failed]
+    Lease:
+      type: object
+      additionalProperties: false
+      required: [version, lease_id, sandbox_id, expires_at_unix_ms]
+      properties:
+        version:
+          $ref: "#/components/schemas/ProtocolVersion"
+        lease_id:
+          $ref: "#/components/schemas/Identifier"
+        sandbox_id:
+          $ref: "#/components/schemas/Identifier"
+        expires_at_unix_ms:
+          type: integer
+          format: uint64
+          minimum: 1
+    ExecRequest:
+      type: object
+      additionalProperties: false
+      required: [version, sandbox_id, argv, timeout_ms, scopes]
+      properties:
+        version:
+          $ref: "#/components/schemas/ProtocolVersion"
+        sandbox_id:
+          $ref: "#/components/schemas/Identifier"
+        argv:
+          type: array
+          minItems: 1
+          maxItems: 128
+          items:
+            type: string
+            maxLength: 4096
+            pattern: "^[^\\u0000]*$"
+        timeout_ms:
+          type: integer
+          format: uint32
+          minimum: 1
+          maximum: 300000
+        scopes:
+          type: array
+          maxItems: 32
+          uniqueItems: true
+          items:
+            $ref: "#/components/schemas/Scope"
+    ErrorCode:
+      type: string
+      enum: [invalid_request, message_too_large, incompatible_version, internal]
+    ErrorEnvelope:
+      type: object
+      additionalProperties: false
+      required: [version, code, message]
+      properties:
+        version:
+          $ref: "#/components/schemas/ProtocolVersion"
+        code:
+          $ref: "#/components/schemas/ErrorCode"
+        message:
+          type: string
+          minLength: 1
+          maxLength: 1024
+
