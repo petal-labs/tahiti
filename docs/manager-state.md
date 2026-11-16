@@ -40,6 +40,25 @@ sandbox conflict rules still apply. Every replay requires a currently valid
 verified credential. A cached `AuthorizationContext` cannot replay a result at
 or after its credential expiry.
 
+## Reconciliation and external audit
+
+The manager deterministically reconciles expired or released leases in sandbox
+identifier order. It commits the attempt number before contacting the runtime,
+so a manager restart resumes from durable progress. Cleanup is idempotent when
+the resource is already absent and is limited to three attempts. Exhaustion,
+driver failures, persistence failures, and audit-storage failures remain
+visible as stable errors; they are never treated as successful cleanup.
+
+Every attempt emits correlated lifecycle events containing sandbox, lease,
+reason, outcome, attempt number, and timestamp. The append-only JSONL audit sink
+flushes each event and uses owner-only permissions on Unix. Debug formatting
+redacts event identifiers and audit paths.
+
+Runtime cleanup uses a lease-bound `ReconcileTarget` and an observed immutable
+resource UID. Drivers must revalidate tenant, workspace, run, sandbox, and lease
+ownership immediately before deletion. A missing resource is success; altered
+labels or a replaced UID fail closed without deleting anything.
+
 Lifecycle tests use `FakeClock`; production callers use `SystemClock`. Reproduce
 the focused positive and security-negative suite with:
 

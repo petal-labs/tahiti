@@ -12,6 +12,7 @@ pub enum AuditEvent {
     Released,
     Expired,
     Transitioned,
+    Reaped,
 }
 
 #[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]

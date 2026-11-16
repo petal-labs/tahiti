@@ -2,13 +2,19 @@ use std::sync::Arc;
 
 use kube::Client;
 use tahiti_auth::AuthorizationContext;
-use tahiti_driver::{CancellationToken, DriverError, DriverFuture, SandboxDriver, SandboxTarget};
+use tahiti_driver::{
+    CancellationToken, DriverError, DriverFuture, LeasedSandboxDriver, ReconcileDriver,
+    ReconcileFuture, ReconcileObservation, ReconcileTarget, SandboxDriver, SandboxTarget,
+};
 use tahiti_protocol::{SandboxSpec, SandboxState, SandboxStatus, negotiate};
 
 use crate::{
     api::{ApiError, KubeSandboxApi, SandboxApi},
     config::KubernetesDriverConfig,
-    manifest::{is_hardened, owns, render_sandbox, resource_name, spec_matches},
+    manifest::{
+        is_hardened, owns, owns_reconciliation, reconciliation_name, render_leased_sandbox,
+        render_sandbox, resource_name, spec_matches,
+    },
     state::map_state,
 };
 
@@ -86,6 +92,94 @@ impl KubernetesSandboxDriver {
         Ok(resource)
     }
 
+    async fn create_leased_inner(
+        &self,
+        authorization: &AuthorizationContext,
+        spec: &SandboxSpec,
+        lease_id: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<SandboxStatus, DriverError> {
+        check_cancelled(cancellation)?;
+        let version = negotiate(spec.version).map_err(|_error| DriverError::invalid_request())?;
+        let target = ReconcileTarget::new(
+            version,
+            authorization.tenant(),
+            authorization.workspace(),
+            authorization.run(),
+            lease_id,
+            &spec.sandbox_id,
+        )?;
+        let result = self
+            .api
+            .create(render_leased_sandbox(authorization, spec, lease_id)?)
+            .await;
+        check_cancelled(cancellation)?;
+        let resource = match result {
+            Ok(resource) => resource,
+            Err(ApiError::AlreadyExists) => self
+                .api
+                .get(&reconciliation_name(&target))
+                .await
+                .map_err(map_api_error)?,
+            Err(error) => return Err(map_api_error(error)),
+        };
+        if !owns_reconciliation(&resource, &target) {
+            return Err(DriverError::not_found());
+        }
+        if !spec_matches(&resource, spec) {
+            return Err(DriverError::conflict());
+        }
+        Ok(status(version, &spec.sandbox_id, map_state(&resource)))
+    }
+
+    async fn observe_reconciliation(
+        &self,
+        target: &ReconcileTarget,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<ReconcileObservation>, DriverError> {
+        check_cancelled(cancellation)?;
+        let name = reconciliation_name(target);
+        let resource = match self.api.get(&name).await {
+            Ok(resource) => resource,
+            Err(ApiError::NotFound) => return Ok(None),
+            Err(error) => return Err(map_api_error(error)),
+        };
+        check_cancelled(cancellation)?;
+        if !owns_reconciliation(&resource, target) {
+            return Err(DriverError::not_found());
+        }
+        let uid = resource["metadata"]["uid"]
+            .as_str()
+            .ok_or_else(DriverError::internal)?;
+        Ok(Some(ReconcileObservation::new(uid)?))
+    }
+
+    async fn reap_observation(
+        &self,
+        target: &ReconcileTarget,
+        observation: &ReconcileObservation,
+        cancellation: &CancellationToken,
+    ) -> Result<(), DriverError> {
+        check_cancelled(cancellation)?;
+        let name = reconciliation_name(target);
+        let resource = match self.api.get(&name).await {
+            Ok(resource) => resource,
+            Err(ApiError::NotFound) => return Ok(()),
+            Err(error) => return Err(map_api_error(error)),
+        };
+        if !owns_reconciliation(&resource, target) {
+            return Err(DriverError::not_found());
+        }
+        if resource["metadata"]["uid"].as_str() != Some(observation.resource_uid()) {
+            return Err(DriverError::conflict());
+        }
+        check_cancelled(cancellation)?;
+        match self.api.delete(&name, observation.resource_uid()).await {
+            Ok(()) | Err(ApiError::NotFound) => Ok(()),
+            Err(error) => Err(map_api_error(error)),
+        }
+    }
+
     async fn status_inner(
         &self,
         authorization: &AuthorizationContext,
@@ -143,6 +237,43 @@ impl KubernetesSandboxDriver {
             )),
             Err(error) => Err(map_api_error(error)),
         }
+    }
+}
+
+impl LeasedSandboxDriver for KubernetesSandboxDriver {
+    fn create_leased<'a>(
+        &'a self,
+        authorization: &'a AuthorizationContext,
+        spec: &'a SandboxSpec,
+        lease_id: &'a str,
+        cancellation: &'a CancellationToken,
+    ) -> DriverFuture<'a> {
+        Box::pin(async move {
+            self.create_leased_inner(authorization, spec, lease_id, cancellation)
+                .await
+        })
+    }
+}
+
+impl ReconcileDriver for KubernetesSandboxDriver {
+    fn observe<'a>(
+        &'a self,
+        target: &'a ReconcileTarget,
+        cancellation: &'a CancellationToken,
+    ) -> ReconcileFuture<'a, Option<ReconcileObservation>> {
+        Box::pin(async move { self.observe_reconciliation(target, cancellation).await })
+    }
+
+    fn reap<'a>(
+        &'a self,
+        target: &'a ReconcileTarget,
+        observation: &'a ReconcileObservation,
+        cancellation: &'a CancellationToken,
+    ) -> ReconcileFuture<'a, ()> {
+        Box::pin(async move {
+            self.reap_observation(target, observation, cancellation)
+                .await
+        })
     }
 }
 

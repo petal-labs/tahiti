@@ -14,6 +14,7 @@ pub(crate) const STATE_VERSION: u16 = 1;
 pub(crate) const MAX_RECORDS: usize = 10_000;
 pub(crate) const MAX_IDEMPOTENCY_RECORDS: usize = 10_000;
 pub const IDEMPOTENCY_RETENTION_MS: u64 = 86_400_000;
+pub const MAX_RECONCILE_ATTEMPTS: u8 = 3;
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -153,11 +154,17 @@ pub(crate) struct Record {
     pub lease_state: LeaseState,
     pub sandbox_state: SandboxState,
     pub audit: StoredAudit,
+    #[serde(default)]
+    pub cleanup: CleanupProgress,
 }
 
 impl Record {
     fn validate(&self, key: &str) -> Result<(), ManagerError> {
-        if key != self.sandbox_id || self.expires_at_unix_ms == 0 || !self.owner.is_valid() {
+        if key != self.sandbox_id
+            || self.expires_at_unix_ms == 0
+            || !self.owner.is_valid()
+            || self.cleanup.attempts > MAX_RECONCILE_ATTEMPTS
+        {
             return Err(ManagerError::persistence());
         }
         validate_identifiers(&self.lease_id, &self.sandbox_id)
@@ -170,6 +177,14 @@ impl Record {
         .validate()
         .map_err(|_error| ManagerError::persistence())
     }
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CleanupProgress {
+    pub attempts: u8,
+    pub complete: bool,
+    pub last_failed: bool,
 }
 
 #[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
@@ -201,6 +216,16 @@ impl Owner {
                 .validate()
                 .is_ok()
             })
+    }
+
+    pub fn tenant(&self) -> &str {
+        &self.tenant
+    }
+    pub fn workspace(&self) -> &str {
+        &self.workspace
+    }
+    pub fn run(&self) -> &str {
+        &self.run
     }
 }
 

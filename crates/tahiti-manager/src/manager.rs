@@ -1,4 +1,4 @@
-use std::sync::Mutex;
+use std::sync::{Mutex, atomic::AtomicBool};
 
 use tahiti_auth::AuthorizationContext;
 use tahiti_protocol::{Lease, ProtocolVersion, SandboxState, SandboxStatus};
@@ -9,16 +9,17 @@ use crate::{
     audit::StoredAudit,
     input::validate_duration,
     state::{
-        IDEMPOTENCY_RETENTION_MS, IdempotencyOutcome, IdempotencyRecord, LeaseState,
-        MAX_IDEMPOTENCY_RECORDS, Owner, PersistedState, Record, RequestFingerprint,
+        CleanupProgress, IDEMPOTENCY_RETENTION_MS, IdempotencyOutcome, IdempotencyRecord,
+        LeaseState, MAX_IDEMPOTENCY_RECORDS, Owner, PersistedState, Record, RequestFingerprint,
         idempotency_scope,
     },
 };
 
 pub struct LeaseManager<S, C> {
-    store: S,
-    clock: C,
-    state: Mutex<PersistedState>,
+    pub(crate) store: S,
+    pub(crate) clock: C,
+    pub(crate) state: Mutex<PersistedState>,
+    pub(crate) reconciling: AtomicBool,
 }
 
 impl<S: StateStore, C: Clock> LeaseManager<S, C> {
@@ -39,6 +40,7 @@ impl<S: StateStore, C: Clock> LeaseManager<S, C> {
             store,
             clock,
             state: Mutex::new(state),
+            reconciling: AtomicBool::new(false),
         })
     }
 
@@ -67,6 +69,7 @@ impl<S: StateStore, C: Clock> LeaseManager<S, C> {
                 lease_state: LeaseState::Active,
                 sandbox_state: SandboxState::Pending,
                 audit: audit(AuditEvent::Acquired, now),
+                cleanup: CleanupProgress::default(),
             },
         );
         self.commit(&mut state, next)?;
@@ -249,11 +252,17 @@ impl<S: StateStore, C: Clock> LeaseManager<S, C> {
         ))
     }
 
-    fn lock_state(&self) -> Result<std::sync::MutexGuard<'_, PersistedState>, ManagerError> {
+    pub(crate) fn lock_state(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, PersistedState>, ManagerError> {
         self.state.lock().map_err(|_error| ManagerError::internal())
     }
 
-    fn commit(&self, state: &mut PersistedState, next: PersistedState) -> Result<(), ManagerError> {
+    pub(crate) fn commit(
+        &self,
+        state: &mut PersistedState,
+        next: PersistedState,
+    ) -> Result<(), ManagerError> {
         let encoded = serde_json::to_vec(&next).map_err(|_error| ManagerError::persistence())?;
         self.store.save(&encoded)?;
         *state = next;
@@ -317,6 +326,7 @@ fn acquire_outcome(
             lease_state: LeaseState::Active,
             sandbox_state: SandboxState::Pending,
             audit: audit(AuditEvent::Acquired, now),
+            cleanup: CleanupProgress::default(),
         },
     );
     Ok(IdempotencyOutcome::acquired(lease))
