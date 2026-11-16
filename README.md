@@ -39,6 +39,7 @@ cargo test -p tahiti-protocol --test protocol_contract
 cargo test -p tahiti-auth --all-targets
 cargo test -p tahiti-threat-harness --all-targets
 cargo run --quiet -p tahiti-threat-harness --bin threat-harness -- security/probes.json
+cargo test -p tahiti-driver-k8s-spike --all-targets
 (cd protocol/go && go generate ./... && go test ./...)
 ```
 
@@ -55,3 +56,6 @@ and [`docs/adr/003-authorization-context.md`](docs/adr/003-authorization-context
 Threat probe registration and fail-closed outcome policy are documented in
 [`docs/security/threat-probes.md`](docs/security/threat-probes.md) and
 [`docs/adr/011-threat-probe-harness.md`](docs/adr/011-threat-probe-harness.md).
+Runtime conformance and the fail-closed Kata default are documented in
+[`docs/runtime-feasibility.md`](docs/runtime-feasibility.md) and
+[`docs/adr/005-runtime-selection.md`](docs/adr/005-runtime-selection.md).

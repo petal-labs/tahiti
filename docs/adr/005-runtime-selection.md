@@ -1,0 +1,44 @@
+# ADR-005: Runtime selection
+
+- Status: Accepted
+- Date: 2026-11-16
+
+## Decision
+
+Kata Containers is the production default for hostile, multi-tenant workloads
+because it supplies a separate guest kernel and hardware-backed VM boundary.
+The declared production RuntimeClass is `kata-qemu`. No automatic fallback to
+gVisor, runc, or another weaker runtime is permitted; an unavailable class is a
+hard provisioning error before any Sandbox is created.
+
+gVisor's `gvisor` RuntimeClass is approved only for comparative conformance and
+a clearly marked local developer mode. That mode is credential-free, cannot use
+production endpoints, is not production-safe, and requires explicit selection.
+No lower-isolation hosted tier is approved by this ADR.
+
+## Evidence
+
+The 2026-11-16 Azure matrix used a `Standard_D8s_v3` node in West US 2 with
+Kubernetes v1.34.13 and containerd 2.4.2. Both runtimes sustained three ready
+sandboxes and passed hardened Pod inspection, direct exec/filesystem probes,
+and the pinned headless-browser check.
+
+| Runtime | Cold start p50 | Cold start p95 | Pod memory | Exec | Filesystem |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `kata-qemu` | 4,738 ms | 4,963 ms | 41 MiB | 217 ms | 238 ms |
+| `gvisor` | 2,786 ms | 2,870 ms | 295 MiB | 202 ms | 232 ms |
+
+Kata booted guest kernel 6.18.56, distinct from host kernel
+7.0.0-1017-azure. The machine-readable record is
+`runtime/evidence/azure-2026-11-16.json`.
+
+Pinned inputs are Agent Sandbox v1.0.11, Kata 4.3.1, and gVisor
+`release-20261109.0`; immutable commits, manifest checksum, and image digests are
+in `runtime/components.json`.
+
+## Consequences
+
+Production remains fail-closed when Kata is absent. gVisor can provide useful
+local compatibility evidence without becoming an implicit hosted fallback.
+The measured Kata cost is accepted for the stronger hosted boundary. Weakening
+isolation still requires explicit user approval and a separate ADR update.
