@@ -34,6 +34,8 @@ cargo deny --offline --locked --all-features check advisories bans licenses sour
 ./tests/bootstrap_contract.sh
 ./scripts/test-bootstrap-gates.sh
 ./tests/repository_policy_contract.sh
+./tests/phase1_exit_gate_contract.sh
+./scripts/verify-phase1-gate.sh
 ./scripts/test-security-gates.sh unsafe
 ./scripts/test-security-gates.sh dependency
 cargo test -p tahiti-protocol --test protocol_contract
@@ -66,3 +68,5 @@ Threat probe registration and fail-closed outcome policy are documented in
 Runtime conformance and the fail-closed Kata default are documented in
 [`docs/runtime-feasibility.md`](docs/runtime-feasibility.md) and
 [`docs/adr/005-runtime-selection.md`](docs/adr/005-runtime-selection.md).
+The reproducible lifecycle and security-negative Phase 1 exit evidence is in
+[`docs/phase1-exit-gate.md`](docs/phase1-exit-gate.md).
