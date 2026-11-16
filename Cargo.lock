@@ -341,6 +341,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "tahiti-driver"
+version = "0.1.0"
+dependencies = [
+ "tahiti-protocol",
+]
+
+[[package]]
 name = "tahiti-driver-k8s-spike"
 version = "0.1.0"
 dependencies = [
