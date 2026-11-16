@@ -1,0 +1,19 @@
+[package]
+name = "tahiti-phase0-gate"
+description = "Fail-closed verifier for the Phase 0 exit gate"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.145"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "phase0-gate"
+path = "src/main.rs"
