@@ -1,0 +1,23 @@
+[package]
+name = "tahiti-auth"
+description = "Authenticated workload identity and authorization context"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64 = "0.22.1"
+ed25519-dalek = "2.2.0"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.145"
+tahiti-protocol = { version = "0.1.0", path = "../tahiti-protocol" }
+
+[dev-dependencies]
+ed25519-dalek = { version = "2.2.0", features = ["rand_core"] }
+rand_core = { version = "0.6.4", features = ["getrandom"] }
+
+[lints]
+workspace = true
+

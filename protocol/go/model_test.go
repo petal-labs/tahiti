@@ -76,10 +76,16 @@ func TestStrictDecoderRejectsTenantIdentity(t *testing.T) {
 
 func TestGeneratedEnumsValidateKnownValues(t *testing.T) {
 	for _, code := range []ErrorCode{
+		ErrorCodeConfiguration,
+		ErrorCodeExpiredIdentity,
+		ErrorCodeForbidden,
 		ErrorCodeIncompatibleVersion,
 		ErrorCodeInternal,
+		ErrorCodeInvalidIdentity,
 		ErrorCodeInvalidRequest,
 		ErrorCodeMessageTooLarge,
+		ErrorCodeMissingCredential,
+		ErrorCodeUntrustedIdentity,
 	} {
 		if !code.Valid() {
 			t.Fatalf("generated error code should be valid: %q", code)

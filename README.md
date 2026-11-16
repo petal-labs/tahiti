@@ -36,6 +36,7 @@ cargo deny --offline --locked --all-features check advisories bans licenses sour
 ./scripts/test-security-gates.sh unsafe
 ./scripts/test-security-gates.sh dependency
 cargo test -p tahiti-protocol --test protocol_contract
+cargo test -p tahiti-auth --all-targets
 (cd protocol/go && go generate ./... && go test ./...)
 ```
 
@@ -46,3 +47,6 @@ Supply-chain and cache policy is recorded in
 The public protocol and its format decision are documented in
 [`protocol/README.md`](protocol/README.md) and
 [`docs/adr/009-control-protocol.md`](docs/adr/009-control-protocol.md).
+Workload authentication and immutable authorization context decisions are in
+[`docs/adr/002-workload-authentication.md`](docs/adr/002-workload-authentication.md)
+and [`docs/adr/003-authorization-context.md`](docs/adr/003-authorization-context.md).

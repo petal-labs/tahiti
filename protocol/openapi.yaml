@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: Tahiti Sandbox Protocol
-  version: 1.0.0
+  version: 1.1.0
   description: |
     Versioned control-plane models for Tahiti sandboxes. Tenant identity is
     derived from authenticated transport context and is never accepted in a
@@ -32,6 +32,10 @@ paths:
                 $ref: "#/components/schemas/SandboxStatus"
         "400":
           $ref: "#/components/responses/InvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "413":
           $ref: "#/components/responses/MessageTooLarge"
         "426":
@@ -55,6 +59,10 @@ paths:
               $ref: "#/components/headers/NegotiatedProtocolVersion"
         "400":
           $ref: "#/components/responses/InvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "413":
           $ref: "#/components/responses/MessageTooLarge"
         "426":
@@ -81,6 +89,10 @@ paths:
                 $ref: "#/components/schemas/Lease"
         "400":
           $ref: "#/components/responses/InvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "426":
           $ref: "#/components/responses/IncompatibleVersion"
 components:
@@ -117,6 +129,18 @@ components:
             $ref: "#/components/schemas/ErrorEnvelope"
     IncompatibleVersion:
       description: The requested major protocol version is unsupported.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+    Unauthenticated:
+      description: Workload authentication is missing, invalid, or expired.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+    Forbidden:
+      description: The verified workload is not authorized for this resource.
       content:
         application/json:
           schema:
@@ -224,7 +248,17 @@ components:
             $ref: "#/components/schemas/Scope"
     ErrorCode:
       type: string
-      enum: [invalid_request, message_too_large, incompatible_version, internal]
+      enum:
+        - invalid_request
+        - message_too_large
+        - incompatible_version
+        - internal
+        - missing_credential
+        - invalid_identity
+        - expired_identity
+        - untrusted_identity
+        - forbidden
+        - configuration
     ErrorEnvelope:
       type: object
       additionalProperties: false

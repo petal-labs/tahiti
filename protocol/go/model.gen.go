@@ -5,22 +5,40 @@ package protocolfixture
 
 // Defines values for ErrorCode.
 const (
+	ErrorCodeConfiguration       ErrorCode = "configuration"
+	ErrorCodeExpiredIdentity     ErrorCode = "expired_identity"
+	ErrorCodeForbidden           ErrorCode = "forbidden"
 	ErrorCodeIncompatibleVersion ErrorCode = "incompatible_version"
 	ErrorCodeInternal            ErrorCode = "internal"
+	ErrorCodeInvalidIdentity     ErrorCode = "invalid_identity"
 	ErrorCodeInvalidRequest      ErrorCode = "invalid_request"
 	ErrorCodeMessageTooLarge     ErrorCode = "message_too_large"
+	ErrorCodeMissingCredential   ErrorCode = "missing_credential"
+	ErrorCodeUntrustedIdentity   ErrorCode = "untrusted_identity"
 )
 
 // Valid indicates whether the value is a known member of the ErrorCode enum.
 func (e ErrorCode) Valid() bool {
 	switch e {
+	case ErrorCodeConfiguration:
+		return true
+	case ErrorCodeExpiredIdentity:
+		return true
+	case ErrorCodeForbidden:
+		return true
 	case ErrorCodeIncompatibleVersion:
 		return true
 	case ErrorCodeInternal:
 		return true
+	case ErrorCodeInvalidIdentity:
+		return true
 	case ErrorCodeInvalidRequest:
 		return true
 	case ErrorCodeMessageTooLarge:
+		return true
+	case ErrorCodeMissingCredential:
+		return true
+	case ErrorCodeUntrustedIdentity:
 		return true
 	default:
 		return false
@@ -111,6 +129,9 @@ type Scope = string
 // RequestedProtocolVersion defines model for RequestedProtocolVersion.
 type RequestedProtocolVersion = string
 
+// Forbidden defines model for Forbidden.
+type Forbidden = ErrorEnvelope
+
 // IncompatibleVersion defines model for IncompatibleVersion.
 type IncompatibleVersion = ErrorEnvelope
 
@@ -119,6 +140,9 @@ type InvalidRequest = ErrorEnvelope
 
 // MessageTooLarge defines model for MessageTooLarge.
 type MessageTooLarge = ErrorEnvelope
+
+// Unauthenticated defines model for Unauthenticated.
+type Unauthenticated = ErrorEnvelope
 
 // ExecSandboxParams defines parameters for ExecSandbox.
 type ExecSandboxParams struct {
