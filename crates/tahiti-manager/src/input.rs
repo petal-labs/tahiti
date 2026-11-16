@@ -121,10 +121,13 @@ impl LeaseTarget {
         })
     }
 
-    pub(crate) fn lease_id(&self) -> &str {
+    #[must_use]
+    pub fn lease_id(&self) -> &str {
         &self.lease_id
     }
-    pub(crate) fn sandbox_id(&self) -> &str {
+
+    #[must_use]
+    pub fn sandbox_id(&self) -> &str {
         &self.sandbox_id
     }
 }

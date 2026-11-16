@@ -228,3 +228,34 @@ fn memory_store_state_can_be_reopened() {
 fn target(lease_id: &str, sandbox_id: &str) -> LeaseTarget {
     LeaseTarget::new(lease_id, sandbox_id).expect("target fixture")
 }
+
+#[test]
+fn active_lease_reports_owner_bound_expiry_only() {
+    let clock = FakeClock::new(1_000);
+    let manager = LeaseManager::open(MemoryStateStore::new(), clock.clone()).expect("open manager");
+    let owner = authorization("tenant-a", "workspace-a", "run-a");
+    let other = authorization("tenant-b", "workspace-b", "run-b");
+    manager
+        .acquire(
+            &owner,
+            &LeaseRequest::new("lease-1", "sandbox-1", 500).expect("request"),
+        )
+        .expect("acquire lease");
+
+    let lease = manager
+        .active_lease(&owner, &target("lease-1", "sandbox-1"))
+        .expect("active lease");
+    assert_eq!(lease.lease_id, "lease-1");
+    assert_eq!(lease.expires_at_unix_ms, 1_500);
+
+    let foreign = manager
+        .active_lease(&other, &target("lease-1", "sandbox-1"))
+        .expect_err("other owner must not observe the lease");
+    assert_eq!(foreign.code(), ManagerErrorCode::NotFound);
+
+    clock.set(1_500);
+    let stale = manager
+        .active_lease(&owner, &target("lease-1", "sandbox-1"))
+        .expect_err("expired lease must be stale");
+    assert_eq!(stale.code(), ManagerErrorCode::StaleLease);
+}
