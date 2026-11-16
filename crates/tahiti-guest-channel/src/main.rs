@@ -22,9 +22,9 @@ enum Failure {
 impl fmt::Display for Failure {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Usage => {
-                formatter.write_str("usage: tahiti-guest --bundle <path> --listen <address>")
-            }
+            Self::Usage => formatter.write_str(
+                "usage: tahiti-guest --bundle <path> --workspace <dir> --listen <address>",
+            ),
             Self::Runtime => formatter.write_str("async runtime is unavailable"),
             Self::Listener => formatter.write_str("listener is unavailable"),
             Self::Channel(error) => fmt::Display::fmt(error, formatter),
@@ -52,7 +52,7 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<(), Failure> {
-    let (bundle_path, listen) = parse_args(std::env::args_os().skip(1))?;
+    let (bundle_path, workspace, listen) = parse_args(std::env::args_os().skip(1))?;
     StartupEnvironment::current().verify_unprivileged()?;
     let bundle = GuestBundle::load(&bundle_path)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -60,7 +60,7 @@ fn run() -> Result<(), Failure> {
         .build()
         .map_err(|_error| Failure::Runtime)?;
     runtime.block_on(async move {
-        let server = GuestServer::new(&bundle, SystemClock)?;
+        let server = GuestServer::with_workspace(&bundle, &workspace, SystemClock)?;
         let listener = TcpListener::bind(listen)
             .await
             .map_err(|_error| Failure::Listener)?;
@@ -81,17 +81,27 @@ fn run() -> Result<(), Failure> {
     })
 }
 
-fn parse_args(args: impl Iterator<Item = OsString>) -> Result<(PathBuf, SocketAddr), Failure> {
-    let args: Vec<OsString> = args.take(5).collect();
-    let [bundle_flag, bundle, listen_flag, listen] = args.as_slice() else {
+fn parse_args(
+    args: impl Iterator<Item = OsString>,
+) -> Result<(PathBuf, PathBuf, SocketAddr), Failure> {
+    let args: Vec<OsString> = args.take(7).collect();
+    let [
+        bundle_flag,
+        bundle,
+        workspace_flag,
+        workspace,
+        listen_flag,
+        listen,
+    ] = args.as_slice()
+    else {
         return Err(Failure::Usage);
     };
-    if bundle_flag != "--bundle" || listen_flag != "--listen" {
+    if bundle_flag != "--bundle" || workspace_flag != "--workspace" || listen_flag != "--listen" {
         return Err(Failure::Usage);
     }
     let listen = listen
         .to_str()
         .and_then(|value| value.parse().ok())
         .ok_or(Failure::Usage)?;
-    Ok((PathBuf::from(bundle), listen))
+    Ok((PathBuf::from(bundle), PathBuf::from(workspace), listen))
 }

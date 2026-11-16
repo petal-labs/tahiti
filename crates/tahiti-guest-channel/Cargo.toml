@@ -12,6 +12,7 @@ name = "tahiti-guest"
 path = "src/main.rs"
 
 [dependencies]
+base64 = "0.22.1"
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem", "ring"] }
 rustix = { version = "1.1.4", default-features = false, features = ["std", "process"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
@@ -24,7 +25,7 @@ tahiti-auth = { version = "0.1.0", path = "../tahiti-auth" }
 tahiti-manager = { version = "0.1.0", path = "../tahiti-manager" }
 tahiti-protocol = { version = "0.1.0", path = "../tahiti-protocol" }
 time = { version = "0.3.6", default-features = false }
-tokio = { version = "1.48.0", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio = { version = "1.48.0", features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] }
 
 [lints]

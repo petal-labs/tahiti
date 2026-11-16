@@ -1,6 +1,10 @@
 //! Guest-side enforcement tests that bypass the manager client's own checks.
 
-use std::{net::SocketAddr, sync::Arc};
+use std::{
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use rustls::{
     ClientConfig, DigitallySignedStruct, SignatureScheme,
@@ -18,7 +22,7 @@ use tokio_rustls::TlsConnector;
 
 use crate::{
     GuestBundle, GuestChannelErrorCode, GuestCredentialIssuer, GuestServer, IssuedCredentials,
-    MAX_FRAME_BYTES, ManagerCredential, clock::ClockTimeProvider, crypto_provider,
+    MAX_REQUEST_FRAME_BYTES, ManagerCredential, clock::ClockTimeProvider, crypto_provider,
 };
 
 const NOW_MS: u64 = 1_800_000_000_000;
@@ -70,11 +74,21 @@ impl Fixture {
 
     async fn guest(&self, bundle: GuestBundle) -> SocketAddr {
         let server = GuestServer::new(&bundle, self.clock.clone()).expect("guest server");
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let address = listener.local_addr().expect("address");
-        tokio::spawn(async move { server.serve(listener).await });
-        address
+        serve(server).await
     }
+
+    async fn guest_with_workspace(&self, bundle: &GuestBundle, workspace: &Path) -> SocketAddr {
+        let server = GuestServer::with_workspace(bundle, workspace, self.clock.clone())
+            .expect("guest server");
+        serve(server).await
+    }
+}
+
+async fn serve(server: GuestServer) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("address");
+    tokio::spawn(async move { server.serve(listener).await });
+    address
 }
 
 /// Test-only verifier: skips server authentication so the guest's own
@@ -335,9 +349,10 @@ async fn guest_rejects_malformed_unknown_and_oversized_frames() {
     let binding = bundle.binding_name().to_owned();
     let address = fixture.guest(bundle).await;
 
-    let mut oversized = vec![b' '; MAX_FRAME_BYTES];
+    let mut oversized = vec![b' '; MAX_REQUEST_FRAME_BYTES];
     oversized.extend_from_slice(HEALTH);
-    let frames: [&[u8]; 6] = [
+    let frames: [&[u8]; 7] = [
+        b"{\"version\":{\"major\":1,\"minor\":1},\"operation\":\"health\",\"exec\":{}}\n",
         b"{\"version\":{\"major\":1,\"minor\":1},\"operation\":\"health\",\"tenant\":\"tenant-a\"}\n",
         b"{\"version\":{\"major\":1,\"minor\":1},\"operation\":\"exec\"}\n",
         b"{\"version\":{\"major\":2,\"minor\":0},\"operation\":\"health\"}\n",
@@ -355,5 +370,161 @@ async fn guest_rejects_malformed_unknown_and_oversized_frames() {
         )
         .await;
         assert!(response.is_empty(), "invalid frame must not be answered");
+    }
+}
+
+const EXEC_VERSION: &str = r#"{"major":1,"minor":2}"#;
+
+fn exec_frame(exec: &serde_json::Value) -> Vec<u8> {
+    let mut frame = serde_json::to_vec(&serde_json::json!({
+        "version": serde_json::from_str::<serde_json::Value>(EXEC_VERSION).expect("version"),
+        "operation": "exec",
+        "exec": exec,
+    }))
+    .expect("encode exec frame");
+    frame.push(b'\n');
+    frame
+}
+
+fn valid_exec() -> serde_json::Value {
+    serde_json::json!({
+        "version": serde_json::from_str::<serde_json::Value>(EXEC_VERSION).expect("version"),
+        "sandbox_id": "sandbox-1",
+        "argv": ["/bin/echo", "raw"],
+        "timeout_ms": 5_000,
+        "scopes": ["process.exec"],
+    })
+}
+
+/// Disambiguates temp dirs created in the same microsecond by parallel tests.
+static NEXT_TEMP_DIR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct TempWorkspace {
+    path: PathBuf,
+}
+
+impl TempWorkspace {
+    fn new(label: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "tahiti-guest-unit-{label}-{}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos(),
+            NEXT_TEMP_DIR.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&path).expect("workspace");
+        Self { path }
+    }
+}
+
+impl Drop for TempWorkspace {
+    fn drop(&mut self) {
+        let _ignored = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn frame_kinds(response: &[u8]) -> Vec<String> {
+    response
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            let value: serde_json::Value = serde_json::from_slice(line).expect("frame json");
+            value["kind"].as_str().expect("frame kind").to_owned()
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn guest_executes_valid_raw_exec_frame() {
+    let fixture = Fixture::new();
+    let target = fixture.lease("lease-1", "sandbox-1");
+    let (bundle, credential) = fixture.issue(&target).into_parts();
+    let workspace = TempWorkspace::new("control");
+    let address = fixture.guest_with_workspace(&bundle, &workspace.path).await;
+
+    let response = raw_exchange(
+        address,
+        bundle.binding_name(),
+        manager_identity(&credential),
+        &fixture.clock,
+        &exec_frame(&valid_exec()),
+    )
+    .await;
+    assert_eq!(frame_kinds(&response), ["stdout", "exit"]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn guest_rejects_unauthorized_exec_independently_of_manager() {
+    let fixture = Fixture::new();
+    let target = fixture.lease("lease-1", "sandbox-1");
+    let (bundle, credential) = fixture.issue(&target).into_parts();
+    let workspace = TempWorkspace::new("reject");
+    let outside = TempWorkspace::new("outside");
+    std::os::unix::fs::symlink(&outside.path, workspace.path.join("escape")).expect("symlink");
+    let address = fixture.guest_with_workspace(&bundle, &workspace.path).await;
+
+    let mut variants = Vec::new();
+    let mut unscoped = valid_exec();
+    unscoped["scopes"] = serde_json::json!(["fs.read"]);
+    variants.push(unscoped);
+    let mut relative = valid_exec();
+    relative["argv"] = serde_json::json!(["echo", "raw"]);
+    variants.push(relative);
+    let mut traversal = valid_exec();
+    traversal["cwd"] = serde_json::json!("../escape");
+    variants.push(traversal);
+    let mut symlinked = valid_exec();
+    symlinked["cwd"] = serde_json::json!("escape");
+    variants.push(symlinked);
+    let mut missing = valid_exec();
+    missing["argv"] = serde_json::json!(["/nonexistent/tahiti-binary"]);
+    variants.push(missing);
+
+    for exec in variants {
+        let response = raw_exchange(
+            address,
+            bundle.binding_name(),
+            manager_identity(&credential),
+            &fixture.clock,
+            &exec_frame(&exec),
+        )
+        .await;
+        assert_eq!(frame_kinds(&response), ["rejected"], "{exec}");
+    }
+}
+
+#[tokio::test]
+async fn guest_drops_structurally_invalid_exec_frames() {
+    let fixture = Fixture::new();
+    let target = fixture.lease("lease-1", "sandbox-1");
+    let (bundle, credential) = fixture.issue(&target).into_parts();
+    let workspace = TempWorkspace::new("drop");
+    let address = fixture.guest_with_workspace(&bundle, &workspace.path).await;
+
+    let mut injected = valid_exec();
+    injected["env"] = serde_json::json!({"LD_PRELOAD": "/tmp/evil.so"});
+    let mut shell = valid_exec();
+    shell["shell"] = serde_json::json!(true);
+    let frames = [
+        exec_frame(&injected),
+        exec_frame(&shell),
+        b"{\"version\":{\"major\":1,\"minor\":2},\"operation\":\"exec\"}\n".to_vec(),
+    ];
+    for frame in frames {
+        let response = raw_exchange(
+            address,
+            bundle.binding_name(),
+            manager_identity(&credential),
+            &fixture.clock,
+            &frame,
+        )
+        .await;
+        assert!(
+            response.is_empty(),
+            "structurally invalid exec must not run"
+        );
     }
 }

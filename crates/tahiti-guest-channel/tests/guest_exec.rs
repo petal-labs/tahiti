@@ -1,0 +1,376 @@
+use std::{
+    net::SocketAddr,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+
+use tahiti_auth::{AuthorizationContext, IdentityBinding};
+use tahiti_guest_channel::{
+    EXEC_SCOPE, ExecTermination, GuestChannelClient, GuestChannelError, GuestChannelErrorCode,
+    GuestCredentialIssuer, GuestServer, MAX_OUTPUT_BYTES, ManagerCredential, OutputStream,
+};
+use tahiti_manager::{LeaseManager, LeaseRequest, LeaseTarget, MemoryStateStore, SystemClock};
+use tahiti_protocol::{ExecRequest, ProtocolVersion};
+use tokio::net::TcpListener;
+
+const SANDBOX: &str = "sandbox-1";
+
+struct Fixture {
+    manager: LeaseManager<MemoryStateStore, SystemClock>,
+    client: GuestChannelClient<SystemClock>,
+    owner: AuthorizationContext,
+    target: LeaseTarget,
+    credential: ManagerCredential,
+    address: SocketAddr,
+    workspace: Workspace,
+}
+
+#[derive(Debug, Default)]
+struct Output {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+impl Output {
+    fn stdout(&self) -> &str {
+        std::str::from_utf8(&self.stdout).expect("utf8 stdout")
+    }
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        Self::start(true).await
+    }
+
+    async fn start(with_workspace: bool) -> Self {
+        let manager = LeaseManager::open(MemoryStateStore::new(), SystemClock).expect("manager");
+        let issuer = GuestCredentialIssuer::new(SystemClock).expect("issuer");
+        let owner = IdentityBinding::new(
+            "spiffe://tahiti.test/workload/manager",
+            "tenant-a",
+            "workspace-a",
+            "run-a",
+        )
+        .expect("binding")
+        .bind_verified_credential(u64::MAX)
+        .expect("authorization");
+        manager
+            .acquire(
+                &owner,
+                &LeaseRequest::new("lease-1", SANDBOX, 600_000).expect("request"),
+            )
+            .expect("acquire");
+        let target = LeaseTarget::new("lease-1", SANDBOX).expect("target");
+        let (bundle, credential) = issuer
+            .issue(&manager, &owner, &target)
+            .expect("issue")
+            .into_parts();
+        let workspace = Workspace::new();
+        let server = if with_workspace {
+            GuestServer::with_workspace(&bundle, &workspace.path, SystemClock)
+        } else {
+            GuestServer::new(&bundle, SystemClock)
+        }
+        .expect("guest server");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("address");
+        tokio::spawn(async move { server.serve(listener).await });
+        Self {
+            manager,
+            client: GuestChannelClient::new(SystemClock),
+            owner,
+            target,
+            credential,
+            address,
+            workspace,
+        }
+    }
+
+    async fn run(
+        &self,
+        request: &ExecRequest,
+    ) -> Result<(ExecTermination, Output), GuestChannelError> {
+        let mut output = Output::default();
+        let termination = self
+            .client
+            .exec(
+                &self.manager,
+                &self.owner,
+                &self.target,
+                &self.credential,
+                self.address,
+                request,
+                |stream, chunk| match stream {
+                    OutputStream::Stdout => output.stdout.extend_from_slice(chunk),
+                    OutputStream::Stderr => output.stderr.extend_from_slice(chunk),
+                },
+            )
+            .await?;
+        Ok((termination, output))
+    }
+}
+
+fn request(argv: &[&str], cwd: Option<&str>) -> ExecRequest {
+    ExecRequest {
+        version: ProtocolVersion::current(),
+        sandbox_id: SANDBOX.to_owned(),
+        argv: argv.iter().map(|argument| (*argument).to_owned()).collect(),
+        cwd: cwd.map(str::to_owned),
+        timeout_ms: 10_000,
+        scopes: vec![EXEC_SCOPE.to_owned()],
+    }
+}
+
+#[tokio::test]
+async fn id_fixture_streams_non_root_identity_and_exit_status() {
+    let fixture = Fixture::new().await;
+
+    let (termination, output) = fixture
+        .run(&request(&["/usr/bin/id"], None))
+        .await
+        .expect("run id");
+    assert_eq!(termination, ExecTermination::Exited { code: 0 });
+    assert!(output.stdout().starts_with("uid="), "{}", output.stdout());
+
+    let (termination, output) = fixture
+        .run(&request(&["/usr/bin/id", "-u"], None))
+        .await
+        .expect("run id -u");
+    assert_eq!(termination, ExecTermination::Exited { code: 0 });
+    let uid: u32 = output.stdout().trim().parse().expect("numeric uid");
+    assert_ne!(uid, 0, "guest commands must not run as root");
+}
+
+#[tokio::test]
+async fn small_command_streams_stdout_stderr_and_exit_status() {
+    let fixture = Fixture::new().await;
+
+    let (termination, output) = fixture
+        .run(&request(&["/bin/echo", "hello", "world"], None))
+        .await
+        .expect("run echo");
+    assert_eq!(termination, ExecTermination::Exited { code: 0 });
+    assert_eq!(output.stdout(), "hello world\n");
+    assert_eq!(output.stderr, b"");
+
+    let (termination, _output) = fixture
+        .run(&request(&["/usr/bin/false"], None))
+        .await
+        .expect("run false");
+    assert_eq!(termination, ExecTermination::Exited { code: 1 });
+
+    let (termination, output) = fixture
+        .run(&request(&["/bin/ls", "/nonexistent-tahiti-path"], None))
+        .await
+        .expect("run failing ls");
+    assert!(
+        matches!(termination, ExecTermination::Exited { code } if code != 0),
+        "{termination:?}"
+    );
+    assert!(!output.stderr.is_empty(), "stderr must be streamed");
+    assert_eq!(output.stdout, b"");
+}
+
+#[tokio::test]
+async fn shell_injection_string_is_a_literal_argument() {
+    let fixture = Fixture::new().await;
+    let payload = "hello; touch pwned && echo $(id) `id` | tee leak > /dev/null";
+
+    let (termination, output) = fixture
+        .run(&request(&["/bin/echo", payload], None))
+        .await
+        .expect("run echo");
+    assert_eq!(termination, ExecTermination::Exited { code: 0 });
+    assert_eq!(output.stdout(), format!("{payload}\n"));
+    assert!(!fixture.workspace.path.join("pwned").exists());
+    assert!(!fixture.workspace.path.join("leak").exists());
+}
+
+#[tokio::test]
+async fn cwd_is_canonicalized_inside_the_workspace() {
+    let fixture = Fixture::new().await;
+    std::fs::create_dir_all(fixture.workspace.path.join("nested/dir")).expect("nested dir");
+    let root = fixture
+        .workspace
+        .path
+        .canonicalize()
+        .expect("canonical root");
+
+    let (termination, output) = fixture
+        .run(&request(&["/bin/pwd"], Some("nested/dir")))
+        .await
+        .expect("run pwd in nested dir");
+    assert_eq!(termination, ExecTermination::Exited { code: 0 });
+    assert_eq!(
+        output.stdout(),
+        format!("{}\n", root.join("nested/dir").display())
+    );
+
+    let (_termination, output) = fixture
+        .run(&request(&["/bin/pwd"], None))
+        .await
+        .expect("run pwd at root");
+    assert_eq!(output.stdout(), format!("{}\n", root.display()));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unauthorized_cwd_is_rejected() {
+    let fixture = Fixture::new().await;
+    let outside = Workspace::new();
+    std::os::unix::fs::symlink(&outside.path, fixture.workspace.path.join("escape"))
+        .expect("symlink");
+    std::fs::write(fixture.workspace.path.join("file"), b"not a dir").expect("file");
+
+    for cwd in ["..", "../escape", "nested/../.."] {
+        let error = fixture
+            .run(&request(&["/bin/pwd"], Some(cwd)))
+            .await
+            .expect_err("syntactically unsafe cwd must be rejected");
+        assert_eq!(error.code(), GuestChannelErrorCode::InvalidRequest, "{cwd}");
+    }
+    for cwd in ["escape", "missing", "file"] {
+        let error = fixture
+            .run(&request(&["/bin/pwd"], Some(cwd)))
+            .await
+            .expect_err("cwd outside the canonical workspace must be rejected");
+        assert_eq!(error.code(), GuestChannelErrorCode::Rejected, "{cwd}");
+    }
+}
+
+#[tokio::test]
+async fn environment_is_cleared_for_commands() {
+    let fixture = Fixture::new().await;
+
+    let (termination, output) = fixture
+        .run(&request(&["/usr/bin/env"], None))
+        .await
+        .expect("run env");
+    assert_eq!(termination, ExecTermination::Exited { code: 0 });
+    let mut names: Vec<_> = output
+        .stdout()
+        .lines()
+        .filter_map(|line| line.split_once('=').map(|(name, _value)| name))
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["HOME", "PATH"]);
+}
+
+#[tokio::test]
+async fn malformed_argv_is_rejected() {
+    let fixture = Fixture::new().await;
+    let too_many: Vec<&str> = std::iter::once("/bin/echo")
+        .chain(std::iter::repeat_n("x", 128))
+        .collect();
+
+    for argv in [
+        Vec::new(),
+        vec!["echo", "relative"],
+        vec!["/bin/echo", "nul\0byte"],
+        too_many,
+    ] {
+        let error = fixture
+            .run(&request(&argv, None))
+            .await
+            .expect_err("malformed argv must be rejected");
+        assert_eq!(error.code(), GuestChannelErrorCode::InvalidRequest);
+    }
+
+    let error = fixture
+        .run(&request(&["/nonexistent/tahiti-binary"], None))
+        .await
+        .expect_err("missing program must be rejected");
+    assert_eq!(error.code(), GuestChannelErrorCode::Rejected);
+}
+
+#[tokio::test]
+async fn oversized_output_is_bounded_deterministically() {
+    let fixture = Fixture::new().await;
+
+    let (termination, output) = fixture
+        .run(&request(&["/usr/bin/yes"], None))
+        .await
+        .expect("run yes");
+    assert_eq!(termination, ExecTermination::OutputLimitExceeded);
+    assert_eq!(output.stdout.len() + output.stderr.len(), MAX_OUTPUT_BYTES);
+}
+
+#[tokio::test]
+async fn deadline_stops_long_running_command() {
+    let fixture = Fixture::new().await;
+    let mut sleeper = request(&["/bin/sleep", "30"], None);
+    sleeper.timeout_ms = 200;
+
+    let started = Instant::now();
+    let (termination, _output) = fixture.run(&sleeper).await.expect("run sleep");
+    assert_eq!(termination, ExecTermination::TimedOut);
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[tokio::test]
+async fn exec_requires_scope_matching_sandbox_and_active_lease() {
+    let fixture = Fixture::new().await;
+
+    let mut unscoped = request(&["/bin/echo", "x"], None);
+    unscoped.scopes = vec!["fs.read".to_owned()];
+    let error = fixture
+        .run(&unscoped)
+        .await
+        .expect_err("missing exec scope");
+    assert_eq!(error.code(), GuestChannelErrorCode::Forbidden);
+
+    let mut other = request(&["/bin/echo", "x"], None);
+    other.sandbox_id = "sandbox-2".to_owned();
+    let error = fixture.run(&other).await.expect_err("other sandbox");
+    assert_eq!(error.code(), GuestChannelErrorCode::Forbidden);
+
+    fixture
+        .manager
+        .release(&fixture.owner, &fixture.target)
+        .expect("release");
+    let error = fixture
+        .run(&request(&["/bin/echo", "x"], None))
+        .await
+        .expect_err("released lease");
+    assert_eq!(error.code(), GuestChannelErrorCode::Forbidden);
+}
+
+#[tokio::test]
+async fn guest_without_workspace_rejects_exec() {
+    let fixture = Fixture::start(false).await;
+
+    let error = fixture
+        .run(&request(&["/bin/echo", "x"], None))
+        .await
+        .expect_err("guest without a workspace must not execute");
+    assert_eq!(error.code(), GuestChannelErrorCode::Rejected);
+}
+
+/// Disambiguates temp dirs created in the same microsecond by parallel tests.
+static NEXT_TEMP_DIR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct Workspace {
+    path: PathBuf,
+}
+
+impl Workspace {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "tahiti-exec-{}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos(),
+            NEXT_TEMP_DIR.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&path).expect("workspace");
+        Self { path }
+    }
+}
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        let _ignored = std::fs::remove_dir_all(&self.path);
+    }
+}

@@ -1,4 +1,4 @@
-# Tahiti protocol 1.1
+# Tahiti protocol 1.2
 
 The public schema is [`openapi.yaml`](openapi.yaml). JSON request bodies are
 limited to 65,536 bytes and use closed object schemas. Tenant identity is never
@@ -8,6 +8,10 @@ context.
 Sandbox creation requires an `Idempotency-Key` header containing 1–128 ASCII
 letters, digits, dots, underscores, or hyphens. The manager scopes the key with
 authenticated tenant and workspace identity rather than request data.
+
+Version 1.2 adds an optional, workspace-relative `cwd` to `ExecRequest`. It
+contains only normal path components; absolute paths, `.`, `..`, and empty
+components are rejected (ADR-013).
 
 Clients send `Tahiti-Protocol-Version: <major>.<minor>`. A server accepts the
 current major and selects the lower supported minor. A different major fails

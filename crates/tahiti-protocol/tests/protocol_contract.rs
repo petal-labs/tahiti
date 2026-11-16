@@ -143,3 +143,61 @@ fn stable_error_envelope_does_not_echo_untrusted_input() {
     assert!(!envelope.message.contains("secret-value"));
     assert!(!envelope.message.contains("INVALID"));
 }
+
+#[test]
+fn exec_cwd_is_optional_workspace_relative_and_bounded() {
+    let request: ExecRequest = decode(EXEC_FIXTURE).expect("fixture should decode");
+    assert_eq!(request.cwd.as_deref(), Some("src"));
+
+    let without_cwd = String::from_utf8(EXEC_FIXTURE.to_vec())
+        .expect("fixture should be UTF-8")
+        .replace("\"cwd\": \"src\",", "");
+    let request: ExecRequest = decode(without_cwd.as_bytes()).expect("cwd should be optional");
+    assert_eq!(request.cwd, None);
+    let encoded = String::from_utf8(encode(&request).expect("encode")).expect("utf8");
+    assert!(
+        !encoded.contains("cwd"),
+        "absent cwd must not be serialized"
+    );
+
+    let oversized = "a/".repeat(512) + "a";
+    for cwd in [
+        "",
+        "/etc",
+        "..",
+        "../escape",
+        "nested/../../escape",
+        "./nested",
+        "nested/.",
+        "nested//dir",
+        "nested/",
+        "nested\\u0000dir",
+        oversized.as_str(),
+    ] {
+        let payload = String::from_utf8(EXEC_FIXTURE.to_vec())
+            .expect("fixture should be UTF-8")
+            .replace("\"cwd\": \"src\"", &format!("\"cwd\": \"{cwd}\""));
+        let error =
+            decode::<ExecRequest>(payload.as_bytes()).expect_err("unsafe cwd must be rejected");
+        assert_eq!(error.envelope().code, ErrorCode::InvalidRequest, "{cwd}");
+    }
+}
+
+#[test]
+fn exec_environment_cannot_be_injected() {
+    for field in [
+        "\"env\": {\"LD_PRELOAD\": \"/tmp/evil.so\"}",
+        "\"environment\": [\"PATH=/tmp\"]",
+        "\"shell\": true",
+    ] {
+        let payload = String::from_utf8(EXEC_FIXTURE.to_vec())
+            .expect("fixture should be UTF-8")
+            .replace(
+                "\"timeout_ms\": 5000",
+                &format!("\"timeout_ms\": 5000, {field}"),
+            );
+        let error = decode::<ExecRequest>(payload.as_bytes())
+            .expect_err("environment and shell fields must be rejected");
+        assert_eq!(error.envelope().code, ErrorCode::InvalidRequest);
+    }
+}

@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 
-use crate::validation::{validate_argv, validate_identifier, validate_image, validate_scopes};
+use crate::validation::{
+    validate_argv, validate_cwd, validate_identifier, validate_image, validate_scopes,
+};
 use crate::{ProtocolError, ProtocolVersion, Validate};
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -72,6 +74,9 @@ pub struct ExecRequest {
     pub version: ProtocolVersion,
     pub sandbox_id: String,
     pub argv: Vec<String>,
+    /// Workspace-relative working directory; the workspace root when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
     pub timeout_ms: u32,
     pub scopes: Vec<String>,
 }
@@ -81,6 +86,9 @@ impl Validate for ExecRequest {
         self.version.validate()?;
         validate_identifier(&self.sandbox_id)?;
         validate_argv(&self.argv)?;
+        if let Some(cwd) = &self.cwd {
+            validate_cwd(cwd)?;
+        }
         if !(1..=300_000).contains(&self.timeout_ms) {
             return Err(ProtocolError::invalid_request());
         }
