@@ -37,6 +37,8 @@ cargo deny --offline --locked --all-features check advisories bans licenses sour
 ./scripts/test-security-gates.sh dependency
 cargo test -p tahiti-protocol --test protocol_contract
 cargo test -p tahiti-auth --all-targets
+cargo test -p tahiti-threat-harness --all-targets
+cargo run --quiet -p tahiti-threat-harness --bin threat-harness -- security/probes.json
 (cd protocol/go && go generate ./... && go test ./...)
 ```
 
@@ -50,3 +52,6 @@ The public protocol and its format decision are documented in
 Workload authentication and immutable authorization context decisions are in
 [`docs/adr/002-workload-authentication.md`](docs/adr/002-workload-authentication.md)
 and [`docs/adr/003-authorization-context.md`](docs/adr/003-authorization-context.md).
+Threat probe registration and fail-closed outcome policy are documented in
+[`docs/security/threat-probes.md`](docs/security/threat-probes.md) and
+[`docs/adr/011-threat-probe-harness.md`](docs/adr/011-threat-probe-harness.md).
