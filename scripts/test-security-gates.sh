@@ -29,7 +29,8 @@ fn main() {
 }
 EOF
 
-    if "${ROOT_DIR}/scripts/check-unsafe.sh" "${FIXTURE_DIR}/Cargo.toml" \
+    if CARGO_TERM_COLOR=never "${ROOT_DIR}/scripts/check-unsafe.sh" \
+      "${FIXTURE_DIR}/Cargo.toml" \
       >"${FIXTURE_DIR}/unsafe.log" 2>&1; then
       printf 'unsafe-code gate accepted an unsafe fixture\n' >&2
       exit 1
@@ -42,7 +43,7 @@ EOF
     printf 'unsafe-code negative gate passed\n'
     ;;
   dependency)
-    if cargo deny --manifest-path \
+    if CARGO_TERM_COLOR=never cargo deny --manifest-path \
       "${ROOT_DIR}/tests/fixtures/vulnerable/Cargo.toml" \
       --config "${ROOT_DIR}/deny.toml" --offline --locked \
       check advisories >"${FIXTURE_DIR}/dependency.log" 2>&1; then
