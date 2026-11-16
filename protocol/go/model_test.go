@@ -1,0 +1,100 @@
+package protocolfixture
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"os"
+	"testing"
+)
+
+func readFixture[T any](t *testing.T, name string) T {
+	t.Helper()
+	payload, err := os.ReadFile("../fixtures/" + name)
+	if err != nil {
+		t.Fatalf("read fixture: %v", err)
+	}
+
+	decoder := json.NewDecoder(bytes.NewReader(payload))
+	decoder.DisallowUnknownFields()
+	var value T
+	if err := decoder.Decode(&value); err != nil {
+		t.Fatalf("decode fixture: %v", err)
+	}
+	if err := decoder.Decode(&struct{}{}); err != io.EOF {
+		t.Fatalf("fixture must contain one JSON value: %v", err)
+	}
+	return value
+}
+
+func TestGeneratedModelsReadGoldenProtocolValues(t *testing.T) {
+	spec := readFixture[SandboxSpec](t, "sandbox-spec.json")
+	if spec.Version.Major != 1 || spec.Version.Minor != 0 || spec.SandboxId != "sbx_01" {
+		t.Fatalf("unexpected sandbox spec: %#v", spec)
+	}
+	if len(spec.Scopes) != 2 || spec.Scopes[1] != "network.egress" {
+		t.Fatalf("unexpected sandbox scopes: %#v", spec.Scopes)
+	}
+
+	status := readFixture[SandboxStatus](t, "sandbox-status.json")
+	if status.State != Ready {
+		t.Fatalf("unexpected sandbox state: %q", status.State)
+	}
+
+	lease := readFixture[Lease](t, "lease.json")
+	if lease.LeaseId != "lease_01" || lease.ExpiresAtUnixMs != 1_794_787_200_000 {
+		t.Fatalf("unexpected lease: %#v", lease)
+	}
+
+	execRequest := readFixture[ExecRequest](t, "exec-request.json")
+	if len(execRequest.Argv) != 2 || execRequest.Argv[1] != "hello" {
+		t.Fatalf("unexpected exec request: %#v", execRequest)
+	}
+
+	errorEnvelope := readFixture[ErrorEnvelope](t, "error-envelope.json")
+	if errorEnvelope.Code != ErrorCodeInvalidRequest || errorEnvelope.Message != "request is invalid" {
+		t.Fatalf("unexpected error envelope: %#v", errorEnvelope)
+	}
+}
+
+func TestStrictDecoderRejectsTenantIdentity(t *testing.T) {
+	payload := []byte(`{
+		"version":{"major":1,"minor":0},
+		"sandbox_id":"sbx_01",
+		"argv":["true"],
+		"timeout_ms":1000,
+		"scopes":[],
+		"tenant_id":"attacker"
+	}`)
+	decoder := json.NewDecoder(bytes.NewReader(payload))
+	decoder.DisallowUnknownFields()
+	var request ExecRequest
+	if err := decoder.Decode(&request); err == nil {
+		t.Fatal("tenant identity must not be accepted from a request body")
+	}
+}
+
+func TestGeneratedEnumsValidateKnownValues(t *testing.T) {
+	for _, code := range []ErrorCode{
+		ErrorCodeIncompatibleVersion,
+		ErrorCodeInternal,
+		ErrorCodeInvalidRequest,
+		ErrorCodeMessageTooLarge,
+	} {
+		if !code.Valid() {
+			t.Fatalf("generated error code should be valid: %q", code)
+		}
+	}
+	if ErrorCode("unknown").Valid() {
+		t.Fatal("unknown error code must be invalid")
+	}
+
+	for _, state := range []SandboxStatusState{Failed, Pending, Ready, Stopped} {
+		if !state.Valid() {
+			t.Fatalf("generated sandbox state should be valid: %q", state)
+		}
+	}
+	if SandboxStatusState("unknown").Valid() {
+		t.Fatal("unknown sandbox state must be invalid")
+	}
+}

@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/tahiti"]
+members = ["crates/tahiti", "crates/tahiti-protocol"]
 resolver = "3"
 
 [workspace.package]

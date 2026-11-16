@@ -23,6 +23,6 @@ if [[ ! -f "${manifest_path}" ]]; then
   exit 2
 fi
 
-RUSTFLAGS='-Funsafe-code' cargo check --manifest-path "${manifest_path}" \
-  --workspace --all-targets --all-features
+cargo clippy --manifest-path "${manifest_path}" --workspace --all-targets \
+  --all-features --no-deps -- -Funsafe-code
 

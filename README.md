@@ -8,6 +8,8 @@ later changes.
 
 Install [Rustup](https://rustup.rs/). Cargo automatically selects the pinned
 toolchain from `rust-toolchain.toml`.
+Protocol fixture development also requires the Go version pinned in
+`.go-version`.
 
 Install the pinned dependency-policy tool and advisory database:
 
@@ -33,9 +35,14 @@ cargo deny --offline --locked --all-features check advisories bans licenses sour
 ./tests/repository_policy_contract.sh
 ./scripts/test-security-gates.sh unsafe
 ./scripts/test-security-gates.sh dependency
+cargo test -p tahiti-protocol --test protocol_contract
+(cd protocol/go && go generate ./... && go test ./...)
 ```
 
 Bootstrap conventions are recorded in
 [`docs/adr/001-bootstrap-conventions.md`](docs/adr/001-bootstrap-conventions.md).
 Supply-chain and cache policy is recorded in
 [`docs/adr/010-supply-chain-policy.md`](docs/adr/010-supply-chain-policy.md).
+The public protocol and its format decision are documented in
+[`protocol/README.md`](protocol/README.md) and
+[`docs/adr/009-control-protocol.md`](docs/adr/009-control-protocol.md).
