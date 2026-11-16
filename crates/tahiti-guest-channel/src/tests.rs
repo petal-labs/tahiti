@@ -573,3 +573,75 @@ async fn guest_cancels_on_cancel_frame_or_any_further_input() {
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 }
+
+fn file_frame(operation: &str, body: &serde_json::Value) -> Vec<u8> {
+    let mut frame = serde_json::to_vec(&serde_json::json!({
+        "version": serde_json::from_str::<serde_json::Value>(EXEC_VERSION).expect("version"),
+        "operation": operation,
+        operation: body,
+    }))
+    .expect("encode file frame");
+    frame.push(b'\n');
+    frame
+}
+
+fn frame_errors(response: &[u8]) -> Vec<String> {
+    response
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .filter_map(|line| {
+            let value: serde_json::Value = serde_json::from_slice(line).expect("frame json");
+            value["error"].as_str().map(str::to_owned)
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn guest_rejects_unsafe_file_requests_independently_of_manager() {
+    let fixture = Fixture::new();
+    let target = fixture.lease("lease-1", "sandbox-1");
+    let (bundle, credential) = fixture.issue(&target).into_parts();
+    let workspace = TempWorkspace::new("files");
+    std::fs::write(workspace.path.join("a.txt"), b"hello").expect("file");
+    let address = fixture.guest_with_workspace(&bundle, &workspace.path).await;
+    let read = |path: &str, scopes: &[&str]| {
+        serde_json::json!({
+            "version": serde_json::from_str::<serde_json::Value>(EXEC_VERSION).expect("version"),
+            "sandbox_id": "sandbox-1",
+            "path": path,
+            "max_bytes": 32_768,
+            "scopes": scopes,
+        })
+    };
+
+    for (body, expected) in [
+        (read("../escape", &["fs.read"]), "invalid_request"),
+        (read("/etc/passwd", &["fs.read"]), "invalid_request"),
+        (read("a.txt", &["process.exec"]), "rejected"),
+    ] {
+        let response = raw_exchange(
+            address,
+            bundle.binding_name(),
+            manager_identity(&credential),
+            &fixture.clock,
+            &file_frame("read", &body),
+        )
+        .await;
+        assert_eq!(frame_errors(&response), [expected], "{body}");
+    }
+
+    let mut injected = read("a.txt", &["fs.read"]);
+    injected["follow_symlinks"] = serde_json::json!(true);
+    let response = raw_exchange(
+        address,
+        bundle.binding_name(),
+        manager_identity(&credential),
+        &fixture.clock,
+        &file_frame("read", &injected),
+    )
+    .await;
+    assert!(
+        response.is_empty(),
+        "structurally invalid read must not be answered"
+    );
+}

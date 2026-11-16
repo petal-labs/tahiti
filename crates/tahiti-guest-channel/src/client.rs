@@ -1,11 +1,15 @@
 use std::{fmt, net::SocketAddr, sync::Arc, time::Duration};
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rustls::{ClientConfig, RootCertStore, client::WebPkiServerVerifier};
 use rustls_pki_types::PrivateKeyDer;
 use rustls_pki_types::ServerName;
 use tahiti_auth::AuthorizationContext;
 use tahiti_manager::{Clock, LeaseManager, LeaseTarget, ManagerErrorCode, StateStore};
-use tahiti_protocol::ExecRequest;
+use tahiti_protocol::{
+    ExecRequest, FileListRequest, FileListing, FileReadRequest, FileReadResult, MAX_LIST_ENTRIES,
+    ProtocolVersion, Validate,
+};
 use tokio::{
     io::{AsyncBufRead, AsyncWriteExt, BufReader},
     net::TcpStream,
@@ -19,14 +23,32 @@ use crate::{
     clock::ClockTimeProvider,
     crypto_provider,
     exec::{has_exec_scope, validate_exec_request},
+    files::has_read_scope,
     wire::{
-        ExecEvent, GuestRequest, MAX_FRAME_BYTES, MAX_REQUEST_FRAME_BYTES, decode_exec_event,
-        decode_health, encode_frame, read_frame,
+        ExecEvent, FileEvent, GuestRequest, MAX_FRAME_BYTES, MAX_REQUEST_FRAME_BYTES,
+        decode_exec_event, decode_file_event, decode_health, encode_frame, read_frame,
     },
 };
 
+type GuestStream = BufReader<TlsStream<TcpStream>>;
+
 /// How often a running exec re-checks the lease and credential.
 const LEASE_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Everything needed to reach one guest for file reads and listings.
+pub struct FileSession<'a, S, M> {
+    pub manager: &'a LeaseManager<S, M>,
+    pub authorization: &'a AuthorizationContext,
+    pub target: &'a LeaseTarget,
+    pub credential: &'a ManagerCredential,
+    pub address: SocketAddr,
+}
+
+impl<S, M> fmt::Debug for FileSession<'_, S, M> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("FileSession { redacted: true }")
+    }
+}
 
 /// Everything needed to reach one guest for one exec, with its audit sink.
 pub struct ExecSession<'a, S, M> {
@@ -280,6 +302,162 @@ impl<C: Clock + 'static> GuestChannelClient<C> {
             .map_err(|_error| GuestChannelError::internal())
     }
 
+    /// Reads one bounded byte range of a workspace file from the guest bound to
+    /// an active owner lease.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`GuestChannelClient::health_check`] errors, plus
+    /// `InvalidRequest` for an unsafe path or out-of-range limits, `Forbidden`
+    /// for a missing `fs.read` scope or another sandbox, and `NotFound`,
+    /// `NotADirectory`, `IsADirectory`, `UnsupportedFileType`, or `Rejected`
+    /// when the guest refuses the path. Errors never include paths.
+    pub async fn read_file<S: StateStore, M: Clock>(
+        &self,
+        session: &FileSession<'_, S, M>,
+        request: &FileReadRequest,
+    ) -> Result<FileReadResult, GuestChannelError> {
+        request
+            .validate()
+            .map_err(|_error| GuestChannelError::invalid_request())?;
+        self.authorize_files(session, &request.sandbox_id, &request.scopes)?;
+        let frame = encode_frame(
+            &GuestRequest::read(request.clone()),
+            MAX_REQUEST_FRAME_BYTES,
+        )?;
+        let mut stream = self.open_files(session, &frame).await?;
+        tokio::time::timeout(CONNECTION_TIMEOUT, async {
+            let mut data = Vec::new();
+            let mut first = true;
+            loop {
+                match next_file_event(&mut stream, first).await? {
+                    FileEvent::Data(chunk) => {
+                        data.extend_from_slice(&chunk);
+                        if chunk.is_empty() || data.len() > request.max_bytes as usize {
+                            return Err(GuestChannelError::invalid_response());
+                        }
+                    }
+                    FileEvent::ReadEnd {
+                        size,
+                        modified_unix_ms,
+                    } => {
+                        expect_end_of_stream(&mut stream).await?;
+                        let end = request.offset.saturating_add(data.len() as u64);
+                        let result = FileReadResult {
+                            version: ProtocolVersion::current(),
+                            offset: request.offset,
+                            size,
+                            modified_unix_ms,
+                            eof: end >= size,
+                            data: STANDARD.encode(&data),
+                        };
+                        result
+                            .validate()
+                            .map_err(|_error| GuestChannelError::invalid_response())?;
+                        return Ok(result);
+                    }
+                    FileEvent::Error(error) if first => return Err(error.into_channel_error()),
+                    FileEvent::Error(_) | FileEvent::Entry(_) | FileEvent::ListEnd { .. } => {
+                        return Err(GuestChannelError::invalid_response());
+                    }
+                }
+                first = false;
+            }
+        })
+        .await
+        .map_err(|_elapsed| GuestChannelError::unavailable())?
+    }
+
+    /// Lists one workspace directory from the guest bound to an active owner
+    /// lease, sorted by name and bounded to [`tahiti_protocol::MAX_LIST_ENTRIES`].
+    ///
+    /// # Errors
+    ///
+    /// The same errors as [`GuestChannelClient::read_file`].
+    pub async fn list_files<S: StateStore, M: Clock>(
+        &self,
+        session: &FileSession<'_, S, M>,
+        request: &FileListRequest,
+    ) -> Result<FileListing, GuestChannelError> {
+        request
+            .validate()
+            .map_err(|_error| GuestChannelError::invalid_request())?;
+        self.authorize_files(session, &request.sandbox_id, &request.scopes)?;
+        let frame = encode_frame(
+            &GuestRequest::list(request.clone()),
+            MAX_REQUEST_FRAME_BYTES,
+        )?;
+        let mut stream = self.open_files(session, &frame).await?;
+        tokio::time::timeout(CONNECTION_TIMEOUT, async {
+            let mut entries = Vec::new();
+            let mut first = true;
+            loop {
+                match next_file_event(&mut stream, first).await? {
+                    FileEvent::Entry(entry) => {
+                        entries.push(entry);
+                        if entries.len() > MAX_LIST_ENTRIES {
+                            return Err(GuestChannelError::invalid_response());
+                        }
+                    }
+                    FileEvent::ListEnd { omitted } => {
+                        expect_end_of_stream(&mut stream).await?;
+                        let listing = FileListing {
+                            version: ProtocolVersion::current(),
+                            entries,
+                            omitted,
+                        };
+                        // Also rejects an unsorted or duplicated listing.
+                        listing
+                            .validate()
+                            .map_err(|_error| GuestChannelError::invalid_response())?;
+                        return Ok(listing);
+                    }
+                    FileEvent::Error(error) if first => return Err(error.into_channel_error()),
+                    FileEvent::Error(_) | FileEvent::Data(_) | FileEvent::ReadEnd { .. } => {
+                        return Err(GuestChannelError::invalid_response());
+                    }
+                }
+                first = false;
+            }
+        })
+        .await
+        .map_err(|_elapsed| GuestChannelError::unavailable())?
+    }
+
+    fn authorize_files<S: StateStore, M: Clock>(
+        &self,
+        session: &FileSession<'_, S, M>,
+        sandbox_id: &str,
+        scopes: &[String],
+    ) -> Result<(), GuestChannelError> {
+        self.authorize(
+            session.manager,
+            session.authorization,
+            session.target,
+            session.credential,
+        )?;
+        if sandbox_id != session.target.sandbox_id() || !has_read_scope(scopes) {
+            return Err(GuestChannelError::forbidden());
+        }
+        Ok(())
+    }
+
+    async fn open_files<S: StateStore, M: Clock>(
+        &self,
+        session: &FileSession<'_, S, M>,
+        frame: &[u8],
+    ) -> Result<GuestStream, GuestChannelError> {
+        let config = self.config(session.credential)?;
+        let server_name = session.credential.binding.server_name()?;
+        tokio::time::timeout(
+            CONNECTION_TIMEOUT,
+            open(config, server_name, session.address, frame),
+        )
+        .await
+        .map_err(|_elapsed| GuestChannelError::unavailable())?
+        .map(BufReader::new)
+    }
+
     fn authorize<S: StateStore, M: Clock>(
         &self,
         manager: &LeaseManager<S, M>,
@@ -409,5 +587,36 @@ async fn receive_exec<R: AsyncBufRead + Unpin>(
             ExecEvent::Rejected => return Err(GuestChannelError::invalid_response()),
         }
         first = false;
+    }
+}
+
+/// Reads the next file frame. Before the first frame, a closed or failed
+/// stream means the guest refused the client certificate.
+async fn next_file_event(
+    stream: &mut GuestStream,
+    first: bool,
+) -> Result<FileEvent, GuestChannelError> {
+    let failure = if first {
+        GuestChannelError::unauthenticated
+    } else {
+        GuestChannelError::invalid_response
+    };
+    let frame = read_frame(stream, MAX_FRAME_BYTES)
+        .await
+        .map_err(|_error| failure())?;
+    if frame.is_empty() {
+        return Err(failure());
+    }
+    decode_file_event(&frame)
+}
+
+async fn expect_end_of_stream(stream: &mut GuestStream) -> Result<(), GuestChannelError> {
+    let trailing = read_frame(stream, MAX_FRAME_BYTES)
+        .await
+        .map_err(|_error| GuestChannelError::invalid_response())?;
+    if trailing.is_empty() {
+        Ok(())
+    } else {
+        Err(GuestChannelError::invalid_response())
     }
 }

@@ -1,6 +1,8 @@
 use std::{
+    os::fd::OwnedFd,
     path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
+    sync::Arc,
     time::Duration,
 };
 
@@ -66,6 +68,9 @@ impl Default for ExecLimits {
 #[derive(Clone, Debug)]
 pub struct ExecConfig {
     workspace: PathBuf,
+    /// Directory handle opened once; file operations resolve beneath it so a
+    /// later rename or symlink at the workspace path cannot redirect them.
+    root: Arc<OwnedFd>,
     shim: PathBuf,
     limits: ExecLimits,
 }
@@ -89,11 +94,17 @@ impl ExecConfig {
             .ok()
             .filter(|path| path.is_file())
             .ok_or_else(GuestChannelError::invalid_configuration)?;
+        let root = crate::files::open_root(&workspace)?;
         Ok(Self {
             workspace,
+            root: Arc::new(root),
             shim,
             limits: ExecLimits::default(),
         })
+    }
+
+    pub(crate) fn shared_root(&self) -> Arc<OwnedFd> {
+        Arc::clone(&self.root)
     }
 
     /// Replaces the default limits.

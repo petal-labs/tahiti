@@ -1,9 +1,11 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
-use tahiti_protocol::{ExecRequest, ProtocolVersion, Validate, negotiate};
+use tahiti_protocol::{
+    ExecRequest, FileEntry, FileListRequest, FileReadRequest, ProtocolVersion, Validate, negotiate,
+};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt};
 
-use crate::{ExecTermination, GuestChannelError, OutputStream};
+use crate::{ExecTermination, GuestChannelError, OutputStream, files::FileError};
 
 /// Maximum newline-terminated guest-to-manager frame, including the newline.
 pub const MAX_FRAME_BYTES: usize = 4_096;
@@ -17,6 +19,8 @@ pub(crate) enum GuestOperation {
     Exec,
     /// Sent after an exec request to stop it; never valid as a first frame.
     Cancel,
+    Read,
+    List,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -26,30 +30,49 @@ pub(crate) struct GuestRequest {
     pub operation: GuestOperation,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exec: Option<ExecRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read: Option<FileReadRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list: Option<FileListRequest>,
 }
 
 impl GuestRequest {
-    pub(crate) const fn health() -> Self {
+    const fn bare(operation: GuestOperation) -> Self {
         Self {
             version: ProtocolVersion::current(),
-            operation: GuestOperation::Health,
+            operation,
             exec: None,
+            read: None,
+            list: None,
         }
+    }
+
+    pub(crate) const fn health() -> Self {
+        Self::bare(GuestOperation::Health)
     }
 
     pub(crate) fn exec(request: ExecRequest) -> Self {
         Self {
-            version: ProtocolVersion::current(),
-            operation: GuestOperation::Exec,
             exec: Some(request),
+            ..Self::bare(GuestOperation::Exec)
         }
     }
 
     pub(crate) const fn cancel() -> Self {
+        Self::bare(GuestOperation::Cancel)
+    }
+
+    pub(crate) fn read(request: FileReadRequest) -> Self {
         Self {
-            version: ProtocolVersion::current(),
-            operation: GuestOperation::Cancel,
-            exec: None,
+            read: Some(request),
+            ..Self::bare(GuestOperation::Read)
+        }
+    }
+
+    pub(crate) fn list(request: FileListRequest) -> Self {
+        Self {
+            list: Some(request),
+            ..Self::bare(GuestOperation::List)
         }
     }
 }
@@ -227,9 +250,17 @@ pub(crate) fn encode_frame(
 pub(crate) fn decode_request(frame: &[u8]) -> Option<(GuestRequest, ProtocolVersion)> {
     let body = complete_frame(frame, MAX_REQUEST_FRAME_BYTES)?;
     let request: GuestRequest = serde_json::from_slice(body).ok()?;
+    // Exactly the body belonging to the operation, and no other.
+    let bodies = (
+        request.exec.is_some(),
+        request.read.is_some(),
+        request.list.is_some(),
+    );
     let well_formed = match request.operation {
-        GuestOperation::Health => request.exec.is_none(),
-        GuestOperation::Exec => request.exec.is_some(),
+        GuestOperation::Health => bodies == (false, false, false),
+        GuestOperation::Exec => bodies == (true, false, false),
+        GuestOperation::Read => bodies == (false, true, false),
+        GuestOperation::List => bodies == (false, false, true),
         GuestOperation::Cancel => false,
     };
     if !well_formed {
@@ -282,4 +313,137 @@ fn complete_frame(frame: &[u8], limit: usize) -> Option<&[u8]> {
     }
     let body = frame.strip_suffix(b"\n")?;
     (!body.contains(&b'\n')).then_some(body)
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum FileFrameKind {
+    Data,
+    Entry,
+    End,
+    Error,
+}
+
+/// One guest-to-manager frame of a read or list reply.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FileFrame {
+    version: ProtocolVersion,
+    kind: FileFrameKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    data: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    entry: Option<FileEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    modified_unix_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    omitted: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    error: Option<FileError>,
+}
+
+/// A validated file reply event decoded by the manager.
+pub(crate) enum FileEvent {
+    Data(Vec<u8>),
+    Entry(FileEntry),
+    ReadEnd { size: u64, modified_unix_ms: u64 },
+    ListEnd { omitted: u32 },
+    Error(FileError),
+}
+
+impl FileFrame {
+    const fn empty(version: ProtocolVersion, kind: FileFrameKind) -> Self {
+        Self {
+            version,
+            kind,
+            data: None,
+            entry: None,
+            size: None,
+            modified_unix_ms: None,
+            omitted: None,
+            error: None,
+        }
+    }
+
+    pub(crate) fn data(version: ProtocolVersion, data: &[u8]) -> Self {
+        Self {
+            data: Some(STANDARD.encode(data)),
+            ..Self::empty(version, FileFrameKind::Data)
+        }
+    }
+
+    pub(crate) fn entry(version: ProtocolVersion, entry: FileEntry) -> Self {
+        Self {
+            entry: Some(entry),
+            ..Self::empty(version, FileFrameKind::Entry)
+        }
+    }
+
+    pub(crate) fn read_end(version: ProtocolVersion, size: u64, modified_unix_ms: u64) -> Self {
+        Self {
+            size: Some(size),
+            modified_unix_ms: Some(modified_unix_ms),
+            ..Self::empty(version, FileFrameKind::End)
+        }
+    }
+
+    pub(crate) fn list_end(version: ProtocolVersion, omitted: u32) -> Self {
+        Self {
+            omitted: Some(omitted),
+            ..Self::empty(version, FileFrameKind::End)
+        }
+    }
+
+    pub(crate) fn error(version: ProtocolVersion, error: FileError) -> Self {
+        Self {
+            error: Some(error),
+            ..Self::empty(version, FileFrameKind::Error)
+        }
+    }
+
+    fn into_event(self) -> Option<FileEvent> {
+        self.version.validate().ok()?;
+        let Self {
+            kind,
+            data,
+            entry,
+            size,
+            modified_unix_ms,
+            omitted,
+            error,
+            ..
+        } = self;
+        match (kind, data, entry, size, modified_unix_ms, omitted, error) {
+            (FileFrameKind::Data, Some(data), None, None, None, None, None) => {
+                Some(FileEvent::Data(STANDARD.decode(data).ok()?))
+            }
+            (FileFrameKind::Entry, None, Some(entry), None, None, None, None) => {
+                entry.validate().ok()?;
+                Some(FileEvent::Entry(entry))
+            }
+            (FileFrameKind::End, None, None, Some(size), Some(modified_unix_ms), None, None) => {
+                Some(FileEvent::ReadEnd {
+                    size,
+                    modified_unix_ms,
+                })
+            }
+            (FileFrameKind::End, None, None, None, None, Some(omitted), None) => {
+                Some(FileEvent::ListEnd { omitted })
+            }
+            (FileFrameKind::Error, None, None, None, None, None, Some(error)) => {
+                Some(FileEvent::Error(error))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Strictly decodes one file reply event from a guest.
+pub(crate) fn decode_file_event(frame: &[u8]) -> Result<FileEvent, GuestChannelError> {
+    complete_frame(frame, MAX_FRAME_BYTES)
+        .and_then(|body| serde_json::from_slice::<FileFrame>(body).ok())
+        .and_then(FileFrame::into_event)
+        .ok_or_else(GuestChannelError::invalid_response)
 }
