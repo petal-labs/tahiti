@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "suite_id": "tahiti-container-vm",
+  "probes": [
+    {
+      "id": "THREAT-KNOWN-NEGATIVE-001",
+      "label": "container-vm",
+      "required": true,
+      "enabled": true,
+      "timeout_ms": 1000,
+      "command": "probes/detect-known-negative.sh",
+      "args": ["fixtures/known-negative.txt"],
+      "expected_exit_code": 0
+    }
+  ]
+}
