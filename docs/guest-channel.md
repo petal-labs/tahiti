@@ -2,7 +2,8 @@
 
 The `tahiti-guest-channel` crate connects the manager to the helper running in
 each sandbox. ADR-012 records the channel design, ADR-013 the exec design, and
-ADR-014 process-tree cancellation and budgets.
+ADR-014 process-tree cancellation and budgets, and ADR-015 confined workspace
+reads.
 
 ## Credentials and lifetime
 
@@ -75,6 +76,23 @@ every termination path, kills every remaining descendant, including `setsid`
 and double-fork escapees on Linux. Pod CPU, memory, and storage limits remain
 authoritative. Audit events record the outcome, the cancel reason, and the
 output byte count, but never argv or output.
+
+## Reading and listing files
+
+`GuestChannelClient::read_file` and `list_files` take a `FileSession` (manager,
+authorization, lease target, credential, and guest address) and a protocol
+`FileReadRequest` or `FileListRequest`. A request must declare the `fs.read`
+scope (`FS_READ_SCOPE`) and target the lease's sandbox.
+
+- A read returns at most 32,768 bytes per call; use `offset` to read larger
+  files in pages.
+- A listing returns at most 1,000 entries sorted by name, with `omitted`
+  counting the rest.
+- The guest resolves every path component beneath its workspace handle without
+  following symlinks. It refuses symlinks, files with more than one hard link,
+  and FIFOs, sockets, and devices with `unsupported_file_type`.
+- Other errors are `invalid_request`, `not_found`, `not_a_directory`,
+  `is_a_directory`, and `rejected`. None of them contains a path.
 
 ## Running the guest helper
 
