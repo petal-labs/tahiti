@@ -1,6 +1,7 @@
 use std::{
     fmt,
     net::SocketAddr,
+    path::{Path, PathBuf},
     sync::{Arc, RwLock},
     time::Duration,
 };
@@ -8,22 +9,26 @@ use std::{
 use rustls::{RootCertStore, ServerConfig, server::WebPkiClientVerifier};
 use tahiti_manager::Clock;
 use tokio::{
-    io::AsyncWriteExt,
+    io::{AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
     sync::Semaphore,
 };
-use tokio_rustls::TlsAcceptor;
+use tokio_rustls::{TlsAcceptor, server::TlsStream};
 
 use crate::{
     GuestBinding, GuestBundle, GuestChannelError, GuestHealth,
     clock::ClockTimeProvider,
-    crypto_provider,
-    wire::{decode_request, encode_frame, read_frame},
+    crypto_provider, exec,
+    wire::{
+        GuestOperation, GuestRequest, MAX_FRAME_BYTES, MAX_REQUEST_FRAME_BYTES, decode_request,
+        encode_frame, read_frame,
+    },
 };
 
 /// Maximum simultaneously served manager connections per guest.
 pub const MAX_CONCURRENT_CONNECTIONS: usize = 16;
-/// Deadline covering the TLS handshake, request, and response of one connection.
+/// Deadline for the TLS handshake and request, and for each health response.
+/// An execution is additionally bounded by its own request deadline.
 pub const CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Unprivileged guest endpoint that answers only its bound manager credential.
@@ -35,6 +40,7 @@ pub struct GuestServer {
 struct Inner {
     active: RwLock<Arc<Active>>,
     clock: Arc<dyn Clock>,
+    workspace: Option<PathBuf>,
 }
 
 struct Active {
@@ -44,7 +50,8 @@ struct Active {
 }
 
 impl GuestServer {
-    /// Creates a guest endpoint from a validated, unexpired bundle.
+    /// Creates a health-only guest endpoint from a validated, unexpired bundle.
+    /// It rejects every exec request.
     ///
     /// # Errors
     ///
@@ -53,12 +60,38 @@ impl GuestServer {
         bundle: &GuestBundle,
         clock: impl Clock + 'static,
     ) -> Result<Self, GuestChannelError> {
-        let clock: Arc<dyn Clock> = Arc::new(clock);
+        Self::build(bundle, None, Arc::new(clock))
+    }
+
+    /// Creates a guest endpoint that executes requests confined to `workspace`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidWorkspace` unless `workspace` canonicalizes to a
+    /// directory, plus the errors of [`GuestServer::new`].
+    pub fn with_workspace(
+        bundle: &GuestBundle,
+        workspace: &Path,
+        clock: impl Clock + 'static,
+    ) -> Result<Self, GuestChannelError> {
+        let workspace = std::fs::canonicalize(workspace)
+            .ok()
+            .filter(|path| path.is_dir())
+            .ok_or_else(GuestChannelError::invalid_workspace)?;
+        Self::build(bundle, Some(workspace), Arc::new(clock))
+    }
+
+    fn build(
+        bundle: &GuestBundle,
+        workspace: Option<PathBuf>,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self, GuestChannelError> {
         let active = activate(bundle, &clock)?;
         Ok(Self {
             inner: Arc::new(Inner {
                 active: RwLock::new(Arc::new(active)),
                 clock,
+                workspace,
             }),
         })
     }
@@ -83,7 +116,7 @@ impl GuestServer {
         Ok(())
     }
 
-    /// Serves health checks until the listener fails.
+    /// Serves health checks and executions until the listener fails.
     ///
     /// Connections beyond [`MAX_CONCURRENT_CONNECTIONS`] are dropped
     /// immediately. Every authentication, framing, or expiry failure closes the
@@ -105,8 +138,7 @@ impl GuestServer {
             let inner = Arc::clone(&self.inner);
             tokio::spawn(async move {
                 let _permit = permit;
-                let _outcome =
-                    tokio::time::timeout(CONNECTION_TIMEOUT, handle(&inner, stream)).await;
+                let _outcome = handle(&inner, stream).await;
             });
         }
     }
@@ -152,11 +184,49 @@ fn activate(bundle: &GuestBundle, clock: &Arc<dyn Clock>) -> Result<Active, Gues
 }
 
 async fn handle(inner: &Inner, stream: TcpStream) -> Option<()> {
+    let (mut tls, request, version) =
+        tokio::time::timeout(CONNECTION_TIMEOUT, authenticate(inner, stream))
+            .await
+            .ok()??;
+    match (request.operation, request.exec) {
+        (GuestOperation::Health, None) => {
+            let response = encode_frame(&GuestHealth::ok(version), MAX_FRAME_BYTES).ok()?;
+            tokio::time::timeout(CONNECTION_TIMEOUT, async {
+                tls.write_all(&response).await.ok()?;
+                tls.shutdown().await.ok()
+            })
+            .await
+            .ok()?
+        }
+        (GuestOperation::Exec, Some(exec)) => {
+            // The child's own deadline is enforced inside `exec::run`; this
+            // outer bound also covers a manager that stops reading output.
+            let budget = Duration::from_millis(u64::from(exec.timeout_ms))
+                .saturating_add(CONNECTION_TIMEOUT);
+            tokio::time::timeout(
+                budget,
+                exec::run(&mut tls, inner.workspace.as_deref(), &exec, version),
+            )
+            .await
+            .ok()?
+        }
+        _ => None,
+    }
+}
+
+async fn authenticate(
+    inner: &Inner,
+    stream: TcpStream,
+) -> Option<(
+    BufReader<TlsStream<TcpStream>>,
+    GuestRequest,
+    tahiti_protocol::ProtocolVersion,
+)> {
     let active = Arc::clone(&*inner.active.read().ok()?);
     if inner.clock.now_unix_ms().ok()? / 1_000 >= active.not_after_unix_seconds {
         return None;
     }
-    let mut tls = TlsAcceptor::from(Arc::clone(&active.config))
+    let tls = TlsAcceptor::from(Arc::clone(&active.config))
         .accept(stream)
         .await
         .ok()?;
@@ -169,9 +239,8 @@ async fn handle(inner: &Inner, stream: TcpStream) -> Option<()> {
             .verify_is_valid_for_subject_name(&server_name)
             .ok()?;
     }
-    let frame = read_frame(&mut tls).await.ok()?;
-    let (_request, version) = decode_request(&frame)?;
-    let response = encode_frame(&GuestHealth::ok(version)).ok()?;
-    tls.write_all(&response).await.ok()?;
-    tls.shutdown().await.ok()
+    let mut tls = BufReader::new(tls);
+    let frame = read_frame(&mut tls, MAX_REQUEST_FRAME_BYTES).await.ok()?;
+    let (request, version) = decode_request(&frame)?;
+    Some((tls, request, version))
 }

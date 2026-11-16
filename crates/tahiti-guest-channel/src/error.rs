@@ -10,6 +10,9 @@ pub enum GuestChannelErrorCode {
     Unavailable,
     InvalidResponse,
     InvalidBundle,
+    InvalidRequest,
+    InvalidWorkspace,
+    Rejected,
     Privileged,
     Internal,
 }
@@ -66,6 +69,30 @@ impl GuestChannelError {
             GuestChannelErrorCode::InvalidBundle,
             ErrorCode::Configuration,
             "guest credential bundle is invalid",
+        )
+    }
+
+    pub(crate) fn invalid_request() -> Self {
+        Self::new(
+            GuestChannelErrorCode::InvalidRequest,
+            ErrorCode::InvalidRequest,
+            "guest channel request is invalid",
+        )
+    }
+
+    pub(crate) fn invalid_workspace() -> Self {
+        Self::new(
+            GuestChannelErrorCode::InvalidWorkspace,
+            ErrorCode::Configuration,
+            "guest workspace is invalid",
+        )
+    }
+
+    pub(crate) fn rejected() -> Self {
+        Self::new(
+            GuestChannelErrorCode::Rejected,
+            ErrorCode::Forbidden,
+            "guest rejected the request",
         )
     }
 

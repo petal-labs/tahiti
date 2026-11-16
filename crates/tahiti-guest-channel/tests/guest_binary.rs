@@ -6,8 +6,11 @@ use std::{
 };
 
 use tahiti_auth::IdentityBinding;
-use tahiti_guest_channel::{GuestChannelClient, GuestCredentialIssuer};
+use tahiti_guest_channel::{
+    EXEC_SCOPE, ExecTermination, GuestChannelClient, GuestCredentialIssuer, OutputStream,
+};
 use tahiti_manager::{LeaseManager, LeaseRequest, LeaseTarget, MemoryStateStore, SystemClock};
+use tahiti_protocol::{ExecRequest, ProtocolVersion};
 
 const BINARY: &str = env!("CARGO_BIN_EXE_tahiti-guest");
 
@@ -20,13 +23,15 @@ impl Drop for Guest {
     }
 }
 
-fn guest_command(bundle: &Path, address: SocketAddr) -> Command {
+fn guest_command(bundle: &Path, workspace: &Path, address: SocketAddr) -> Command {
     let mut command = Command::new(BINARY);
     command
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .arg("--bundle")
         .arg(bundle)
+        .arg("--workspace")
+        .arg(workspace)
         .arg("--listen")
         .arg(address.to_string())
         .stdin(Stdio::null())
@@ -78,8 +83,10 @@ async fn guest_binary_serves_only_its_authorized_manager() {
         .expect("chmod bundle");
 
     let address = free_address();
+    let workspace = root.path.join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace");
     let _guest = Guest(
-        guest_command(&bundle_path, address)
+        guest_command(&bundle_path, &workspace, address)
             .spawn()
             .expect("spawn guest"),
     );
@@ -97,6 +104,34 @@ async fn guest_binary_serves_only_its_authorized_manager() {
         }
     };
     assert!(health.is_ok());
+
+    let request = ExecRequest {
+        version: ProtocolVersion::current(),
+        sandbox_id: "sandbox-1".to_owned(),
+        argv: vec!["/bin/echo".to_owned(), "from guest".to_owned()],
+        cwd: None,
+        timeout_ms: 5_000,
+        scopes: vec![EXEC_SCOPE.to_owned()],
+    };
+    let mut stdout = Vec::new();
+    let termination = client
+        .exec(
+            &manager,
+            &owner,
+            &target,
+            &credential,
+            address,
+            &request,
+            |stream, chunk| {
+                if stream == OutputStream::Stdout {
+                    stdout.extend_from_slice(chunk);
+                }
+            },
+        )
+        .await
+        .expect("exec through guest binary");
+    assert_eq!(termination, ExecTermination::Exited { code: 0 });
+    assert_eq!(stdout, b"from guest\n");
 }
 
 #[cfg(unix)]
@@ -105,7 +140,7 @@ fn guest_binary_refuses_ambient_credentials_and_bad_arguments() {
     let root = TempRoot::new();
     let bundle_path = root.path.join("missing.json");
 
-    let output = guest_command(&bundle_path, free_address())
+    let output = guest_command(&bundle_path, &root.path, free_address())
         .env("AWS_SECRET_ACCESS_KEY", "fixture-secret")
         .output()
         .expect("run guest");
@@ -116,7 +151,7 @@ fn guest_binary_refuses_ambient_credentials_and_bad_arguments() {
         "tahiti-guest: guest helper environment is privileged\n"
     );
 
-    let output = guest_command(&bundle_path, free_address())
+    let output = guest_command(&bundle_path, &root.path, free_address())
         .output()
         .expect("run guest");
     assert_eq!(output.status.code(), Some(1));
@@ -132,6 +167,9 @@ fn guest_binary_refuses_ambient_credentials_and_bad_arguments() {
     assert_eq!(output.status.code(), Some(2));
 }
 
+/// Disambiguates temp dirs created in the same microsecond by parallel tests.
+static NEXT_TEMP_DIR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 struct TempRoot {
     path: PathBuf,
 }
@@ -139,12 +177,13 @@ struct TempRoot {
 impl TempRoot {
     fn new() -> Self {
         let path = std::env::temp_dir().join(format!(
-            "tahiti-guest-binary-{}-{}",
+            "tahiti-guest-binary-{}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .expect("clock")
-                .as_nanos()
+                .as_nanos(),
+            NEXT_TEMP_DIR.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&path).expect("temp root");
         Self { path }

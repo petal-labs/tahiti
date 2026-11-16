@@ -510,6 +510,9 @@ fn bundle_file_must_be_owner_only() {
     GuestBundle::load(&path).expect("owner-only bundle loads");
 }
 
+/// Disambiguates temp dirs created in the same microsecond by parallel tests.
+static NEXT_TEMP_DIR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 struct TempRoot {
     path: PathBuf,
 }
@@ -517,12 +520,13 @@ struct TempRoot {
 impl TempRoot {
     fn new(label: &str) -> Self {
         let path = std::env::temp_dir().join(format!(
-            "tahiti-guest-{label}-{}-{}",
+            "tahiti-guest-{label}-{}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .expect("clock")
-                .as_nanos()
+                .as_nanos(),
+            NEXT_TEMP_DIR.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&path).expect("temp root");
         Self { path }
