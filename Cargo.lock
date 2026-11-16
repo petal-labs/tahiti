@@ -1356,6 +1356,7 @@ dependencies = [
  "sha2",
  "tahiti-auth",
  "tahiti-driver",
+ "tahiti-manager",
  "tahiti-protocol",
  "tokio",
 ]

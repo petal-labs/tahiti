@@ -9,6 +9,10 @@ use tahiti_driver::{
     CancellationToken, DriverErrorCode, LeasedSandboxDriver, ReconcileDriver, ReconcileTarget,
     SandboxDriver, SandboxTarget,
 };
+use tahiti_manager::{
+    FakeClock, LeaseManager, LeaseRequest, LeaseTarget, MemoryLifecycleAuditSink, MemoryStateStore,
+    ReconcileStatus,
+};
 use tahiti_protocol::{ProtocolVersion, SandboxSpec, SandboxState};
 
 use crate::{
@@ -129,6 +133,60 @@ async fn valid_request_creates_owned_sandbox_and_reaches_ready() {
         .await
         .expect("status must succeed");
     assert_eq!(observed.state, SandboxState::Ready);
+}
+
+#[tokio::test]
+async fn phase_one_gate_releases_and_reaps_after_manager_restart() {
+    let api = Arc::new(FakeApi::default());
+    let driver = KubernetesSandboxDriver::with_api(api.clone());
+    let authorization = authorization();
+    let cancellation = CancellationToken::new();
+    let store = MemoryStateStore::new();
+    let manager = LeaseManager::open(store.clone(), FakeClock::new(1_000)).expect("open manager");
+    manager
+        .acquire(
+            &authorization,
+            &LeaseRequest::new("lease-1", "sandbox-1", 500).expect("lease request"),
+        )
+        .expect("acquire lease");
+
+    let created = driver
+        .create_leased(
+            &authorization,
+            &spec("registry.test/workload@sha256:111"),
+            "lease-1",
+            &cancellation,
+        )
+        .await
+        .expect("create leased sandbox");
+    assert_eq!(created.state, SandboxState::Pending);
+    let name = api.only_name();
+    api.mark_ready(&name);
+    assert_eq!(
+        driver
+            .status(&authorization, &target(), &cancellation)
+            .await
+            .expect("observe ready sandbox")
+            .state,
+        SandboxState::Ready
+    );
+
+    manager
+        .release(
+            &authorization,
+            &LeaseTarget::new("lease-1", "sandbox-1").expect("lease target"),
+        )
+        .expect("release lease");
+    drop(manager);
+
+    let restarted = LeaseManager::open(store, FakeClock::new(1_001)).expect("restart manager");
+    let report = restarted
+        .reconcile_once(&driver, &MemoryLifecycleAuditSink::new(), &cancellation)
+        .await
+        .expect("reconcile released sandbox");
+    assert_eq!(report.status(), ReconcileStatus::Reaped);
+    assert!(!api.contains(&name));
+    assert_eq!(api.deleted_uids(), vec!["uid-1"]);
 }
 
 #[tokio::test]
