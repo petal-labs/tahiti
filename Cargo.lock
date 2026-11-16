@@ -1375,6 +1375,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tahiti-auth",
+ "tahiti-driver",
  "tahiti-protocol",
 ]
 

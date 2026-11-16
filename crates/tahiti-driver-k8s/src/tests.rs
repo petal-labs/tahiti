@@ -5,7 +5,10 @@ use std::{
 
 use serde_json::{Value, json};
 use tahiti_auth::{AuthorizationContext, IdentityBinding};
-use tahiti_driver::{CancellationToken, DriverErrorCode, SandboxDriver, SandboxTarget};
+use tahiti_driver::{
+    CancellationToken, DriverErrorCode, LeasedSandboxDriver, ReconcileDriver, ReconcileTarget,
+    SandboxDriver, SandboxTarget,
+};
 use tahiti_protocol::{ProtocolVersion, SandboxSpec, SandboxState};
 
 use crate::{
@@ -17,6 +20,7 @@ use crate::{
 const TENANT_LABEL: &str = "tahiti.dev/tenant";
 const WORKSPACE_LABEL: &str = "tahiti.dev/workspace";
 const RUN_LABEL: &str = "tahiti.dev/run";
+const LEASE_LABEL: &str = "tahiti.dev/lease";
 
 #[test]
 fn vetted_template_is_hardened_owned_and_pinned_to_kata() {
@@ -278,6 +282,106 @@ async fn cancellation_prevents_create_and_destroy_mutations() {
     assert_eq!(api.deleted(), Vec::<String>::new());
 }
 
+#[tokio::test]
+async fn leased_resource_is_observed_and_reaped_with_uid_precondition() {
+    let api = Arc::new(FakeApi::default());
+    let driver = KubernetesSandboxDriver::with_api(api.clone());
+    let cancellation = CancellationToken::new();
+    driver
+        .create_leased(
+            &authorization(),
+            &spec("registry.test/workload@sha256:111"),
+            "lease-1",
+            &cancellation,
+        )
+        .await
+        .expect("create leased sandbox");
+    let target = reconcile_target("workspace-a", "lease-1");
+    let observation = driver
+        .observe(&target, &cancellation)
+        .await
+        .expect("observe")
+        .expect("resource present");
+    assert_eq!(observation.resource_uid(), "uid-1");
+
+    driver
+        .reap(&target, &observation, &cancellation)
+        .await
+        .expect("reap exact observation");
+    assert_eq!(api.deleted_uids(), vec!["uid-1"]);
+}
+
+#[tokio::test]
+async fn altered_labels_cannot_be_reaped() {
+    let api = Arc::new(FakeApi::default());
+    let driver = KubernetesSandboxDriver::with_api(api.clone());
+    let cancellation = CancellationToken::new();
+    driver
+        .create_leased(
+            &authorization(),
+            &spec("registry.test/workload@sha256:111"),
+            "lease-1",
+            &cancellation,
+        )
+        .await
+        .expect("create leased sandbox");
+    let name = api.only_name();
+    let target = reconcile_target("workspace-a", "lease-1");
+    let observation = driver
+        .observe(&target, &cancellation)
+        .await
+        .expect("observe")
+        .expect("resource present");
+    api.set_label(&name, LEASE_LABEL, "lease-attacker");
+
+    let error = driver
+        .reap(&target, &observation, &cancellation)
+        .await
+        .expect_err("altered lease label must fail closed");
+    assert_eq!(error.code(), DriverErrorCode::NotFound);
+    assert!(api.contains(&name));
+    assert_eq!(api.deleted(), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn cross_workspace_and_stale_observations_cannot_delete() {
+    let api = Arc::new(FakeApi::default());
+    let driver = KubernetesSandboxDriver::with_api(api.clone());
+    let cancellation = CancellationToken::new();
+    driver
+        .create_leased(
+            &authorization(),
+            &spec("registry.test/workload@sha256:111"),
+            "lease-1",
+            &cancellation,
+        )
+        .await
+        .expect("create leased sandbox");
+    let name = api.only_name();
+    let target = reconcile_target("workspace-a", "lease-1");
+    let observation = driver
+        .observe(&target, &cancellation)
+        .await
+        .expect("observe")
+        .expect("resource present");
+
+    let other_workspace = reconcile_target("workspace-b", "lease-1");
+    driver
+        .reap(&other_workspace, &observation, &cancellation)
+        .await
+        .expect("other workspace has no matching resource");
+    assert!(api.contains(&name));
+
+    api.set_uid(&name, "uid-2");
+    let stale = driver
+        .reap(&target, &observation, &cancellation)
+        .await
+        .expect_err("stale UID must not delete replacement");
+    assert_eq!(stale.code(), DriverErrorCode::Conflict);
+    assert!(api.contains(&name));
+    assert_eq!(api.deleted(), Vec::<String>::new());
+}
+
 #[test]
 fn configuration_rejects_invalid_namespaces_and_has_no_runtime_override() {
     let config = KubernetesDriverConfig::new("tahiti-system").expect("valid namespace");
@@ -315,6 +419,18 @@ fn spec(image: &str) -> SandboxSpec {
 
 fn target() -> SandboxTarget {
     SandboxTarget::new(ProtocolVersion::current(), "sandbox-1".to_owned()).expect("target fixture")
+}
+
+fn reconcile_target(workspace: &str, lease_id: &str) -> ReconcileTarget {
+    ReconcileTarget::new(
+        ProtocolVersion::current(),
+        "tenant-a",
+        workspace,
+        "run-a",
+        lease_id,
+        "sandbox-1",
+    )
+    .expect("reconcile target")
 }
 
 #[derive(Default)]
@@ -358,6 +474,15 @@ impl FakeApi {
         let mut state = self.state.lock().expect("fake lock");
         state.resources.get_mut(name).expect("resource")["spec"]["podTemplate"]["spec"]["runtimeClassName"] =
             Value::String(runtime.to_owned());
+    }
+
+    fn set_uid(&self, name: &str, uid: &str) {
+        self.state
+            .lock()
+            .expect("fake lock")
+            .resources
+            .get_mut(name)
+            .expect("resource")["metadata"]["uid"] = Value::String(uid.to_owned());
     }
 
     fn insert(&self, name: &str, resource: Value) {

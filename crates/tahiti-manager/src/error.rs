@@ -11,6 +11,9 @@ pub enum ManagerErrorCode {
     InvalidTransition,
     ExpiredAuthorization,
     Capacity,
+    Reconciliation,
+    RetriesExhausted,
+    Audit,
     Persistence,
     Internal,
 }
@@ -75,6 +78,30 @@ impl ManagerError {
             ManagerErrorCode::Capacity,
             ErrorCode::Internal,
             "manager capacity is exhausted",
+        )
+    }
+
+    pub(crate) fn reconciliation() -> Self {
+        Self::new(
+            ManagerErrorCode::Reconciliation,
+            ErrorCode::Internal,
+            "sandbox reconciliation failed",
+        )
+    }
+
+    pub(crate) fn retries_exhausted() -> Self {
+        Self::new(
+            ManagerErrorCode::RetriesExhausted,
+            ErrorCode::Internal,
+            "sandbox cleanup retry budget is exhausted",
+        )
+    }
+
+    pub(crate) fn audit() -> Self {
+        Self::new(
+            ManagerErrorCode::Audit,
+            ErrorCode::Internal,
+            "lifecycle audit storage failed",
         )
     }
 

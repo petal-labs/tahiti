@@ -32,6 +32,8 @@ assert_contains crates/tahiti-driver-k8s/src/manifest.rs '"hostNetwork": false'
 assert_contains crates/tahiti-driver-k8s/src/manifest.rs '"privileged": false'
 assert_contains .github/workflows/ci.yml 'name: Kubernetes sandbox driver'
 assert_contains .github/workflows/ci.yml 'cargo test -p tahiti-driver-k8s --all-targets'
+assert_contains crates/tahiti-driver-k8s/src/manifest.rs 'tahiti.dev/lease'
+assert_contains crates/tahiti-driver-k8s/src/driver.rs 'impl ReconcileDriver for KubernetesSandboxDriver'
 
 if grep -REq 'RuntimeClass.*(gvisor|runc)|runtime_class.*(gvisor|runc)' \
   "${ROOT_DIR}/crates/tahiti-driver-k8s/src"; then

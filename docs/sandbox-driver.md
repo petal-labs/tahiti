@@ -26,6 +26,9 @@ boundaries and are not implied by a sandbox lifecycle handle.
   run. Ownership mismatches return the same not-found error as absent resources.
 - Driver lookup is explicit. Invalid and unconfigured names fail closed; there
   is no default or runtime fallback.
+- `LeasedSandboxDriver` creates resources carrying the manager lease identity.
+  `ReconcileDriver` observes an immutable resource UID and reaps only after
+  revalidating the complete tenant/workspace/run/sandbox/lease binding.
 
 The deterministic fake begins at `pending`, permits controlled transitions to
 `ready` or `failed`, and preserves terminal observations. It exists for manager
@@ -45,6 +48,12 @@ volumes, applies tenant/workspace/run ownership labels to both Sandbox and Pod,
 and rejects observations whose isolation fields have drifted. Destroy first
 checks those ownership labels and then deletes one deterministic resource name,
 never a caller-supplied selector.
+
+Leased creation adds a bounded lease label. Reconciliation recomputes the
+deterministic resource name from trusted manager state, checks every ownership
+label, compares the current UID with the prior observation, and uses that UID as
+a Kubernetes deletion precondition. Missing resources are idempotent success;
+label drift and replaced resources fail closed.
 
 Agent Sandbox `Ready` conditions map to the stable protocol states. Stale or
 transient conditions remain `pending`; terminal Pod/configuration failures map

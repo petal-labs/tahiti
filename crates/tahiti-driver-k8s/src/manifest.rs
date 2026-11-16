@@ -3,8 +3,8 @@ use std::fmt::Write;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tahiti_auth::AuthorizationContext;
-use tahiti_driver::DriverError;
-use tahiti_protocol::{SandboxSpec, Validate};
+use tahiti_driver::{DriverError, ReconcileTarget};
+use tahiti_protocol::{Lease, ProtocolVersion, SandboxSpec, Validate};
 
 use crate::config::RUNTIME_CLASS;
 
@@ -14,14 +14,39 @@ pub(crate) const RUN_LABEL: &str = "tahiti.dev/run";
 pub(crate) const SANDBOX_LABEL: &str = "tahiti.dev/sandbox";
 pub(crate) const OWNER_LABEL: &str = "tahiti.dev/owner";
 pub(crate) const SPEC_LABEL: &str = "tahiti.dev/spec";
+pub(crate) const LEASE_LABEL: &str = "tahiti.dev/lease";
 
 pub(crate) fn render_sandbox(
     authorization: &AuthorizationContext,
     spec: &SandboxSpec,
 ) -> Result<Value, DriverError> {
+    render_sandbox_with_lease(authorization, spec, None)
+}
+
+pub(crate) fn render_leased_sandbox(
+    authorization: &AuthorizationContext,
+    spec: &SandboxSpec,
+    lease_id: &str,
+) -> Result<Value, DriverError> {
+    Lease {
+        version: ProtocolVersion::current(),
+        lease_id: lease_id.to_owned(),
+        sandbox_id: spec.sandbox_id.clone(),
+        expires_at_unix_ms: 1,
+    }
+    .validate()
+    .map_err(|_error| DriverError::invalid_request())?;
+    render_sandbox_with_lease(authorization, spec, Some(lease_id))
+}
+
+fn render_sandbox_with_lease(
+    authorization: &AuthorizationContext,
+    spec: &SandboxSpec,
+    lease_id: Option<&str>,
+) -> Result<Value, DriverError> {
     spec.validate()
         .map_err(|_error| DriverError::invalid_request())?;
-    let labels = labels(authorization, spec);
+    let labels = labels(authorization, spec, lease_id);
     Ok(json!({
         "apiVersion": "agents.x-k8s.io/v1beta1",
         "kind": "Sandbox",
@@ -80,14 +105,27 @@ pub(crate) fn render_sandbox(
 }
 
 pub(crate) fn resource_name(authorization: &AuthorizationContext, sandbox_id: &str) -> String {
+    resource_name_for(
+        authorization.tenant(),
+        authorization.workspace(),
+        authorization.run(),
+        sandbox_id,
+    )
+}
+
+pub(crate) fn reconciliation_name(target: &ReconcileTarget) -> String {
+    resource_name_for(
+        target.tenant(),
+        target.workspace(),
+        target.run(),
+        target.sandbox_id(),
+    )
+}
+
+fn resource_name_for(tenant: &str, workspace: &str, run: &str, sandbox_id: &str) -> String {
     format!(
         "tahiti-{}",
-        short_hash(&format!(
-            "{}\0{}\0{}\0{sandbox_id}",
-            authorization.tenant(),
-            authorization.workspace(),
-            authorization.run()
-        ))
+        short_hash(&format!("{tenant}\0{workspace}\0{run}\0{sandbox_id}"))
     )
 }
 
@@ -97,6 +135,21 @@ pub(crate) fn owns(resource: &Value, authorization: &AuthorizationContext) -> bo
         && labels[TENANT_LABEL].as_str() == Some(&label_value(authorization.tenant()))
         && labels[WORKSPACE_LABEL].as_str() == Some(&label_value(authorization.workspace()))
         && labels[RUN_LABEL].as_str() == Some(&label_value(authorization.run()))
+}
+
+pub(crate) fn owns_reconciliation(resource: &Value, target: &ReconcileTarget) -> bool {
+    let labels = &resource["metadata"]["labels"];
+    labels[OWNER_LABEL].as_str()
+        == Some(&owner_hash_for(
+            target.tenant(),
+            target.workspace(),
+            target.run(),
+        ))
+        && labels[TENANT_LABEL].as_str() == Some(&label_value(target.tenant()))
+        && labels[WORKSPACE_LABEL].as_str() == Some(&label_value(target.workspace()))
+        && labels[RUN_LABEL].as_str() == Some(&label_value(target.run()))
+        && labels[SANDBOX_LABEL].as_str() == Some(&label_value(target.sandbox_id()))
+        && labels[LEASE_LABEL].as_str() == Some(&label_value(target.lease_id()))
 }
 
 pub(crate) fn spec_matches(resource: &Value, spec: &SandboxSpec) -> bool {
@@ -129,8 +182,12 @@ fn no_host_paths(pod: &Value) -> bool {
     })
 }
 
-fn labels(authorization: &AuthorizationContext, spec: &SandboxSpec) -> Value {
-    json!({
+fn labels(
+    authorization: &AuthorizationContext,
+    spec: &SandboxSpec,
+    lease_id: Option<&str>,
+) -> Value {
+    let mut labels = json!({
         "app.kubernetes.io/managed-by": "tahiti",
         TENANT_LABEL: label_value(authorization.tenant()),
         WORKSPACE_LABEL: label_value(authorization.workspace()),
@@ -138,16 +195,23 @@ fn labels(authorization: &AuthorizationContext, spec: &SandboxSpec) -> Value {
         SANDBOX_LABEL: label_value(&spec.sandbox_id),
         OWNER_LABEL: owner_hash(authorization),
         SPEC_LABEL: spec_hash(spec),
-    })
+    });
+    if let Some(lease_id) = lease_id {
+        labels[LEASE_LABEL] = Value::String(label_value(lease_id));
+    }
+    labels
 }
 
 fn owner_hash(authorization: &AuthorizationContext) -> String {
-    short_hash(&format!(
-        "{}\0{}\0{}",
+    owner_hash_for(
         authorization.tenant(),
         authorization.workspace(),
-        authorization.run()
-    ))
+        authorization.run(),
+    )
+}
+
+fn owner_hash_for(tenant: &str, workspace: &str, run: &str) -> String {
+    short_hash(&format!("{tenant}\0{workspace}\0{run}"))
 }
 
 fn spec_hash(spec: &SandboxSpec) -> String {
