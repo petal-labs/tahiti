@@ -6,10 +6,13 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use tahiti_manager::{FakeClock, FileStateStore, LeaseManager, LeaseRequest, LeaseTarget};
-use tahiti_protocol::SandboxState;
+use tahiti_manager::{
+    FakeClock, FileStateStore, IdempotentAcquireRequest, LeaseManager, LeaseRequest, LeaseTarget,
+    ManagerErrorCode,
+};
+use tahiti_protocol::{ProtocolVersion, SandboxSpec, SandboxState};
 
-use support::authorization;
+use support::{authorization, authorization_until};
 
 static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 
@@ -105,6 +108,110 @@ fn persistence_failure_does_not_commit_in_memory_state() {
             .is_err()
     );
     assert!(manager.status(&owner, &target).is_err());
+}
+
+#[test]
+fn idempotent_acquisition_survives_manager_restart() {
+    let directory = TestDirectory::new();
+    let state_path = directory.path().join("manager-state.json");
+    let clock = FakeClock::new(5_000);
+    let owner = authorization_until("tenant-a", "workspace-a", "run-a", 10_000);
+    let request = IdempotentAcquireRequest::new(
+        "key-1",
+        "lease-1",
+        SandboxSpec {
+            version: ProtocolVersion::current(),
+            sandbox_id: "sandbox-1".to_owned(),
+            image: "image@sha256:111".to_owned(),
+            scopes: Vec::new(),
+        },
+        500,
+    )
+    .expect("request");
+    let first = LeaseManager::open(FileStateStore::new(&state_path), clock.clone())
+        .expect("open first manager")
+        .acquire_idempotent(&owner, &request)
+        .expect("first acquisition");
+
+    let replay = LeaseManager::open(FileStateStore::new(&state_path), clock)
+        .expect("restart manager")
+        .acquire_idempotent(&owner, &request)
+        .expect("durable replay");
+    assert_eq!(replay, first);
+}
+
+#[test]
+fn terminal_conflict_survives_restart_after_resource_is_released() {
+    let directory = TestDirectory::new();
+    let state_path = directory.path().join("manager-state.json");
+    let clock = FakeClock::new(5_000);
+    let owner = authorization_until("tenant-a", "workspace-a", "run-a", 10_000);
+    let request = idempotent_request("key-conflict", "lease-new", "sandbox-1");
+    {
+        let manager = LeaseManager::open(FileStateStore::new(&state_path), clock.clone())
+            .expect("open first manager");
+        manager
+            .acquire(
+                &owner,
+                &LeaseRequest::new("lease-active", "sandbox-1", 500).expect("request"),
+            )
+            .expect("occupy sandbox");
+        assert!(manager.acquire_idempotent(&owner, &request).is_err());
+        manager
+            .release(
+                &owner,
+                &LeaseTarget::new("lease-active", "sandbox-1").expect("target"),
+            )
+            .expect("release original lease");
+    }
+
+    let error = LeaseManager::open(FileStateStore::new(&state_path), clock)
+        .expect("restart manager")
+        .acquire_idempotent(&owner, &request)
+        .expect_err("recorded conflict must survive restart");
+    assert_eq!(error.code(), ManagerErrorCode::Conflict);
+}
+
+#[test]
+fn unknown_nested_idempotency_state_fails_closed() {
+    let directory = TestDirectory::new();
+    let state_path = directory.path().join("manager-state.json");
+    let owner = authorization_until("tenant-a", "workspace-a", "run-a", 10_000);
+    LeaseManager::open(FileStateStore::new(&state_path), FakeClock::new(5_000))
+        .expect("open manager")
+        .acquire_idempotent(&owner, &idempotent_request("key-1", "lease-1", "sandbox-1"))
+        .expect("acquire");
+    let mut state: serde_json::Value =
+        serde_json::from_slice(&fs::read(&state_path).expect("read persisted state"))
+            .expect("decode persisted state");
+    let record = state["idempotency"]
+        .as_object_mut()
+        .and_then(|records| records.values_mut().next())
+        .and_then(serde_json::Value::as_object_mut)
+        .expect("idempotency record");
+    record.insert("unknown".to_owned(), serde_json::Value::Bool(true));
+    fs::write(
+        &state_path,
+        serde_json::to_vec(&state).expect("encode malformed state"),
+    )
+    .expect("write malformed state");
+
+    assert!(LeaseManager::open(FileStateStore::new(&state_path), FakeClock::new(5_000)).is_err());
+}
+
+fn idempotent_request(key: &str, lease_id: &str, sandbox_id: &str) -> IdempotentAcquireRequest {
+    IdempotentAcquireRequest::new(
+        key,
+        lease_id,
+        SandboxSpec {
+            version: ProtocolVersion::current(),
+            sandbox_id: sandbox_id.to_owned(),
+            image: "image@sha256:111".to_owned(),
+            scopes: Vec::new(),
+        },
+        500,
+    )
+    .expect("idempotent request")
 }
 
 struct TestDirectory {

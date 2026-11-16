@@ -5,6 +5,10 @@ limited to 65,536 bytes and use closed object schemas. Tenant identity is never
 part of a request model; the service derives it from authenticated transport
 context.
 
+Sandbox creation requires an `Idempotency-Key` header containing 1–128 ASCII
+letters, digits, dots, underscores, or hyphens. The manager scopes the key with
+authenticated tenant and workspace identity rather than request data.
+
 Clients send `Tahiti-Protocol-Version: <major>.<minor>`. A server accepts the
 current major and selects the lower supported minor. A different major fails
 with HTTP 426 and an `incompatible_version` error envelope.

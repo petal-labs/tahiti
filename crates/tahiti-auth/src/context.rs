@@ -9,6 +9,7 @@ pub struct AuthorizationContext {
     tenant: String,
     workspace: String,
     run: String,
+    credential_expires_at_unix_ms: Option<u64>,
 }
 
 impl AuthorizationContext {
@@ -30,6 +31,11 @@ impl AuthorizationContext {
     #[must_use]
     pub fn run(&self) -> &str {
         &self.run
+    }
+
+    #[must_use]
+    pub const fn credential_expires_at_unix_ms(&self) -> Option<u64> {
+        self.credential_expires_at_unix_ms
     }
 }
 
@@ -71,6 +77,7 @@ impl IdentityBinding {
                 tenant: tenant.to_owned(),
                 workspace: workspace.to_owned(),
                 run: run.to_owned(),
+                credential_expires_at_unix_ms: None,
             },
         })
     }
@@ -81,8 +88,36 @@ impl IdentityBinding {
         &self.context
     }
 
+    /// Binds trusted policy identity to a verified credential expiry.
+    ///
+    /// This is the integration point for authenticated transports other than
+    /// `AuthMiddleware`; callers must only pass expiry from a verified credential.
+    ///
+    /// # Errors
+    ///
+    /// Returns a sanitized error when expiry cannot represent a credential.
+    pub fn bind_verified_credential(
+        &self,
+        expires_at_unix_ms: u64,
+    ) -> Result<AuthorizationContext, AuthError> {
+        if expires_at_unix_ms == 0 {
+            return Err(AuthError::invalid_identity());
+        }
+        Ok(self
+            .context
+            .clone()
+            .with_credential_expiry(expires_at_unix_ms))
+    }
+
     pub(crate) fn into_context(self) -> AuthorizationContext {
         self.context
+    }
+}
+
+impl AuthorizationContext {
+    pub(crate) fn with_credential_expiry(mut self, expires_at_unix_ms: u64) -> Self {
+        self.credential_expires_at_unix_ms = Some(expires_at_unix_ms);
+        self
     }
 }
 
@@ -114,5 +149,20 @@ mod tests {
             .expect_err("malformed binding must fail");
         assert_eq!(error.envelope().code, AuthErrorCode::Configuration);
         assert!(!error.to_string().contains("not-a-principal"));
+    }
+
+    #[test]
+    fn verified_credential_binding_rejects_zero_expiry() {
+        let binding = IdentityBinding::new(
+            "spiffe://tahiti.test/workload/unit",
+            "tenant-unit",
+            "workspace-unit",
+            "run-unit",
+        )
+        .expect("fixture binding should be valid");
+        let error = binding
+            .bind_verified_credential(0)
+            .expect_err("zero cannot represent a verified credential expiry");
+        assert_eq!(error.envelope().code, AuthErrorCode::InvalidIdentity);
     }
 }

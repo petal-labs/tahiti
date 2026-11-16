@@ -101,16 +101,18 @@ impl AuthMiddleware {
         if validate_identifier(request.requested_workspace).is_err() {
             return Err(AuthError::forbidden());
         }
-        let principal = self
+        let identity = self
             .authenticator
             .authenticate(request.authorization, now_unix_seconds)?;
         let context = self
             .bindings
-            .get(&principal)
+            .get(identity.principal())
             .ok_or_else(AuthError::invalid_identity)?;
         if context.workspace() != request.requested_workspace {
             return Err(AuthError::forbidden());
         }
-        Ok(context.clone())
+        Ok(context
+            .clone()
+            .with_credential_expiry(identity.expires_at_unix_ms()))
     }
 }

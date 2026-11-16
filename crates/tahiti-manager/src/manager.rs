@@ -4,10 +4,15 @@ use tahiti_auth::AuthorizationContext;
 use tahiti_protocol::{Lease, ProtocolVersion, SandboxState, SandboxStatus};
 
 use crate::{
-    AuditEvent, Clock, LeaseAudit, LeaseRequest, LeaseTarget, ManagerError, StateStore,
+    AuditEvent, Clock, IdempotentAcquireRequest, LeaseAudit, LeaseRequest, LeaseTarget,
+    ManagerError, StateStore,
     audit::StoredAudit,
     input::validate_duration,
-    state::{LeaseState, Owner, PersistedState, Record},
+    state::{
+        IDEMPOTENCY_RETENTION_MS, IdempotencyOutcome, IdempotencyRecord, LeaseState,
+        MAX_IDEMPOTENCY_RECORDS, Owner, PersistedState, Record, RequestFingerprint,
+        idempotency_scope,
+    },
 };
 
 pub struct LeaseManager<S, C> {
@@ -66,6 +71,47 @@ impl<S: StateStore, C: Clock> LeaseManager<S, C> {
         );
         self.commit(&mut state, next)?;
         Ok(lease(request.lease_id(), request.sandbox_id(), expires))
+    }
+
+    /// Acquires a sandbox with durable, workspace-scoped deduplication.
+    ///
+    /// Exact replays return the recorded lease or terminal conflict. Reusing a
+    /// key with another owner or request conflicts without revealing prior data.
+    ///
+    /// # Errors
+    ///
+    /// Rejects expired authorization, changed requests, ownership conflicts,
+    /// exhausted capacity, invalid expiry, and persistence failures.
+    pub fn acquire_idempotent(
+        &self,
+        authorization: &AuthorizationContext,
+        request: &IdempotentAcquireRequest,
+    ) -> Result<Lease, ManagerError> {
+        let now = self.clock.now_unix_ms()?;
+        validate_authorization(authorization, now)?;
+        let owner = Owner::from(authorization);
+        let fingerprint = fingerprint(request);
+        let scope = idempotency_scope(&owner, request.idempotency_key());
+        let mut state = self.lock_state()?;
+        if let Some(record) = state
+            .idempotency
+            .get(&scope)
+            .filter(|record| record.retain_until_unix_ms > now)
+        {
+            return replay(record, &owner, &fingerprint);
+        }
+        let mut next = state.clone();
+        prune_idempotency(&mut next, now);
+        if next.idempotency.len() >= MAX_IDEMPOTENCY_RECORDS {
+            return Err(ManagerError::capacity());
+        }
+        let outcome = acquire_outcome(&mut next, authorization, request, now)?;
+        next.idempotency.insert(
+            scope,
+            idempotency_record(owner, request, fingerprint, outcome.clone(), now)?,
+        );
+        self.commit(&mut state, next)?;
+        outcome_result(&outcome)
     }
 
     /// Renews an active owner-bound lease.
@@ -212,6 +258,93 @@ impl<S: StateStore, C: Clock> LeaseManager<S, C> {
         self.store.save(&encoded)?;
         *state = next;
         Ok(())
+    }
+}
+
+fn validate_authorization(
+    authorization: &AuthorizationContext,
+    now: u64,
+) -> Result<(), ManagerError> {
+    match authorization.credential_expires_at_unix_ms() {
+        Some(expires_at) if expires_at > now => Ok(()),
+        Some(_) | None => Err(ManagerError::expired_authorization()),
+    }
+}
+
+fn fingerprint(request: &IdempotentAcquireRequest) -> RequestFingerprint {
+    RequestFingerprint {
+        lease_id: request.lease_id().to_owned(),
+        spec: request.spec().clone(),
+        duration_ms: request.lease().duration_ms(),
+    }
+}
+
+fn replay(
+    record: &IdempotencyRecord,
+    owner: &Owner,
+    fingerprint: &RequestFingerprint,
+) -> Result<Lease, ManagerError> {
+    if &record.owner != owner || &record.fingerprint != fingerprint {
+        return Err(ManagerError::conflict());
+    }
+    outcome_result(&record.outcome)
+}
+
+fn prune_idempotency(state: &mut PersistedState, now: u64) {
+    state
+        .idempotency
+        .retain(|_scope, record| record.retain_until_unix_ms > now);
+}
+
+fn acquire_outcome(
+    state: &mut PersistedState,
+    authorization: &AuthorizationContext,
+    request: &IdempotentAcquireRequest,
+    now: u64,
+) -> Result<IdempotencyOutcome, ManagerError> {
+    if reject_active_or_reused(state, request.lease(), now).is_err() {
+        return Ok(IdempotencyOutcome::conflict());
+    }
+    let expires = expiry(now, request.lease().duration_ms())?;
+    let lease = lease(request.lease_id(), &request.spec().sandbox_id, expires);
+    state.records.insert(
+        request.spec().sandbox_id.clone(),
+        Record {
+            owner: Owner::from(authorization),
+            lease_id: request.lease_id().to_owned(),
+            sandbox_id: request.spec().sandbox_id.clone(),
+            expires_at_unix_ms: expires,
+            lease_state: LeaseState::Active,
+            sandbox_state: SandboxState::Pending,
+            audit: audit(AuditEvent::Acquired, now),
+        },
+    );
+    Ok(IdempotencyOutcome::acquired(lease))
+}
+
+fn idempotency_record(
+    owner: Owner,
+    request: &IdempotentAcquireRequest,
+    fingerprint: RequestFingerprint,
+    outcome: IdempotencyOutcome,
+    now: u64,
+) -> Result<IdempotencyRecord, ManagerError> {
+    let retain_until_unix_ms = now
+        .checked_add(IDEMPOTENCY_RETENTION_MS)
+        .ok_or_else(ManagerError::invalid_request)?;
+    Ok(IdempotencyRecord {
+        owner,
+        idempotency_key: request.idempotency_key().to_owned(),
+        fingerprint,
+        outcome,
+        retain_until_unix_ms,
+    })
+}
+
+fn outcome_result(outcome: &IdempotencyOutcome) -> Result<Lease, ManagerError> {
+    match &outcome.lease {
+        Some(lease) => Ok(lease.clone()),
+        None => Err(ManagerError::conflict()),
     }
 }
 
