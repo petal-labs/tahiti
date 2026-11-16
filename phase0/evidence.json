@@ -1,0 +1,131 @@
+{
+  "schema_version": 1,
+  "phase": "phase-0",
+  "work_items": [
+    {
+      "id": "TH-00.1",
+      "issue": 2,
+      "issue_state": "closed",
+      "issue_url": "https://github.com/petal-labs/tahiti/issues/2",
+      "pr": 59,
+      "pr_state": "merged",
+      "pr_url": "https://github.com/petal-labs/tahiti/pull/59",
+      "merge_commit": "e830784dfe437cc219dccce75c93cc1235e66dc0",
+      "ci_run_url": "https://github.com/petal-labs/tahiti/actions/runs/43807427483",
+      "required_checks": [
+        { "name": "Bootstrap contract and negative gates", "conclusion": "success" },
+        { "name": "Unsafe code policy", "conclusion": "success" },
+        { "name": "Dependency policy", "conclusion": "success" }
+      ],
+      "evidence_paths": [
+        "Cargo.toml",
+        "rust-toolchain.toml",
+        ".github/workflows/ci.yml",
+        "docs/adr/001-bootstrap-conventions.md",
+        "docs/adr/010-supply-chain-policy.md"
+      ]
+    },
+    {
+      "id": "TH-00.2",
+      "issue": 3,
+      "issue_state": "closed",
+      "issue_url": "https://github.com/petal-labs/tahiti/issues/3",
+      "pr": 60,
+      "pr_state": "merged",
+      "pr_url": "https://github.com/petal-labs/tahiti/pull/60",
+      "merge_commit": "a56002a5bd89ff2c505362990f45dc9666774735",
+      "ci_run_url": "https://github.com/petal-labs/tahiti/actions/runs/43808721936",
+      "required_checks": [
+        { "name": "Protocol interoperability", "conclusion": "success" }
+      ],
+      "evidence_paths": [
+        "protocol/openapi.yaml",
+        "protocol/fixtures/sandbox-spec.json",
+        "protocol/fixtures/lease.json",
+        "crates/tahiti-protocol/tests/protocol_contract.rs",
+        "docs/adr/009-control-protocol.md"
+      ]
+    },
+    {
+      "id": "TH-00.3",
+      "issue": 4,
+      "issue_state": "closed",
+      "issue_url": "https://github.com/petal-labs/tahiti/issues/4",
+      "pr": 61,
+      "pr_state": "merged",
+      "pr_url": "https://github.com/petal-labs/tahiti/pull/61",
+      "merge_commit": "2b5d76b31f2778b783cca4f92e647c1dd9db524a",
+      "ci_run_url": "https://github.com/petal-labs/tahiti/actions/runs/43810569914",
+      "required_checks": [
+        { "name": "Authenticated request identity", "conclusion": "success" }
+      ],
+      "evidence_paths": [
+        "crates/tahiti-auth/tests/auth_middleware.rs",
+        "docs/adr/002-workload-authentication.md",
+        "docs/adr/003-authorization-context.md"
+      ]
+    },
+    {
+      "id": "TH-00.4",
+      "issue": 5,
+      "issue_state": "closed",
+      "issue_url": "https://github.com/petal-labs/tahiti/issues/5",
+      "pr": 62,
+      "pr_state": "merged",
+      "pr_url": "https://github.com/petal-labs/tahiti/pull/62",
+      "merge_commit": "5e92c8ee95e63b7dff5e2a7b3371f159a9e6e8a9",
+      "ci_run_url": "https://github.com/petal-labs/tahiti/actions/runs/43812229493",
+      "required_checks": [
+        { "name": "Threat probes (container-vm)", "conclusion": "success" }
+      ],
+      "evidence_paths": [
+        "security/probes.json",
+        "crates/tahiti-threat-harness/tests/harness_integration.rs",
+        "docs/security/threat-probes.md",
+        "docs/adr/011-threat-probe-harness.md"
+      ]
+    },
+    {
+      "id": "TH-00.5",
+      "issue": 6,
+      "issue_state": "closed",
+      "issue_url": "https://github.com/petal-labs/tahiti/issues/6",
+      "pr": 63,
+      "pr_state": "merged",
+      "pr_url": "https://github.com/petal-labs/tahiti/pull/63",
+      "merge_commit": "b17682069d812398bfb9f3033c59fdb77a21636a",
+      "ci_run_url": "https://github.com/petal-labs/tahiti/actions/runs/43818536419",
+      "required_checks": [
+        { "name": "Runtime feasibility driver contract", "conclusion": "success" }
+      ],
+      "evidence_paths": [
+        "runtime/conformance.json",
+        "runtime/components.json",
+        "runtime/evidence/azure-2026-11-16.json",
+        "crates/tahiti-driver-k8s-spike/tests/driver_contract.rs",
+        "docs/runtime-feasibility.md",
+        "docs/adr/005-runtime-selection.md"
+      ]
+    }
+  ],
+  "decisions": [
+    {
+      "id": "ADR-005",
+      "path": "docs/adr/005-runtime-selection.md",
+      "status": "accepted"
+    },
+    {
+      "id": "ADR-009",
+      "path": "docs/adr/009-control-protocol.md",
+      "status": "accepted"
+    }
+  ],
+  "runtime_policy": {
+    "production_default": "kata-qemu",
+    "fallback": "deny",
+    "comparison_runtime": "gvisor",
+    "local_developer_mode": "credential-free-no-production-endpoints"
+  },
+  "threat_registry": "security/probes.json",
+  "runtime_evidence": "runtime/evidence/azure-2026-11-16.json"
+}

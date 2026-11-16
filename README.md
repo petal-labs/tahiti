@@ -40,6 +40,9 @@ cargo test -p tahiti-auth --all-targets
 cargo test -p tahiti-threat-harness --all-targets
 cargo run --quiet -p tahiti-threat-harness --bin threat-harness -- security/probes.json
 cargo test -p tahiti-driver-k8s-spike --all-targets
+./tests/phase0_gate_contract.sh
+cargo test -p tahiti-phase0-gate --all-targets
+cargo run --quiet -p tahiti-phase0-gate --bin phase0-gate -- phase0/evidence.json .
 (cd protocol/go && go generate ./... && go test ./...)
 ```
 
@@ -59,3 +62,6 @@ Threat probe registration and fail-closed outcome policy are documented in
 Runtime conformance and the fail-closed Kata default are documented in
 [`docs/runtime-feasibility.md`](docs/runtime-feasibility.md) and
 [`docs/adr/005-runtime-selection.md`](docs/adr/005-runtime-selection.md).
+The reproducible foundation gate and its committed evidence are documented in
+[`docs/phase0-exit-gate.md`](docs/phase0-exit-gate.md). Phase 1 work starts only
+after the `Phase 0 exit gate` CI job passes.

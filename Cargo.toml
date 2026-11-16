@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/tahiti", "crates/tahiti-auth", "crates/tahiti-driver-k8s-spike", "crates/tahiti-protocol", "crates/tahiti-threat-harness"]
+members = ["crates/tahiti", "crates/tahiti-auth", "crates/tahiti-driver-k8s-spike", "crates/tahiti-phase0-gate", "crates/tahiti-protocol", "crates/tahiti-threat-harness"]
 resolver = "3"
 
 [workspace.package]
