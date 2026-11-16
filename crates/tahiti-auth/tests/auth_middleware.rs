@@ -74,6 +74,10 @@ fn valid_principal_accesses_only_its_bound_workspace() {
     assert_eq!(context.tenant(), "tenant-a");
     assert_eq!(context.workspace(), "workspace-a");
     assert_eq!(context.run(), "run-a");
+    assert_eq!(
+        context.credential_expires_at_unix_ms(),
+        Some((NOW + 60) * 1_000)
+    );
 
     let error = middleware
         .authorize(
@@ -118,6 +122,20 @@ fn expired_and_invalid_tokens_return_stable_errors() {
     let rendered = format!("{error:?} {error}");
     assert!(!rendered.contains(&invalid));
     assert!(!rendered.contains("runner-a"));
+
+    let overflowing = sign_token(
+        &signing_key,
+        "spiffe://tahiti.test/workload/runner-a",
+        u64::MAX,
+    );
+    let overflowing_header = format!("Bearer {overflowing}");
+    let error = middleware
+        .authorize(
+            &RequestMetadata::new(Some(&overflowing_header), "workspace-a"),
+            NOW,
+        )
+        .expect_err("unrepresentable expiry must fail");
+    assert_eq!(error.envelope().code, AuthErrorCode::InvalidIdentity);
 }
 
 #[test]

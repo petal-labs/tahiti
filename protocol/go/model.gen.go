@@ -126,6 +126,9 @@ type SandboxStatusState string
 // Scope defines model for Scope.
 type Scope = string
 
+// IdempotencyKey defines model for IdempotencyKey.
+type IdempotencyKey = string
+
 // RequestedProtocolVersion defines model for RequestedProtocolVersion.
 type RequestedProtocolVersion = string
 
@@ -160,6 +163,9 @@ type GetLeaseParams struct {
 type CreateSandboxParams struct {
 	// TahitiProtocolVersion Requested major and minor protocol version.
 	TahitiProtocolVersion RequestedProtocolVersion `json:"Tahiti-Protocol-Version"`
+
+	// IdempotencyKey Workspace-scoped key for durable acquisition deduplication.
+	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
 }
 
 // ExecSandboxJSONRequestBody defines body for ExecSandbox for application/json ContentType.

@@ -9,6 +9,8 @@ pub enum ManagerErrorCode {
     NotFound,
     StaleLease,
     InvalidTransition,
+    ExpiredAuthorization,
+    Capacity,
     Persistence,
     Internal,
 }
@@ -57,6 +59,22 @@ impl ManagerError {
             ManagerErrorCode::InvalidTransition,
             ErrorCode::InvalidRequest,
             "sandbox state transition is invalid",
+        )
+    }
+
+    pub(crate) fn expired_authorization() -> Self {
+        Self::new(
+            ManagerErrorCode::ExpiredAuthorization,
+            ErrorCode::ExpiredIdentity,
+            "authorization is expired",
+        )
+    }
+
+    pub(crate) fn capacity() -> Self {
+        Self::new(
+            ManagerErrorCode::Capacity,
+            ErrorCode::Internal,
+            "manager capacity is exhausted",
         )
     }
 

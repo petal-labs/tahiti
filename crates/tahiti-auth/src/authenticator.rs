@@ -17,6 +17,21 @@ struct TokenClaims {
     audience: String,
 }
 
+pub(crate) struct VerifiedIdentity {
+    principal: String,
+    expires_at_unix_ms: u64,
+}
+
+impl VerifiedIdentity {
+    pub fn principal(&self) -> &str {
+        &self.principal
+    }
+
+    pub const fn expires_at_unix_ms(&self) -> u64 {
+        self.expires_at_unix_ms
+    }
+}
+
 pub struct Ed25519Authenticator {
     verifying_key: VerifyingKey,
 }
@@ -37,7 +52,7 @@ impl Ed25519Authenticator {
         &self,
         authorization: Option<&str>,
         now_unix_seconds: u64,
-    ) -> Result<String, AuthError> {
+    ) -> Result<VerifiedIdentity, AuthError> {
         let header = authorization.ok_or_else(AuthError::missing_credential)?;
         let token = parse_bearer(header)?;
         let (payload, signed_message, signature) = parse_token(token)?;
@@ -47,7 +62,14 @@ impl Ed25519Authenticator {
         let claims: TokenClaims =
             serde_json::from_slice(&payload).map_err(|_error| AuthError::invalid_identity())?;
         validate_claims(&claims, now_unix_seconds)?;
-        Ok(claims.principal)
+        let expires_at_unix_ms = claims
+            .expires_at_unix_seconds
+            .checked_mul(1_000)
+            .ok_or_else(AuthError::invalid_identity)?;
+        Ok(VerifiedIdentity {
+            principal: claims.principal,
+            expires_at_unix_ms,
+        })
     }
 }
 

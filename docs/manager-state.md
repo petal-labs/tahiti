@@ -20,6 +20,26 @@ is trusted deployment configuration and must be writable only by the Tahiti
 service identity. Rollback protection and multi-process leader coordination are
 intentionally outside this single-manager boundary.
 
+## Idempotent acquisition
+
+Sandbox acquisition accepts an explicit `Idempotency-Key` of 1–128 ASCII
+letters, digits, dots, underscores, or hyphens. The durable key namespace is
+the authenticated tenant and workspace; the recorded request remains bound to
+the authenticated run. The fingerprint includes lease ID, complete validated
+sandbox specification, and lease duration.
+
+An exact replay returns the originally recorded lease, even if its lifecycle
+subsequently becomes terminal. A resource conflict is also a durable terminal
+outcome, so changing resource state does not change the response to a retry.
+Reusing a retained key with a different request or run returns conflict. The
+same key can be used independently by another tenant or workspace.
+
+Records are retained for 24 hours from the first completed attempt. At the
+retention boundary the key becomes a new request; normal lease-ID and active
+sandbox conflict rules still apply. Every replay requires a currently valid
+verified credential. A cached `AuthorizationContext` cannot replay a result at
+or after its credential expiry.
+
 Lifecycle tests use `FakeClock`; production callers use `SystemClock`. Reproduce
 the focused positive and security-negative suite with:
 

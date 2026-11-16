@@ -17,6 +17,9 @@ claims would create confused-deputy and cross-tenant access paths.
   expiry, principal registration, and requested-workspace checks succeed.
 - Keep context fields private and expose read-only accessors. Return a clone to
   handlers so middleware policy cannot be mutated through request handling.
+- Carry verified credential expiry in request contexts so downstream durable
+  replay boundaries can reject cached contexts after the credential expires.
+  Static policy bindings do not imply an unbounded request authorization.
 - Reject any tenant, workspace, or run identity header, even when it matches the
   derived value. ADR-009's closed request schemas reject body-supplied identity.
 - Deny unknown principals, malformed workspace identifiers, duplicate policy

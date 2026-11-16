@@ -14,6 +14,7 @@ paths:
       operationId: createSandbox
       parameters:
         - $ref: "#/components/parameters/RequestedProtocolVersion"
+        - $ref: "#/components/parameters/IdempotencyKey"
       requestBody:
         required: true
         content:
@@ -97,6 +98,16 @@ paths:
           $ref: "#/components/responses/IncompatibleVersion"
 components:
   parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: Workspace-scoped key for durable acquisition deduplication.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 128
+        pattern: "^[A-Za-z0-9._-]+$"
     RequestedProtocolVersion:
       name: Tahiti-Protocol-Version
       in: header

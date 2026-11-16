@@ -20,6 +20,8 @@ done
 
 grep -Eq '^openapi: 3[.]0[.]3$' "${ROOT_DIR}/protocol/openapi.yaml" ||
   fail 'OpenAPI version is not pinned'
+grep -Fq '#/components/parameters/IdempotencyKey' "${ROOT_DIR}/protocol/openapi.yaml" ||
+  fail 'sandbox acquisition does not require an idempotency key'
 [[ "$(grep -Ec '^[[:space:]]+additionalProperties: false$' "${ROOT_DIR}/protocol/openapi.yaml")" -ge 6 ]] ||
   fail 'public object schemas are not closed'
 
