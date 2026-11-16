@@ -11,6 +11,10 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
 
+# Supply-chain pins used below:
+# cargo-deny: 0.20.2
+# RustSec advisory-db: 02e2517f457a359fc6d3440ea4560c8ea188fee8
+
 jobs:
   bootstrap-contract:
     name: Bootstrap contract and negative gates
@@ -23,6 +27,8 @@ jobs:
         run: ./tests/bootstrap_contract.sh
       - name: Verify format and lint reject invalid fixtures
         run: ./scripts/test-bootstrap-gates.sh
+      - name: Verify repository policy contract
+        run: ./tests/repository_policy_contract.sh
 
   format:
     name: Format
@@ -41,16 +47,34 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Restore locked Cargo cache
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+          key: ${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
       - name: Run Clippy with warnings denied
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
   test:
-    name: Test
+    name: Unit tests
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - name: Check out repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Restore locked Cargo cache
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+          key: ${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
       - name: Run tests
         run: cargo test --workspace --all-targets --all-features
 
@@ -61,6 +85,70 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Restore locked Cargo cache
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+          key: ${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
       - name: Build workspace
         run: cargo build --workspace --all-targets --all-features
+
+  unsafe-policy:
+    name: Unsafe code policy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Restore locked Cargo cache
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+          key: ${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - name: Reject unsafe Rust
+        run: ./scripts/check-unsafe.sh
+      - name: Verify unsafe fixture is rejected
+        run: ./scripts/test-security-gates.sh unsafe
+
+  dependency-policy:
+    name: Dependency policy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Check out pinned RustSec advisory database
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: RustSec/advisory-db
+          ref: 02e2517f457a359fc6d3440ea4560c8ea188fee8
+          path: .advisory-db/advisory-db-3157b0e258782691
+          persist-credentials: false
+      - name: Restore locked Cargo cache
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+          key: ${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - name: Install pinned dependency policy tool
+        run: cargo install cargo-deny --version 0.20.2 --locked
+      - name: Fetch locked dependency graphs
+        run: |
+          cargo fetch --locked
+          cargo fetch --manifest-path tests/fixtures/vulnerable/Cargo.toml --locked
+      - name: Check dependency policy
+        run: cargo deny --offline --locked --all-features check advisories bans licenses sources
+      - name: Verify vulnerable fixture is rejected
+        run: ./scripts/test-security-gates.sh dependency
 

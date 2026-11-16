@@ -1,0 +1,30 @@
+[advisories]
+db-path = ".advisory-db"
+yanked = "deny"
+unmaintained = "workspace"
+unsound = "workspace"
+maximum-db-staleness = "P30D"
+
+[licenses]
+confidence-threshold = 0.8
+unused-allowed-license = "allow"
+private = { ignore = true }
+allow = [
+  "Apache-2.0",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "MIT",
+  "Unicode-3.0",
+  "Zlib",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+
