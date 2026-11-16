@@ -1,0 +1,228 @@
+use std::fmt;
+
+use rcgen::{
+    BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, GeneralSubtree, IsCa,
+    Issuer, KeyPair, KeyUsagePurpose, NameConstraints,
+};
+use rustls_pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+use tahiti_auth::AuthorizationContext;
+use tahiti_manager::{Clock, LeaseManager, LeaseTarget, ManagerErrorCode, StateStore};
+use time::OffsetDateTime;
+
+use crate::{GuestBinding, GuestBundle, GuestChannelError};
+
+/// Upper bound for any guest or manager channel certificate lifetime.
+pub const MAX_CREDENTIAL_LIFETIME_MS: u64 = 900_000;
+/// Lifetime of the in-memory issuing authority.
+pub const MAX_AUTHORITY_LIFETIME_MS: u64 = 2_592_000_000;
+
+const PERMITTED_SUBTREE: &str = "guest.tahiti.internal";
+
+/// Ephemeral, in-memory authority for per-lease guest channel certificates.
+///
+/// The CA private key is never serialized. Dropping the issuer (for example on
+/// manager restart) invalidates every outstanding guest credential.
+pub struct GuestCredentialIssuer<C> {
+    authority: Issuer<'static, KeyPair>,
+    authority_certificate_pem: String,
+    authority_certificate: CertificateDer<'static>,
+    authority_not_after_unix_seconds: u64,
+    clock: C,
+}
+
+impl<C: Clock> GuestCredentialIssuer<C> {
+    /// Creates a fresh authority valid for [`MAX_AUTHORITY_LIFETIME_MS`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a sanitized internal error when key generation or signing fails.
+    pub fn new(clock: C) -> Result<Self, GuestChannelError> {
+        let now_seconds = clock
+            .now_unix_ms()
+            .map_err(|_error| GuestChannelError::internal())?
+            / 1_000;
+        let not_after = now_seconds
+            .checked_add(MAX_AUTHORITY_LIFETIME_MS / 1_000)
+            .ok_or_else(GuestChannelError::internal)?;
+        let key = KeyPair::generate().map_err(|_error| GuestChannelError::internal())?;
+        let mut params = CertificateParams::default();
+        params
+            .distinguished_name
+            .push(DnType::CommonName, "Tahiti guest channel authority");
+        params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+        params.key_usages = vec![
+            KeyUsagePurpose::KeyCertSign,
+            KeyUsagePurpose::DigitalSignature,
+        ];
+        params.name_constraints = Some(NameConstraints {
+            permitted_subtrees: vec![GeneralSubtree::DnsName(PERMITTED_SUBTREE.to_owned())],
+            excluded_subtrees: Vec::new(),
+        });
+        params.not_before = timestamp(now_seconds)?;
+        params.not_after = timestamp(not_after)?;
+        let certificate = params
+            .self_signed(&key)
+            .map_err(|_error| GuestChannelError::internal())?;
+        Ok(Self {
+            authority_certificate_pem: certificate.pem(),
+            authority_certificate: certificate.der().clone(),
+            authority: Issuer::new(params, key),
+            authority_not_after_unix_seconds: not_after,
+            clock,
+        })
+    }
+
+    /// Issues a matched guest bundle and manager credential for one active lease.
+    ///
+    /// Validity ends at the earliest of lease expiry, verified authorization
+    /// expiry, and [`MAX_CREDENTIAL_LIFETIME_MS`]. Call again after renewal to
+    /// rotate; earlier credentials remain valid only until their own expiry.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Forbidden` for stale, released, or foreign leases, `Expired`
+    /// for expired authorization or authority, and sanitized internal errors.
+    pub fn issue<S: StateStore, M: Clock>(
+        &self,
+        manager: &LeaseManager<S, M>,
+        authorization: &AuthorizationContext,
+        target: &LeaseTarget,
+    ) -> Result<IssuedCredentials, GuestChannelError> {
+        let now = self
+            .clock
+            .now_unix_ms()
+            .map_err(|_error| GuestChannelError::internal())?;
+        let authorization_expiry = match authorization.credential_expires_at_unix_ms() {
+            Some(expires_at) if expires_at > now => expires_at,
+            Some(_) | None => return Err(GuestChannelError::expired()),
+        };
+        let lease = manager
+            .active_lease(authorization, target)
+            .map_err(|error| match error.code() {
+                ManagerErrorCode::ExpiredAuthorization => GuestChannelError::expired(),
+                ManagerErrorCode::NotFound | ManagerErrorCode::StaleLease => {
+                    GuestChannelError::forbidden()
+                }
+                _ => GuestChannelError::unavailable(),
+            })?;
+        let not_after_ms = lease
+            .expires_at_unix_ms
+            .min(authorization_expiry)
+            .min(now.saturating_add(MAX_CREDENTIAL_LIFETIME_MS));
+        let now_seconds = now / 1_000;
+        let not_after_seconds = not_after_ms / 1_000;
+        if not_after_seconds <= now_seconds
+            || not_after_seconds > self.authority_not_after_unix_seconds
+        {
+            return Err(GuestChannelError::expired());
+        }
+
+        let binding = GuestBinding::new(authorization, target);
+        let (guest_certificate, guest_key) = self.leaf(
+            &binding,
+            ExtendedKeyUsagePurpose::ServerAuth,
+            now_seconds,
+            not_after_seconds,
+        )?;
+        let (manager_certificate, manager_key) = self.leaf(
+            &binding,
+            ExtendedKeyUsagePurpose::ClientAuth,
+            now_seconds,
+            not_after_seconds,
+        )?;
+        Ok(IssuedCredentials {
+            guest: GuestBundle::new(
+                &binding,
+                not_after_seconds,
+                guest_certificate.pem(),
+                guest_key.serialize_pem(),
+                self.authority_certificate_pem.clone(),
+            ),
+            manager: ManagerCredential {
+                binding,
+                not_after_unix_seconds: not_after_seconds,
+                certificate: manager_certificate.der().clone(),
+                private_key: PrivatePkcs8KeyDer::from(manager_key.serialize_der()),
+                authority_certificate: self.authority_certificate.clone(),
+            },
+        })
+    }
+
+    fn leaf(
+        &self,
+        binding: &GuestBinding,
+        usage: ExtendedKeyUsagePurpose,
+        not_before_seconds: u64,
+        not_after_seconds: u64,
+    ) -> Result<(rcgen::Certificate, KeyPair), GuestChannelError> {
+        let key = KeyPair::generate().map_err(|_error| GuestChannelError::internal())?;
+        let mut params = CertificateParams::new(vec![binding.name().to_owned()])
+            .map_err(|_error| GuestChannelError::internal())?;
+        params
+            .distinguished_name
+            .push(DnType::CommonName, "Tahiti guest channel");
+        params.is_ca = IsCa::ExplicitNoCa;
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        params.extended_key_usages = vec![usage];
+        params.use_authority_key_identifier_extension = true;
+        params.not_before = timestamp(not_before_seconds)?;
+        params.not_after = timestamp(not_after_seconds)?;
+        let certificate = params
+            .signed_by(&key, &self.authority)
+            .map_err(|_error| GuestChannelError::internal())?;
+        Ok((certificate, key))
+    }
+}
+
+impl<C> fmt::Debug for GuestCredentialIssuer<C> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("GuestCredentialIssuer { redacted: true }")
+    }
+}
+
+fn timestamp(unix_seconds: u64) -> Result<OffsetDateTime, GuestChannelError> {
+    let seconds = i64::try_from(unix_seconds).map_err(|_error| GuestChannelError::internal())?;
+    OffsetDateTime::from_unix_timestamp(seconds).map_err(|_error| GuestChannelError::internal())
+}
+
+/// Matched credentials produced by one issuance.
+pub struct IssuedCredentials {
+    guest: GuestBundle,
+    manager: ManagerCredential,
+}
+
+impl IssuedCredentials {
+    /// Splits the guest bundle (for delivery) from the manager-held credential.
+    #[must_use]
+    pub fn into_parts(self) -> (GuestBundle, ManagerCredential) {
+        (self.guest, self.manager)
+    }
+}
+
+impl fmt::Debug for IssuedCredentials {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("IssuedCredentials { redacted: true }")
+    }
+}
+
+/// Manager-held client credential for exactly one guest binding.
+pub struct ManagerCredential {
+    pub(crate) binding: GuestBinding,
+    pub(crate) not_after_unix_seconds: u64,
+    pub(crate) certificate: CertificateDer<'static>,
+    pub(crate) private_key: PrivatePkcs8KeyDer<'static>,
+    pub(crate) authority_certificate: CertificateDer<'static>,
+}
+
+impl ManagerCredential {
+    #[must_use]
+    pub const fn not_after_unix_seconds(&self) -> u64 {
+        self.not_after_unix_seconds
+    }
+}
+
+impl fmt::Debug for ManagerCredential {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("ManagerCredential { redacted: true }")
+    }
+}

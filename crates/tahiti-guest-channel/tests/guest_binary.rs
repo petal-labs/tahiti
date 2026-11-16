@@ -1,0 +1,158 @@
+use std::{
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant},
+};
+
+use tahiti_auth::IdentityBinding;
+use tahiti_guest_channel::{GuestChannelClient, GuestCredentialIssuer};
+use tahiti_manager::{LeaseManager, LeaseRequest, LeaseTarget, MemoryStateStore, SystemClock};
+
+const BINARY: &str = env!("CARGO_BIN_EXE_tahiti-guest");
+
+struct Guest(Child);
+
+impl Drop for Guest {
+    fn drop(&mut self) {
+        let _ignored = self.0.kill();
+        let _ignored = self.0.wait();
+    }
+}
+
+fn guest_command(bundle: &Path, address: SocketAddr) -> Command {
+    let mut command = Command::new(BINARY);
+    command
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .arg("--bundle")
+        .arg(bundle)
+        .arg("--listen")
+        .arg(address.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    command
+}
+
+fn free_address() -> SocketAddr {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .expect("reserve port")
+        .local_addr()
+        .expect("reserved address")
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn guest_binary_serves_only_its_authorized_manager() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let manager = LeaseManager::open(MemoryStateStore::new(), SystemClock).expect("manager");
+    let issuer = GuestCredentialIssuer::new(SystemClock).expect("issuer");
+    let client = GuestChannelClient::new(SystemClock);
+    let owner = IdentityBinding::new(
+        "spiffe://tahiti.test/workload/manager",
+        "tenant-a",
+        "workspace-a",
+        "run-a",
+    )
+    .expect("binding")
+    .bind_verified_credential(u64::MAX)
+    .expect("authorization");
+    manager
+        .acquire(
+            &owner,
+            &LeaseRequest::new("lease-1", "sandbox-1", 600_000).expect("request"),
+        )
+        .expect("acquire");
+    let target = LeaseTarget::new("lease-1", "sandbox-1").expect("target");
+    let (bundle, credential) = issuer
+        .issue(&manager, &owner, &target)
+        .expect("issue")
+        .into_parts();
+
+    let root = TempRoot::new();
+    let bundle_path = root.path.join("bundle.json");
+    std::fs::write(&bundle_path, bundle.to_json().expect("encode")).expect("write bundle");
+    std::fs::set_permissions(&bundle_path, std::fs::Permissions::from_mode(0o600))
+        .expect("chmod bundle");
+
+    let address = free_address();
+    let _guest = Guest(
+        guest_command(&bundle_path, address)
+            .spawn()
+            .expect("spawn guest"),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let health = loop {
+        match client
+            .health_check(&manager, &owner, &target, &credential, address)
+            .await
+        {
+            Ok(health) => break health,
+            Err(_starting) if Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(error) => panic!("guest binary never became healthy: {error}"),
+        }
+    };
+    assert!(health.is_ok());
+}
+
+#[cfg(unix)]
+#[test]
+fn guest_binary_refuses_ambient_credentials_and_bad_arguments() {
+    let root = TempRoot::new();
+    let bundle_path = root.path.join("missing.json");
+
+    let output = guest_command(&bundle_path, free_address())
+        .env("AWS_SECRET_ACCESS_KEY", "fixture-secret")
+        .output()
+        .expect("run guest");
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr).expect("utf8 stderr");
+    assert_eq!(
+        stderr,
+        "tahiti-guest: guest helper environment is privileged\n"
+    );
+
+    let output = guest_command(&bundle_path, free_address())
+        .output()
+        .expect("run guest");
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr).expect("utf8 stderr");
+    assert_eq!(stderr, "tahiti-guest: guest credential bundle is invalid\n");
+    assert!(!stderr.contains("missing.json"));
+
+    let output = Command::new(BINARY)
+        .env_clear()
+        .arg("--listen")
+        .output()
+        .expect("run guest");
+    assert_eq!(output.status.code(), Some(2));
+}
+
+struct TempRoot {
+    path: PathBuf,
+}
+
+impl TempRoot {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "tahiti-guest-binary-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&path).expect("temp root");
+        Self { path }
+    }
+}
+
+impl Drop for TempRoot {
+    fn drop(&mut self) {
+        let _ignored = std::fs::remove_dir_all(&self.path);
+    }
+}

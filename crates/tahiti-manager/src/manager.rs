@@ -231,6 +231,26 @@ impl<S: StateStore, C: Clock> LeaseManager<S, C> {
         Ok(status(target.sandbox_id(), record.sandbox_state))
     }
 
+    /// Returns the active owner-bound lease and its trusted expiry.
+    ///
+    /// # Errors
+    ///
+    /// Rejects stale leases and callers outside the ownership boundary.
+    pub fn active_lease(
+        &self,
+        authorization: &AuthorizationContext,
+        target: &LeaseTarget,
+    ) -> Result<Lease, ManagerError> {
+        let now = self.clock.now_unix_ms()?;
+        let state = self.lock_state()?;
+        let record = active_record(&state, authorization, target, now)?;
+        Ok(lease(
+            target.lease_id(),
+            target.sandbox_id(),
+            record.expires_at_unix_ms,
+        ))
+    }
+
     /// Returns redacted audit metadata for an active owner-bound lease.
     ///
     /// # Errors
