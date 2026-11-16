@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: Tahiti Sandbox Protocol
-  version: 1.1.0
+  version: 1.2.0
   description: |
     Versioned control-plane models for Tahiti sandboxes. Tenant identity is
     derived from authenticated transport context and is never accepted in a
@@ -246,6 +246,16 @@ components:
             type: string
             maxLength: 4096
             pattern: "^[^\\u0000]*$"
+        cwd:
+          type: string
+          description: >-
+            Workspace-relative working directory made of normal path components.
+            Absolute paths and `.` or `..` components are rejected; the guest
+            canonicalizes the result inside the workspace. Defaults to the
+            workspace root.
+          minLength: 1
+          maxLength: 1024
+          pattern: "^[^/\\u0000]+(/[^/\\u0000]+)*$"
         timeout_ms:
           type: integer
           format: uint32

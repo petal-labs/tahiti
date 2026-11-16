@@ -81,7 +81,10 @@ type ErrorEnvelope struct {
 
 // ExecRequest defines model for ExecRequest.
 type ExecRequest struct {
-	Argv      []string        `json:"argv"`
+	Argv []string `json:"argv"`
+
+	// Cwd Workspace-relative working directory made of normal path components. Absolute paths and `.` or `..` components are rejected; the guest canonicalizes the result inside the workspace. Defaults to the workspace root.
+	Cwd       *string         `json:"cwd,omitempty"`
 	SandboxId Identifier      `json:"sandbox_id"`
 	Scopes    []Scope         `json:"scopes"`
 	TimeoutMs uint32          `json:"timeout_ms"`

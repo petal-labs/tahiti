@@ -47,7 +47,8 @@ func TestGeneratedModelsReadGoldenProtocolValues(t *testing.T) {
 	}
 
 	execRequest := readFixture[ExecRequest](t, "exec-request.json")
-	if len(execRequest.Argv) != 2 || execRequest.Argv[1] != "hello" {
+	if len(execRequest.Argv) != 2 || execRequest.Argv[1] != "hello" ||
+		execRequest.Cwd == nil || *execRequest.Cwd != "src" {
 		t.Fatalf("unexpected exec request: %#v", execRequest)
 	}
 
