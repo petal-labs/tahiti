@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use tahiti_protocol::{
-    ErrorCode, ErrorEnvelope, ExecRequest, Lease, MAX_MESSAGE_BYTES, PROTOCOL_MAJOR,
+    ErrorCode, ErrorEnvelope, ExecRequest, FileListRequest, FileListing, FileReadRequest,
+    FileReadResult, Lease, MAX_LIST_ENTRIES, MAX_MESSAGE_BYTES, MAX_READ_BYTES, PROTOCOL_MAJOR,
     PROTOCOL_MINOR, ProtocolVersion, SandboxSpec, SandboxStatus, Validate, decode, encode,
     negotiate,
 };
@@ -10,6 +11,10 @@ const STATUS_FIXTURE: &[u8] = include_bytes!("../../../protocol/fixtures/sandbox
 const LEASE_FIXTURE: &[u8] = include_bytes!("../../../protocol/fixtures/lease.json");
 const EXEC_FIXTURE: &[u8] = include_bytes!("../../../protocol/fixtures/exec-request.json");
 const ERROR_FIXTURE: &[u8] = include_bytes!("../../../protocol/fixtures/error-envelope.json");
+const READ_FIXTURE: &[u8] = include_bytes!("../../../protocol/fixtures/file-read-request.json");
+const LIST_FIXTURE: &[u8] = include_bytes!("../../../protocol/fixtures/file-list-request.json");
+const LISTING_FIXTURE: &[u8] = include_bytes!("../../../protocol/fixtures/file-listing.json");
+const RESULT_FIXTURE: &[u8] = include_bytes!("../../../protocol/fixtures/file-read-result.json");
 
 fn assert_round_trip<T>(fixture: &[u8])
 where
@@ -34,6 +39,10 @@ fn golden_fixtures_round_trip_without_information_loss() {
     assert_round_trip::<Lease>(LEASE_FIXTURE);
     assert_round_trip::<ExecRequest>(EXEC_FIXTURE);
     assert_round_trip::<ErrorEnvelope>(ERROR_FIXTURE);
+    assert_round_trip::<FileReadRequest>(READ_FIXTURE);
+    assert_round_trip::<FileListRequest>(LIST_FIXTURE);
+    assert_round_trip::<FileListing>(LISTING_FIXTURE);
+    assert_round_trip::<FileReadResult>(RESULT_FIXTURE);
 }
 
 #[test]
@@ -200,4 +209,112 @@ fn exec_environment_cannot_be_injected() {
             .expect_err("environment and shell fields must be rejected");
         assert_eq!(error.envelope().code, ErrorCode::InvalidRequest);
     }
+}
+
+fn fixture_with(fixture: &[u8], needle: &str, replacement: &str) -> String {
+    let text = String::from_utf8(fixture.to_vec()).expect("fixture should be UTF-8");
+    assert!(text.contains(needle), "fixture lacks {needle}");
+    text.replace(needle, replacement)
+}
+
+#[test]
+fn file_paths_are_workspace_relative() {
+    for path in [
+        "",
+        "/etc/passwd",
+        "..",
+        "../escape",
+        "src/../../x",
+        "./src",
+        "src//x",
+        "src/",
+        "a\\u0000b",
+    ] {
+        let read = fixture_with(READ_FIXTURE, "\"src/main.rs\"", &format!("\"{path}\""));
+        let error = decode::<FileReadRequest>(read.as_bytes()).expect_err("unsafe read path");
+        assert_eq!(error.envelope().code, ErrorCode::InvalidRequest, "{path}");
+        let list = fixture_with(LIST_FIXTURE, "\"src\"", &format!("\"{path}\""));
+        let error = decode::<FileListRequest>(list.as_bytes()).expect_err("unsafe list path");
+        assert_eq!(error.envelope().code, ErrorCode::InvalidRequest, "{path}");
+    }
+    let root = fixture_with(LIST_FIXTURE, "\"path\": \"src\",", "");
+    let request: FileListRequest = decode(root.as_bytes()).expect("absent list path is the root");
+    assert_eq!(request.path, None);
+}
+
+#[test]
+fn file_read_limits_are_bounded() {
+    let limit = format!("\"max_bytes\": {}", MAX_READ_BYTES + 1);
+    for (needle, replacement) in [
+        ("\"max_bytes\": 32768", "\"max_bytes\": 0"),
+        ("\"max_bytes\": 32768", limit.as_str()),
+        ("\"offset\": 0", "\"offset\": 9223372036854775808"),
+    ] {
+        let payload = fixture_with(READ_FIXTURE, needle, replacement);
+        let error = decode::<FileReadRequest>(payload.as_bytes()).expect_err("unbounded read");
+        assert_eq!(
+            error.envelope().code,
+            ErrorCode::InvalidRequest,
+            "{replacement}"
+        );
+    }
+    for field in ["\"follow_symlinks\": true", "\"absolute\": true"] {
+        let payload = fixture_with(
+            READ_FIXTURE,
+            "\"offset\": 0",
+            &format!("\"offset\": 0, {field}"),
+        );
+        assert!(
+            decode::<FileReadRequest>(payload.as_bytes()).is_err(),
+            "{field}"
+        );
+    }
+}
+
+#[test]
+fn file_listing_is_sorted_unique_and_bounded() {
+    for (needle, replacement) in [
+        ("\"name\": \"lib\"", "\"name\": \"zzz\""),
+        ("\"name\": \"link\"", "\"name\": \"lib\""),
+        ("\"name\": \"lib\"", "\"name\": \"a/b\""),
+        ("\"name\": \"lib\"", "\"name\": \"..\""),
+        ("\"name\": \"lib\"", "\"name\": \"\""),
+    ] {
+        let payload = fixture_with(LISTING_FIXTURE, needle, replacement);
+        let error = decode::<FileListing>(payload.as_bytes()).expect_err("invalid listing");
+        assert_eq!(
+            error.envelope().code,
+            ErrorCode::InvalidRequest,
+            "{replacement}"
+        );
+    }
+    let mut listing: FileListing = decode(LISTING_FIXTURE).expect("listing");
+    let template = listing.entries[0].clone();
+    listing.entries = (0..=MAX_LIST_ENTRIES)
+        .map(|index| {
+            let mut entry = template.clone();
+            entry.name = format!("{index:05}");
+            entry
+        })
+        .collect();
+    assert!(listing.validate().is_err(), "listing over the entry bound");
+}
+
+#[test]
+fn file_read_result_is_consistent() {
+    for (needle, replacement) in [
+        ("\"eof\": true", "\"eof\": false"),
+        ("\"size\": 5", "\"size\": 3"),
+        ("\"aGVsbG8=\"", "\"not base64!\""),
+    ] {
+        let payload = fixture_with(RESULT_FIXTURE, needle, replacement);
+        let error = decode::<FileReadResult>(payload.as_bytes()).expect_err("inconsistent result");
+        assert_eq!(
+            error.envelope().code,
+            ErrorCode::InvalidRequest,
+            "{replacement}"
+        );
+    }
+    let result: FileReadResult = decode(RESULT_FIXTURE).expect("result");
+    assert_eq!(result.decoded_data().expect("data"), b"hello");
 }

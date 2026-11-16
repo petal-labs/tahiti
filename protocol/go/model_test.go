@@ -52,6 +52,26 @@ func TestGeneratedModelsReadGoldenProtocolValues(t *testing.T) {
 		t.Fatalf("unexpected exec request: %#v", execRequest)
 	}
 
+	readRequest := readFixture[FileReadRequest](t, "file-read-request.json")
+	if readRequest.Path != "src/main.rs" || readRequest.MaxBytes != 32768 {
+		t.Fatalf("unexpected read request: %#v", readRequest)
+	}
+
+	listRequest := readFixture[FileListRequest](t, "file-list-request.json")
+	if listRequest.Path == nil || *listRequest.Path != "src" {
+		t.Fatalf("unexpected list request: %#v", listRequest)
+	}
+
+	listing := readFixture[FileListing](t, "file-listing.json")
+	if len(listing.Entries) != 3 || listing.Entries[2].Kind != File || listing.Entries[2].Size != 5 {
+		t.Fatalf("unexpected listing: %#v", listing)
+	}
+
+	readResult := readFixture[FileReadResult](t, "file-read-result.json")
+	if !readResult.Eof || string(readResult.Data) != "hello" {
+		t.Fatalf("unexpected read result: %#v", readResult)
+	}
+
 	errorEnvelope := readFixture[ErrorEnvelope](t, "error-envelope.json")
 	if errorEnvelope.Code != ErrorCodeInvalidRequest || errorEnvelope.Message != "request is invalid" {
 		t.Fatalf("unexpected error envelope: %#v", errorEnvelope)

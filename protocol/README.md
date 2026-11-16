@@ -1,4 +1,4 @@
-# Tahiti protocol 1.2
+# Tahiti protocol 1.3
 
 The public schema is [`openapi.yaml`](openapi.yaml). JSON request bodies are
 limited to 65,536 bytes and use closed object schemas. Tenant identity is never
@@ -12,6 +12,11 @@ authenticated tenant and workspace identity rather than request data.
 Version 1.2 adds an optional, workspace-relative `cwd` to `ExecRequest`. It
 contains only normal path components; absolute paths, `.`, `..`, and empty
 components are rejected (ADR-013).
+
+Version 1.3 adds bounded workspace file reads and listings (`FileReadRequest`,
+`FileListRequest`, `FileReadResult`, `FileListing`), gated by the `fs.read`
+scope. Reads return at most 32,768 bytes per call and page with `offset`;
+listings return at most 1,000 entries sorted by name (ADR-015).
 
 Clients send `Tahiti-Protocol-Version: <major>.<minor>`. A server accepts the
 current major and selects the lower supported minor. A different major fails

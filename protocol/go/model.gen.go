@@ -45,6 +45,30 @@ func (e ErrorCode) Valid() bool {
 	}
 }
 
+// Defines values for FileKind.
+const (
+	Directory FileKind = "directory"
+	File      FileKind = "file"
+	Other     FileKind = "other"
+	Symlink   FileKind = "symlink"
+)
+
+// Valid indicates whether the value is a known member of the FileKind enum.
+func (e FileKind) Valid() bool {
+	switch e {
+	case Directory:
+		return true
+	case File:
+		return true
+	case Other:
+		return true
+	case Symlink:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for SandboxStatusState.
 const (
 	Failed  SandboxStatusState = "failed"
@@ -89,6 +113,60 @@ type ExecRequest struct {
 	Scopes    []Scope         `json:"scopes"`
 	TimeoutMs uint32          `json:"timeout_ms"`
 	Version   ProtocolVersion `json:"version"`
+}
+
+// FileEntry defines model for FileEntry.
+type FileEntry struct {
+	Kind           FileKind `json:"kind"`
+	ModifiedUnixMs uint64   `json:"modified_unix_ms"`
+	Name           string   `json:"name"`
+
+	// Size Size in bytes for regular files; zero for every other kind.
+	Size uint64 `json:"size"`
+}
+
+// FileKind defines model for FileKind.
+type FileKind string
+
+// FileListRequest defines model for FileListRequest.
+type FileListRequest struct {
+	// Path Workspace-relative directory; the workspace root when absent.
+	Path      *string         `json:"path,omitempty"`
+	SandboxId Identifier      `json:"sandbox_id"`
+	Scopes    []Scope         `json:"scopes"`
+	Version   ProtocolVersion `json:"version"`
+}
+
+// FileListing defines model for FileListing.
+type FileListing struct {
+	// Entries Entries in strictly ascending byte order of name.
+	Entries []FileEntry `json:"entries"`
+
+	// Omitted Entries beyond the limit or with names that are not UTF-8.
+	Omitted uint32          `json:"omitted"`
+	Version ProtocolVersion `json:"version"`
+}
+
+// FileReadRequest defines model for FileReadRequest.
+type FileReadRequest struct {
+	MaxBytes uint32  `json:"max_bytes"`
+	Offset   *uint64 `json:"offset,omitempty"`
+
+	// Path Workspace-relative path of a regular file. Absolute paths and `.` or `..` components are rejected; the guest never follows symlinks.
+	Path      string          `json:"path"`
+	SandboxId Identifier      `json:"sandbox_id"`
+	Scopes    []Scope         `json:"scopes"`
+	Version   ProtocolVersion `json:"version"`
+}
+
+// FileReadResult defines model for FileReadResult.
+type FileReadResult struct {
+	Data           []byte          `json:"data"`
+	Eof            bool            `json:"eof"`
+	ModifiedUnixMs uint64          `json:"modified_unix_ms"`
+	Offset         uint64          `json:"offset"`
+	Size           uint64          `json:"size"`
+	Version        ProtocolVersion `json:"version"`
 }
 
 // Identifier defines model for Identifier.
@@ -156,6 +234,18 @@ type ExecSandboxParams struct {
 	TahitiProtocolVersion RequestedProtocolVersion `json:"Tahiti-Protocol-Version"`
 }
 
+// ListFilesParams defines parameters for ListFiles.
+type ListFilesParams struct {
+	// TahitiProtocolVersion Requested major and minor protocol version.
+	TahitiProtocolVersion RequestedProtocolVersion `json:"Tahiti-Protocol-Version"`
+}
+
+// ReadFileParams defines parameters for ReadFile.
+type ReadFileParams struct {
+	// TahitiProtocolVersion Requested major and minor protocol version.
+	TahitiProtocolVersion RequestedProtocolVersion `json:"Tahiti-Protocol-Version"`
+}
+
 // GetLeaseParams defines parameters for GetLease.
 type GetLeaseParams struct {
 	// TahitiProtocolVersion Requested major and minor protocol version.
@@ -173,6 +263,12 @@ type CreateSandboxParams struct {
 
 // ExecSandboxJSONRequestBody defines body for ExecSandbox for application/json ContentType.
 type ExecSandboxJSONRequestBody = ExecRequest
+
+// ListFilesJSONRequestBody defines body for ListFiles for application/json ContentType.
+type ListFilesJSONRequestBody = FileListRequest
+
+// ReadFileJSONRequestBody defines body for ReadFile for application/json ContentType.
+type ReadFileJSONRequestBody = FileReadRequest
 
 // CreateSandboxJSONRequestBody defines body for CreateSandbox for application/json ContentType.
 type CreateSandboxJSONRequestBody = SandboxSpec
