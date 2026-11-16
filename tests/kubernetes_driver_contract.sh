@@ -33,6 +33,9 @@ assert_contains crates/tahiti-driver-k8s/src/manifest.rs '"privileged": false'
 assert_contains .github/workflows/ci.yml 'name: Kubernetes sandbox driver'
 assert_contains .github/workflows/ci.yml 'cargo test -p tahiti-driver-k8s --all-targets'
 assert_contains crates/tahiti-driver-k8s/src/manifest.rs 'tahiti.dev/lease'
+# Runtime-enforced budgets are authoritative for guest commands (ADR-014).
+assert_contains crates/tahiti-driver-k8s/src/manifest.rs '"limits": {"cpu": "1", "memory": "1Gi"}'
+assert_contains crates/tahiti-driver-k8s/src/manifest.rs '"emptyDir": {"sizeLimit": "1Gi"}'
 assert_contains crates/tahiti-driver-k8s/src/driver.rs 'impl ReconcileDriver for KubernetesSandboxDriver'
 
 if grep -REq 'RuntimeClass.*(gvisor|runc)|runtime_class.*(gvisor|runc)' \
