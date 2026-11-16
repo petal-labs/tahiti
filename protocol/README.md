@@ -1,4 +1,4 @@
-# Tahiti protocol 1.0
+# Tahiti protocol 1.1
 
 The public schema is [`openapi.yaml`](openapi.yaml). JSON request bodies are
 limited to 65,536 bytes and use closed object schemas. Tenant identity is never

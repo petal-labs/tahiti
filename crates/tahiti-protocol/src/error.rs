@@ -11,6 +11,12 @@ pub enum ErrorCode {
     MessageTooLarge,
     IncompatibleVersion,
     Internal,
+    MissingCredential,
+    InvalidIdentity,
+    ExpiredIdentity,
+    UntrustedIdentity,
+    Forbidden,
+    Configuration,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

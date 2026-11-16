@@ -31,6 +31,8 @@ jobs:
         run: ./tests/repository_policy_contract.sh
       - name: Verify protocol schema contract
         run: ./tests/protocol_schema_contract.sh
+      - name: Verify authentication policy contract
+        run: ./tests/auth_policy_contract.sh
 
   format:
     name: Format
@@ -190,4 +192,23 @@ jobs:
       - name: Run Go fixture tests
         working-directory: protocol/go
         run: go test ./...
+
+  authenticated-identity:
+    name: Authenticated request identity
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Restore locked Cargo downloads
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+          key: ${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - name: Test authenticated request identity
+        run: cargo test -p tahiti-auth --all-targets
 

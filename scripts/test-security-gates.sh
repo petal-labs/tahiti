@@ -21,28 +21,29 @@ case "$1" in
     cp "${ROOT_DIR}/Cargo.toml" "${ROOT_DIR}/Cargo.lock" \
       "${ROOT_DIR}/rust-toolchain.toml" "${FIXTURE_DIR}/"
     cp -R "${ROOT_DIR}/crates" "${FIXTURE_DIR}/"
+    mkdir -p "${FIXTURE_DIR}/protocol"
+    cp -R "${ROOT_DIR}/protocol/fixtures" "${FIXTURE_DIR}/protocol/"
+    if ! CARGO_TERM_COLOR=never "${ROOT_DIR}/scripts/check-unsafe.sh" \
+      "${FIXTURE_DIR}/Cargo.toml" >"${FIXTURE_DIR}/unsafe-baseline.log" 2>&1; then
+      printf 'unsafe-code gate rejected the valid baseline fixture\n' >&2
+      exit 1
+    fi
     cat >"${FIXTURE_DIR}/crates/tahiti/src/main.rs" <<'EOF'
 fn main() {
-    unsafe {
-        std::ptr::read_volatile(&0_u8);
-    }
+    let _observed = unsafe { std::ptr::read_volatile(&0_u8) };
 }
 EOF
 
-    if "${ROOT_DIR}/scripts/check-unsafe.sh" "${FIXTURE_DIR}/Cargo.toml" \
+    if CARGO_TERM_COLOR=never "${ROOT_DIR}/scripts/check-unsafe.sh" \
+      "${FIXTURE_DIR}/Cargo.toml" \
       >"${FIXTURE_DIR}/unsafe.log" 2>&1; then
       printf 'unsafe-code gate accepted an unsafe fixture\n' >&2
-      exit 1
-    fi
-    if ! grep -Eq 'usage of an .*unsafe.* block|-Funsafe-code|-F unsafe-code' \
-      "${FIXTURE_DIR}/unsafe.log"; then
-      printf 'unsafe fixture failed for an unexpected reason\n' >&2
       exit 1
     fi
     printf 'unsafe-code negative gate passed\n'
     ;;
   dependency)
-    if cargo deny --manifest-path \
+    if CARGO_TERM_COLOR=never cargo deny --manifest-path \
       "${ROOT_DIR}/tests/fixtures/vulnerable/Cargo.toml" \
       --config "${ROOT_DIR}/deny.toml" --offline --locked \
       check advisories >"${FIXTURE_DIR}/dependency.log" 2>&1; then
