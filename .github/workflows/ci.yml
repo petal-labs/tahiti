@@ -35,6 +35,8 @@ jobs:
         run: ./tests/auth_policy_contract.sh
       - name: Verify threat harness contract
         run: ./tests/threat_harness_contract.sh
+      - name: Verify runtime feasibility contract
+        run: ./tests/runtime_feasibility_contract.sh
 
   format:
     name: Format
@@ -234,4 +236,14 @@ jobs:
         run: cargo test -p tahiti-threat-harness --all-targets
       - name: Run registered container and VM probes
         run: cargo run --quiet -p tahiti-threat-harness --bin threat-harness -- security/probes.json
+
+  runtime-feasibility-driver:
+    name: Runtime feasibility driver contract
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Test fail-closed runtime driver
+        run: cargo test -p tahiti-driver-k8s-spike --all-targets
 

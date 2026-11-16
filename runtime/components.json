@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "agent_sandbox": {
+    "version": "v1.0.11",
+    "commit": "890de53a4dd18e35313173e6dc34d9559b1a9733",
+    "manifest_sha256": "6c749a5b667ccc533d6ee8a593ea5a5ded37bca90fff0e9ed64c69973609e236",
+    "controller_image": "registry.k8s.io/agent-sandbox/agent-sandbox-controller@sha256:73cb162407cddf73f4cd063b02bdee2dac86aa342bbc40bd99a9f023e69b31ed",
+    "sandboxd_image": "registry.k8s.io/agent-sandbox/sandboxd@sha256:c4719d5dd70a29b6c0ce9f90a2bf56c52938b0467684510b0fd78e4a3a775fe9"
+  },
+  "kata": {"version": "4.3.1", "commit": "03cf2ec06a5d302f23af811744f6bcea49988bfb", "runtime_class": "kata-qemu"},
+  "gvisor": {"version": "release-20261109.0", "commit": "a0e6be6fb5e03d8ebea13592f36a097c7e9a41b9", "runtime_class": "gvisor"}
+}
