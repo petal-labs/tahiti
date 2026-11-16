@@ -45,6 +45,8 @@ jobs:
         run: ./tests/kubernetes_driver_contract.sh
       - name: Verify Phase 1 exit gate contract
         run: ./tests/phase1_exit_gate_contract.sh
+      - name: Verify guest channel contract
+        run: ./tests/guest_channel_contract.sh
 
   format:
     name: Format
@@ -280,6 +282,25 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
       - name: Test durable lifecycle and lease ownership
         run: cargo test -p tahiti-manager --all-targets
+
+  guest-channel:
+    name: Authenticated guest channel
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Restore locked Cargo downloads
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+          key: ${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - name: Test channel authentication, authorization, and denial paths
+        run: cargo test -p tahiti-guest-channel --all-targets
 
   phase-1-exit-gate:
     name: Phase 1 exit gate
