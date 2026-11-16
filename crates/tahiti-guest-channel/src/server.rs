@@ -1,7 +1,6 @@
 use std::{
     fmt,
     net::SocketAddr,
-    path::{Path, PathBuf},
     sync::{Arc, RwLock},
     time::Duration,
 };
@@ -16,7 +15,7 @@ use tokio::{
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
 
 use crate::{
-    GuestBinding, GuestBundle, GuestChannelError, GuestHealth,
+    ExecConfig, GuestBinding, GuestBundle, GuestChannelError, GuestHealth,
     clock::ClockTimeProvider,
     crypto_provider, exec,
     wire::{
@@ -40,7 +39,7 @@ pub struct GuestServer {
 struct Inner {
     active: RwLock<Arc<Active>>,
     clock: Arc<dyn Clock>,
-    workspace: Option<PathBuf>,
+    exec: Option<ExecConfig>,
 }
 
 struct Active {
@@ -63,27 +62,22 @@ impl GuestServer {
         Self::build(bundle, None, Arc::new(clock))
     }
 
-    /// Creates a guest endpoint that executes requests confined to `workspace`.
+    /// Creates a guest endpoint that executes requests under `config`.
     ///
     /// # Errors
     ///
-    /// Returns `InvalidWorkspace` unless `workspace` canonicalizes to a
-    /// directory, plus the errors of [`GuestServer::new`].
-    pub fn with_workspace(
+    /// Returns the errors of [`GuestServer::new`].
+    pub fn with_exec(
         bundle: &GuestBundle,
-        workspace: &Path,
+        config: ExecConfig,
         clock: impl Clock + 'static,
     ) -> Result<Self, GuestChannelError> {
-        let workspace = std::fs::canonicalize(workspace)
-            .ok()
-            .filter(|path| path.is_dir())
-            .ok_or_else(GuestChannelError::invalid_workspace)?;
-        Self::build(bundle, Some(workspace), Arc::new(clock))
+        Self::build(bundle, Some(config), Arc::new(clock))
     }
 
     fn build(
         bundle: &GuestBundle,
-        workspace: Option<PathBuf>,
+        exec: Option<ExecConfig>,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, GuestChannelError> {
         let active = activate(bundle, &clock)?;
@@ -91,7 +85,7 @@ impl GuestServer {
             inner: Arc::new(Inner {
                 active: RwLock::new(Arc::new(active)),
                 clock,
-                workspace,
+                exec,
             }),
         })
     }
@@ -141,6 +135,22 @@ impl GuestServer {
                 let _outcome = handle(&inner, stream).await;
             });
         }
+    }
+}
+
+impl Inner {
+    fn remaining_validity(&self) -> Option<Duration> {
+        let not_after_ms = self
+            .active
+            .read()
+            .ok()?
+            .not_after_unix_seconds
+            .checked_mul(1_000)?;
+        let now = self.clock.now_unix_ms().ok()?;
+        not_after_ms
+            .checked_sub(now)
+            .filter(|remaining| *remaining > 0)
+            .map(Duration::from_millis)
     }
 }
 
@@ -199,13 +209,24 @@ async fn handle(inner: &Inner, stream: TcpStream) -> Option<()> {
             .ok()?
         }
         (GuestOperation::Exec, Some(exec)) => {
-            // The child's own deadline is enforced inside `exec::run`; this
-            // outer bound also covers a manager that stops reading output.
-            let budget = Duration::from_millis(u64::from(exec.timeout_ms))
-                .saturating_add(CONNECTION_TIMEOUT);
+            // A command never outlives the guest's credential: the deadline is
+            // the earlier of the request timeout and the bundle expiry.
+            let deadline =
+                Duration::from_millis(u64::from(exec.timeout_ms)).min(inner.remaining_validity()?);
+            // The outer bound also covers a manager that stops reading output;
+            // dropping the session stops the shim and its process tree.
+            let (reader, writer) = tokio::io::split(tls);
+            let reader = BufReader::new(reader);
             tokio::time::timeout(
-                budget,
-                exec::run(&mut tls, inner.workspace.as_deref(), &exec, version),
+                deadline.saturating_add(CONNECTION_TIMEOUT),
+                exec::run(
+                    reader,
+                    writer,
+                    inner.exec.as_ref(),
+                    &exec,
+                    version,
+                    deadline,
+                ),
             )
             .await
             .ok()?

@@ -1,126 +1,12 @@
-use std::{
-    net::SocketAddr,
-    path::PathBuf,
-    time::{Duration, Instant},
-};
+mod support;
 
-use tahiti_auth::{AuthorizationContext, IdentityBinding};
+use std::time::{Duration, Instant};
+
+use support::{Fixture, Workspace, after, assert_no_survivors, request, shell};
 use tahiti_guest_channel::{
-    EXEC_SCOPE, ExecTermination, GuestChannelClient, GuestChannelError, GuestChannelErrorCode,
-    GuestCredentialIssuer, GuestServer, MAX_OUTPUT_BYTES, ManagerCredential, OutputStream,
+    CancelReason, ExecAuditError, ExecAuditEvent, ExecAuditOutcome, ExecAuditSink, ExecLimits,
+    ExecTermination, FileExecAuditSink, GuestChannelErrorCode, MAX_OUTPUT_BYTES,
 };
-use tahiti_manager::{LeaseManager, LeaseRequest, LeaseTarget, MemoryStateStore, SystemClock};
-use tahiti_protocol::{ExecRequest, ProtocolVersion};
-use tokio::net::TcpListener;
-
-const SANDBOX: &str = "sandbox-1";
-
-struct Fixture {
-    manager: LeaseManager<MemoryStateStore, SystemClock>,
-    client: GuestChannelClient<SystemClock>,
-    owner: AuthorizationContext,
-    target: LeaseTarget,
-    credential: ManagerCredential,
-    address: SocketAddr,
-    workspace: Workspace,
-}
-
-#[derive(Debug, Default)]
-struct Output {
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
-}
-
-impl Output {
-    fn stdout(&self) -> &str {
-        std::str::from_utf8(&self.stdout).expect("utf8 stdout")
-    }
-}
-
-impl Fixture {
-    async fn new() -> Self {
-        Self::start(true).await
-    }
-
-    async fn start(with_workspace: bool) -> Self {
-        let manager = LeaseManager::open(MemoryStateStore::new(), SystemClock).expect("manager");
-        let issuer = GuestCredentialIssuer::new(SystemClock).expect("issuer");
-        let owner = IdentityBinding::new(
-            "spiffe://tahiti.test/workload/manager",
-            "tenant-a",
-            "workspace-a",
-            "run-a",
-        )
-        .expect("binding")
-        .bind_verified_credential(u64::MAX)
-        .expect("authorization");
-        manager
-            .acquire(
-                &owner,
-                &LeaseRequest::new("lease-1", SANDBOX, 600_000).expect("request"),
-            )
-            .expect("acquire");
-        let target = LeaseTarget::new("lease-1", SANDBOX).expect("target");
-        let (bundle, credential) = issuer
-            .issue(&manager, &owner, &target)
-            .expect("issue")
-            .into_parts();
-        let workspace = Workspace::new();
-        let server = if with_workspace {
-            GuestServer::with_workspace(&bundle, &workspace.path, SystemClock)
-        } else {
-            GuestServer::new(&bundle, SystemClock)
-        }
-        .expect("guest server");
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let address = listener.local_addr().expect("address");
-        tokio::spawn(async move { server.serve(listener).await });
-        Self {
-            manager,
-            client: GuestChannelClient::new(SystemClock),
-            owner,
-            target,
-            credential,
-            address,
-            workspace,
-        }
-    }
-
-    async fn run(
-        &self,
-        request: &ExecRequest,
-    ) -> Result<(ExecTermination, Output), GuestChannelError> {
-        let mut output = Output::default();
-        let termination = self
-            .client
-            .exec(
-                &self.manager,
-                &self.owner,
-                &self.target,
-                &self.credential,
-                self.address,
-                request,
-                |stream, chunk| match stream {
-                    OutputStream::Stdout => output.stdout.extend_from_slice(chunk),
-                    OutputStream::Stderr => output.stderr.extend_from_slice(chunk),
-                },
-            )
-            .await?;
-        Ok((termination, output))
-    }
-}
-
-fn request(argv: &[&str], cwd: Option<&str>) -> ExecRequest {
-    ExecRequest {
-        version: ProtocolVersion::current(),
-        sandbox_id: SANDBOX.to_owned(),
-        argv: argv.iter().map(|argument| (*argument).to_owned()).collect(),
-        cwd: cwd.map(str::to_owned),
-        timeout_ms: 10_000,
-        scopes: vec![EXEC_SCOPE.to_owned()],
-    }
-}
-
 #[tokio::test]
 async fn id_fixture_streams_non_root_identity_and_exit_status() {
     let fixture = Fixture::new().await;
@@ -337,7 +223,7 @@ async fn exec_requires_scope_matching_sandbox_and_active_lease() {
 
 #[tokio::test]
 async fn guest_without_workspace_rejects_exec() {
-    let fixture = Fixture::start(false).await;
+    let fixture = Fixture::start(None).await;
 
     let error = fixture
         .run(&request(&["/bin/echo", "x"], None))
@@ -346,31 +232,224 @@ async fn guest_without_workspace_rejects_exec() {
     assert_eq!(error.code(), GuestChannelErrorCode::Rejected);
 }
 
-/// Disambiguates temp dirs created in the same microsecond by parallel tests.
-static NEXT_TEMP_DIR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[tokio::test]
+async fn cancellation_stops_the_process_tree_with_a_stable_result() {
+    let fixture = Fixture::new().await;
+    let started = Instant::now();
 
-struct Workspace {
-    path: PathBuf,
+    let (termination, _output) = fixture
+        .run_until(
+            &shell("/bin/sleep 3600.101 & /bin/sleep 3600.102 & wait"),
+            after(300),
+        )
+        .await
+        .expect("cancelled exec");
+    assert_eq!(termination, ExecTermination::Cancelled);
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_no_survivors("3600.10").await;
+
+    let events = fixture.audit.events();
+    assert_eq!(
+        fixture.outcomes(),
+        [ExecAuditOutcome::Started, ExecAuditOutcome::Cancelled]
+    );
+    assert_eq!(events[1].cancel_reason(), Some(CancelReason::Requested));
 }
 
-impl Workspace {
-    fn new() -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "tahiti-exec-{}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("clock")
-                .as_nanos(),
-            NEXT_TEMP_DIR.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&path).expect("workspace");
-        Self { path }
+#[tokio::test]
+async fn timeout_stops_the_process_tree() {
+    let fixture = Fixture::new().await;
+    let mut sleeper = shell("/bin/sleep 3600.111 & /bin/sleep 3600.112 & wait");
+    sleeper.timeout_ms = 300;
+
+    let (termination, _output) = fixture.run(&sleeper).await.expect("timed out exec");
+    assert_eq!(termination, ExecTermination::TimedOut);
+    assert_no_survivors("3600.11").await;
+    assert_eq!(
+        fixture.outcomes(),
+        [ExecAuditOutcome::Started, ExecAuditOutcome::TimedOut]
+    );
+}
+
+#[tokio::test]
+async fn children_cannot_outlive_a_command_that_exits() {
+    let fixture = Fixture::new().await;
+
+    let (termination, _output) = fixture
+        .run(&shell("/bin/sleep 3600.201 & exit 0"))
+        .await
+        .expect("exec");
+    assert_eq!(termination, ExecTermination::Exited { code: 0 });
+    assert_no_survivors("3600.201").await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn detached_descendants_cannot_escape_the_command() {
+    let fixture = Fixture::new().await;
+
+    let (termination, _output) = fixture
+        .run(&shell(
+            "/usr/bin/setsid /bin/sleep 3600.301 & ( /bin/sleep 3600.302 & ) ; exit 0",
+        ))
+        .await
+        .expect("exec");
+    assert_eq!(termination, ExecTermination::Exited { code: 0 });
+    assert_no_survivors("3600.30").await;
+}
+
+#[tokio::test]
+async fn dropped_session_terminates_the_process_tree() {
+    let fixture = Fixture::new().await;
+    let script = shell("/bin/sleep 3600.401 & wait");
+
+    let outcome = tokio::time::timeout(Duration::from_millis(500), fixture.run(&script)).await;
+    assert!(
+        outcome.is_err(),
+        "exec should still be running when dropped"
+    );
+    assert_no_survivors("3600.401").await;
+}
+
+#[tokio::test]
+async fn lease_end_cancels_a_running_command() {
+    let fixture = Fixture::new().await;
+    let script = shell("/bin/sleep 3600.501 & wait");
+
+    let (result, released) = tokio::join!(fixture.run(&script), async {
+        after(300).await;
+        fixture.manager.release(&fixture.owner, &fixture.target)
+    });
+    released.expect("release lease");
+    let (termination, _output) = result.expect("exec ends when the lease ends");
+    assert_eq!(termination, ExecTermination::Cancelled);
+    assert_no_survivors("3600.501").await;
+    let events = fixture.audit.events();
+    assert_eq!(
+        events.last().map(ExecAuditEvent::cancel_reason),
+        Some(Some(CancelReason::LeaseEnded))
+    );
+}
+
+#[tokio::test]
+async fn cancellation_races_never_report_silent_success() {
+    let fixture = Fixture::new().await;
+
+    for _attempt in 0..20 {
+        let result = fixture
+            .run_until(
+                &shell("/bin/sleep 3600.601 & exit 0"),
+                std::future::ready(()),
+            )
+            .await
+            .expect("a raced cancellation still ends with a stable result");
+        let (termination, _output) = result;
+        let last = *fixture.outcomes().last().expect("audited");
+        match termination {
+            ExecTermination::Cancelled => assert_eq!(last, ExecAuditOutcome::Cancelled),
+            ExecTermination::Exited { code: 0 } => assert_eq!(last, ExecAuditOutcome::Exited),
+            other => panic!("unexpected raced termination {other:?}"),
+        }
+    }
+    assert_no_survivors("3600.601").await;
+}
+
+#[tokio::test]
+async fn file_size_budget_is_enforced() {
+    let fixture = Fixture::start(Some(ExecLimits {
+        max_file_bytes: 1_048_576,
+        ..ExecLimits::default()
+    }))
+    .await;
+
+    let (termination, _output) = fixture
+        .run(&request(
+            &["/bin/dd", "if=/dev/zero", "of=big", "bs=1024", "count=4096"],
+            None,
+        ))
+        .await
+        .expect("dd exec");
+    assert_eq!(termination, ExecTermination::Signaled { signal: 25 });
+    let written = std::fs::metadata(fixture.workspace.path.join("big"))
+        .expect("partial file")
+        .len();
+    assert!(written <= 1_048_576, "wrote {written} bytes");
+}
+
+#[tokio::test]
+async fn budget_exhaustion_is_observable_and_audited() {
+    let fixture = Fixture::new().await;
+
+    let (termination, _output) = fixture
+        .run(&request(&["/usr/bin/yes"], None))
+        .await
+        .expect("yes exec");
+    assert_eq!(termination, ExecTermination::OutputLimitExceeded);
+    let events = fixture.audit.events();
+    assert_eq!(
+        fixture.outcomes(),
+        [
+            ExecAuditOutcome::Started,
+            ExecAuditOutcome::OutputLimitExceeded
+        ]
+    );
+    assert_eq!(events[1].output_bytes(), MAX_OUTPUT_BYTES as u64);
+}
+
+struct FailingAudit;
+
+impl ExecAuditSink for FailingAudit {
+    fn record(&self, _event: &ExecAuditEvent) -> Result<(), ExecAuditError> {
+        Err(ExecAuditError)
     }
 }
 
-impl Drop for Workspace {
-    fn drop(&mut self) {
-        let _ignored = std::fs::remove_dir_all(&self.path);
-    }
+#[tokio::test]
+async fn exec_fails_closed_when_audit_is_unavailable() {
+    let fixture = Fixture::new().await;
+    let marker = fixture.workspace.path.join("marker");
+    let marker_arg = marker.to_str().expect("utf8 path").to_owned();
+
+    let error = fixture
+        .client
+        .exec(
+            &fixture.session(&FailingAudit),
+            &request(&["/usr/bin/touch", &marker_arg], None),
+            std::future::pending(),
+            |_stream, _chunk| {},
+        )
+        .await
+        .expect_err("unaudited exec must not run");
+    assert_eq!(error.code(), GuestChannelErrorCode::Audit);
+    assert!(!marker.exists(), "command ran without an audit record");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn file_audit_sink_is_owner_only_and_redacted() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new().await;
+    let path = fixture.workspace.path.join("exec-audit.jsonl");
+    let sink = FileExecAuditSink::new(&path);
+    fixture
+        .client
+        .exec(
+            &fixture.session(&sink),
+            &request(&["/bin/echo", "secret-argument-value"], None),
+            std::future::pending(),
+            |_stream, _chunk| {},
+        )
+        .await
+        .expect("exec");
+
+    let contents = std::fs::read_to_string(&path).expect("audit file");
+    assert_eq!(contents.lines().count(), 2);
+    assert!(!contents.contains("secret-argument-value"));
+    let mode = std::fs::metadata(&path)
+        .expect("metadata")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+    assert!(!format!("{:?}", fixture.audit.events()).contains("sandbox-1"));
 }

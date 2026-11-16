@@ -11,7 +11,8 @@ pub enum GuestChannelErrorCode {
     InvalidResponse,
     InvalidBundle,
     InvalidRequest,
-    InvalidWorkspace,
+    InvalidConfiguration,
+    Audit,
     Rejected,
     Privileged,
     Internal,
@@ -80,11 +81,19 @@ impl GuestChannelError {
         )
     }
 
-    pub(crate) fn invalid_workspace() -> Self {
+    pub(crate) fn invalid_configuration() -> Self {
         Self::new(
-            GuestChannelErrorCode::InvalidWorkspace,
+            GuestChannelErrorCode::InvalidConfiguration,
             ErrorCode::Configuration,
-            "guest workspace is invalid",
+            "guest exec configuration is invalid",
+        )
+    }
+
+    pub(crate) fn audit() -> Self {
+        Self::new(
+            GuestChannelErrorCode::Audit,
+            ErrorCode::Internal,
+            "exec audit storage failed",
         )
     }
 

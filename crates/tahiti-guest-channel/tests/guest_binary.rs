@@ -7,7 +7,8 @@ use std::{
 
 use tahiti_auth::IdentityBinding;
 use tahiti_guest_channel::{
-    EXEC_SCOPE, ExecTermination, GuestChannelClient, GuestCredentialIssuer, OutputStream,
+    EXEC_SCOPE, ExecSession, ExecTermination, GuestChannelClient, GuestCredentialIssuer,
+    MemoryExecAuditSink, OutputStream,
 };
 use tahiti_manager::{LeaseManager, LeaseRequest, LeaseTarget, MemoryStateStore, SystemClock};
 use tahiti_protocol::{ExecRequest, ProtocolVersion};
@@ -114,14 +115,20 @@ async fn guest_binary_serves_only_its_authorized_manager() {
         scopes: vec![EXEC_SCOPE.to_owned()],
     };
     let mut stdout = Vec::new();
+    let audit = MemoryExecAuditSink::new();
+    let session = ExecSession {
+        manager: &manager,
+        authorization: &owner,
+        target: &target,
+        credential: &credential,
+        address,
+        audit: &audit,
+    };
     let termination = client
         .exec(
-            &manager,
-            &owner,
-            &target,
-            &credential,
-            address,
+            &session,
             &request,
+            std::future::pending(),
             |stream, chunk| {
                 if stream == OutputStream::Stdout {
                     stdout.extend_from_slice(chunk);

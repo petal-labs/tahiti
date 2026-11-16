@@ -1,7 +1,8 @@
 # Authenticated guest channel
 
 The `tahiti-guest-channel` crate connects the manager to the helper running in
-each sandbox. ADR-012 records the channel design and ADR-013 the exec design.
+each sandbox. ADR-012 records the channel design, ADR-013 the exec design, and
+ADR-014 process-tree cancellation and budgets.
 
 ## Credentials and lifetime
 
@@ -42,7 +43,8 @@ Errors carry no identifiers, certificate material, or addresses.
 ## Executing commands
 
 `GuestChannelClient::exec` runs a validated protocol `ExecRequest` in the guest
-bound to the lease. It passes each output chunk to a callback as it arrives and
+bound to the lease. It takes an `ExecSession` (manager, authorization, lease
+target, credential, guest address, and `ExecAuditSink`) and a cancel future. It passes each output chunk to a callback as it arrives and
 returns the terminal status. The request must:
 
 - name an absolute program as `argv[0]` (there is no shell and no `PATH`
@@ -58,14 +60,21 @@ child with only `PATH` and `HOME` set and stdin closed. Output is limited to
 | Result | Meaning |
 | --- | --- |
 | `Exited { code }` / `Signaled { signal }` | The command finished on its own. |
-| `TimedOut` | The deadline passed; the child was killed. |
-| `OutputLimitExceeded` | The output budget was delivered exactly; the child was killed. |
+| `TimedOut` | The deadline (capped at the guest bundle expiry) passed; the process tree was killed. |
+| `OutputLimitExceeded` | The output budget was delivered exactly; the process tree was killed. |
+| `Cancelled` | The cancel future completed or the lease ended; the guest confirmed the process tree was killed. |
 | `invalid_request` error | Malformed argv, cwd, or limits, or a relative program path. |
 | `forbidden` error | No exec scope, another sandbox, or an inactive or foreign lease. |
 | `rejected` error | The guest refused the request: cwd outside the workspace or missing, a program that cannot start, or a guest without a workspace. |
 
-Only the direct child is killed when a deadline or limit is reached. Killing
-the whole process tree is a later change (TH-02.3).
+| `audit` error | The `started` event could not be recorded (the command did not run), or the terminal event could not be recorded. |
+
+Each command runs under a per-command shim (the `tahiti-guest` binary itself).
+The shim applies `ExecLimits` (default 512 processes and 1 GiB files) and, on
+every termination path, kills every remaining descendant, including `setsid`
+and double-fork escapees on Linux. Pod CPU, memory, and storage limits remain
+authoritative. Audit events record the outcome, the cancel reason, and the
+output byte count, but never argv or output.
 
 ## Running the guest helper
 

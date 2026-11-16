@@ -7,13 +7,14 @@ use tahiti_auth::AuthorizationContext;
 use tahiti_manager::{Clock, LeaseManager, LeaseTarget, ManagerErrorCode, StateStore};
 use tahiti_protocol::ExecRequest;
 use tokio::{
-    io::{AsyncWriteExt, BufReader},
+    io::{AsyncBufRead, AsyncWriteExt, BufReader},
     net::TcpStream,
 };
 use tokio_rustls::{TlsConnector, client::TlsStream};
 
 use crate::{
-    CONNECTION_TIMEOUT, ExecTermination, GuestBinding, GuestChannelError, GuestHealth,
+    CONNECTION_TIMEOUT, CancelReason, ExecAuditEvent, ExecAuditOutcome, ExecAuditSink,
+    ExecTermination, GuestBinding, GuestChannelError, GuestChannelErrorCode, GuestHealth,
     MAX_OUTPUT_BYTES, ManagerCredential, OutputStream,
     clock::ClockTimeProvider,
     crypto_provider,
@@ -24,8 +25,31 @@ use crate::{
     },
 };
 
-type GuestStream = BufReader<TlsStream<TcpStream>>;
+/// How often a running exec re-checks the lease and credential.
+const LEASE_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
+/// Everything needed to reach one guest for one exec, with its audit sink.
+pub struct ExecSession<'a, S, M> {
+    pub manager: &'a LeaseManager<S, M>,
+    pub authorization: &'a AuthorizationContext,
+    pub target: &'a LeaseTarget,
+    pub credential: &'a ManagerCredential,
+    pub address: SocketAddr,
+    pub audit: &'a dyn ExecAuditSink,
+}
+
+impl<S, M> fmt::Debug for ExecSession<'_, S, M> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("ExecSession { redacted: true }")
+    }
+}
+
+struct ExecStart {
+    config: Arc<ClientConfig>,
+    server_name: ServerName<'static>,
+    frame: Vec<u8>,
+    budget: Duration,
+}
 /// Manager-side client for the authenticated guest channel.
 pub struct GuestChannelClient<C> {
     clock: Arc<C>,
@@ -63,7 +87,7 @@ impl<C: Clock + 'static> GuestChannelClient<C> {
         let config = self.config(credential)?;
         let server_name = credential.binding.server_name()?;
         tokio::time::timeout(CONNECTION_TIMEOUT, async move {
-            let mut stream = open(config, server_name, address, &request).await?;
+            let mut stream = BufReader::new(open(config, server_name, address, &request).await?);
             let frame = read_frame(&mut stream, MAX_FRAME_BYTES)
                 .await
                 .map_err(|_error| GuestChannelError::unauthenticated())?;
@@ -84,26 +108,36 @@ impl<C: Clock + 'static> GuestChannelClient<C> {
     /// beyond [`MAX_OUTPUT_BYTES`] ends the execution with
     /// [`ExecTermination::OutputLimitExceeded`].
     ///
+    /// When `cancel` completes, or the lease or credential stops being valid,
+    /// the guest is told to stop and kills the whole process tree. The result
+    /// is then the guest's confirmed terminal status: `Cancelled`, or the
+    /// natural exit if the command finished first. It is never a silent success
+    /// and never an unconfirmed stop.
+    ///
+    /// A `started` audit event is recorded before the guest is contacted and a
+    /// terminal event afterwards. Neither contains argv or output.
+    ///
     /// # Errors
     ///
     /// Returns the [`GuestChannelClient::health_check`] errors, plus
     /// `InvalidRequest` for malformed argv, cwd, or limits, `Forbidden` for a
-    /// missing exec scope or another sandbox, and `Rejected` when the guest
-    /// refuses the request.
-    #[allow(clippy::too_many_arguments)]
+    /// missing exec scope or another sandbox, `Rejected` when the guest refuses
+    /// the request, and `Audit` when either audit event cannot be recorded.
     pub async fn exec<S: StateStore, M: Clock>(
         &self,
-        manager: &LeaseManager<S, M>,
-        authorization: &AuthorizationContext,
-        target: &LeaseTarget,
-        credential: &ManagerCredential,
-        address: SocketAddr,
+        session: &ExecSession<'_, S, M>,
         request: &ExecRequest,
+        cancel: impl Future<Output = ()>,
         mut on_output: impl FnMut(OutputStream, &[u8]),
     ) -> Result<ExecTermination, GuestChannelError> {
         validate_exec_request(request)?;
-        self.authorize(manager, authorization, target, credential)?;
-        if request.sandbox_id != target.sandbox_id() || !has_exec_scope(request) {
+        self.authorize(
+            session.manager,
+            session.authorization,
+            session.target,
+            session.credential,
+        )?;
+        if request.sandbox_id != session.target.sandbox_id() || !has_exec_scope(request) {
             return Err(GuestChannelError::forbidden());
         }
         let frame = encode_frame(
@@ -111,16 +145,139 @@ impl<C: Clock + 'static> GuestChannelClient<C> {
             MAX_REQUEST_FRAME_BYTES,
         )
         .map_err(|_error| GuestChannelError::invalid_request())?;
-        let config = self.config(credential)?;
-        let server_name = credential.binding.server_name()?;
+        let config = self.config(session.credential)?;
+        let server_name = session.credential.binding.server_name()?;
+
+        let started = ExecAuditEvent::started(
+            session.target.sandbox_id(),
+            session.target.lease_id(),
+            self.now()?,
+        );
+        session
+            .audit
+            .record(&started)
+            .map_err(|_error| GuestChannelError::audit())?;
+
+        let mut output_bytes = 0_u64;
+        let mut cancel_reason = None;
         let budget =
             Duration::from_millis(u64::from(request.timeout_ms)).saturating_add(CONNECTION_TIMEOUT);
-        tokio::time::timeout(budget, async move {
-            let mut stream = open(config, server_name, address, &frame).await?;
-            receive_exec(&mut stream, &mut on_output).await
+        let outcome = self
+            .run_exec(
+                session,
+                ExecStart {
+                    config,
+                    server_name,
+                    frame,
+                    budget,
+                },
+                cancel,
+                &mut on_output,
+                &mut output_bytes,
+                &mut cancel_reason,
+            )
+            .await;
+
+        let now = self.now()?;
+        let finished = match &outcome {
+            Ok(termination) => started.finished(*termination, cancel_reason, output_bytes, now),
+            Err(error) if error.code() == GuestChannelErrorCode::Rejected => {
+                started.failed(ExecAuditOutcome::Rejected, output_bytes, now)
+            }
+            Err(_error) => started.failed(ExecAuditOutcome::Failed, output_bytes, now),
+        };
+        session
+            .audit
+            .record(&finished)
+            .map_err(|_error| GuestChannelError::audit())?;
+        outcome
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_exec<S: StateStore, M: Clock>(
+        &self,
+        session: &ExecSession<'_, S, M>,
+        start: ExecStart,
+        cancel: impl Future<Output = ()>,
+        on_output: &mut impl FnMut(OutputStream, &[u8]),
+        output_bytes: &mut u64,
+        cancel_reason: &mut Option<CancelReason>,
+    ) -> Result<ExecTermination, GuestChannelError> {
+        let stream = tokio::time::timeout(
+            CONNECTION_TIMEOUT,
+            open(
+                start.config,
+                start.server_name,
+                session.address,
+                &start.frame,
+            ),
+        )
+        .await
+        .map_err(|_elapsed| GuestChannelError::unavailable())??;
+        let (reader, mut writer) = tokio::io::split(stream);
+        let mut reader = BufReader::new(reader);
+        // The reader is one long-lived future polled by reference, so racing
+        // it against cancellation never drops a partially read frame.
+        let receiving = receive_exec(&mut reader, on_output, output_bytes);
+        tokio::pin!(receiving);
+        let stopping = self.stop_requested(session, cancel);
+
+        let reason = tokio::time::timeout(start.budget, async {
+            tokio::select! {
+                result = &mut receiving => Err(result),
+                reason = stopping => Ok(reason),
+            }
         })
         .await
-        .map_err(|_elapsed| GuestChannelError::unavailable())?
+        .map_err(|_elapsed| GuestChannelError::unavailable())?;
+        let reason = match reason {
+            Ok(reason) => reason,
+            Err(result) => return result,
+        };
+
+        *cancel_reason = Some(reason);
+        let cancel = encode_frame(&GuestRequest::cancel(), MAX_REQUEST_FRAME_BYTES)?;
+        // A failed write still leaves the guest to stop on end of stream; the
+        // result then depends on what the guest confirms below.
+        let _sent = writer.write_all(&cancel).await;
+        tokio::time::timeout(CONNECTION_TIMEOUT, &mut receiving)
+            .await
+            .map_err(|_elapsed| GuestChannelError::unavailable())?
+    }
+
+    /// Completes when the caller cancels or the lease or credential ends.
+    async fn stop_requested<S: StateStore, M: Clock>(
+        &self,
+        session: &ExecSession<'_, S, M>,
+        cancel: impl Future<Output = ()>,
+    ) -> CancelReason {
+        tokio::pin!(cancel);
+        let mut watch = tokio::time::interval(LEASE_POLL_INTERVAL);
+        watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                () = &mut cancel => return CancelReason::Requested,
+                _tick = watch.tick() => {
+                    if self
+                        .authorize(
+                            session.manager,
+                            session.authorization,
+                            session.target,
+                            session.credential,
+                        )
+                        .is_err()
+                    {
+                        return CancelReason::LeaseEnded;
+                    }
+                }
+            }
+        }
+    }
+
+    fn now(&self) -> Result<u64, GuestChannelError> {
+        self.clock
+            .now_unix_ms()
+            .map_err(|_error| GuestChannelError::internal())
     }
 
     fn authorize<S: StateStore, M: Clock>(
@@ -194,7 +351,7 @@ async fn open(
     server_name: ServerName<'static>,
     address: SocketAddr,
     request: &[u8],
-) -> Result<GuestStream, GuestChannelError> {
+) -> Result<TlsStream<TcpStream>, GuestChannelError> {
     let stream = TcpStream::connect(address)
         .await
         .map_err(|_error| GuestChannelError::unavailable())?;
@@ -205,13 +362,14 @@ async fn open(
     tls.write_all(request)
         .await
         .map_err(|_error| GuestChannelError::unauthenticated())?;
-    Ok(BufReader::new(tls))
+    Ok(tls)
 }
 
 /// Consumes output frames until exactly one terminal frame followed by EOF.
-async fn receive_exec(
-    stream: &mut GuestStream,
+async fn receive_exec<R: AsyncBufRead + Unpin>(
+    stream: &mut R,
     on_output: &mut impl FnMut(OutputStream, &[u8]),
+    output_bytes: &mut u64,
 ) -> Result<ExecTermination, GuestChannelError> {
     let mut received = 0_usize;
     let mut first = true;
@@ -235,6 +393,7 @@ async fn receive_exec(
                 if data.is_empty() || received > MAX_OUTPUT_BYTES {
                     return Err(GuestChannelError::invalid_response());
                 }
+                *output_bytes = received as u64;
                 on_output(output, &data);
             }
             ExecEvent::Exit(termination) => {

@@ -16,6 +16,9 @@ for file in \
   crates/tahiti-guest-channel/src/server.rs \
   crates/tahiti-guest-channel/src/client.rs \
   crates/tahiti-guest-channel/src/exec.rs \
+  crates/tahiti-guest-channel/src/shim.rs \
+  crates/tahiti-guest-channel/src/audit.rs \
+  docs/adr/014-process-tree-budgets.md \
   crates/tahiti-guest-channel/tests/guest_exec.rs \
   docs/adr/013-guest-exec.md \
   crates/tahiti-guest-channel/src/startup.rs \
@@ -62,7 +65,17 @@ fi
 
 EXEC_SOURCE="${ROOT_DIR}/crates/tahiti-guest-channel/src/exec.rs"
 grep -Fq '.env_clear()' "${EXEC_SOURCE}" || fail 'exec does not clear the child environment'
-grep -Fq '.kill_on_drop(true)' "${EXEC_SOURCE}" || fail 'exec children survive a dropped session'
+grep -Fq '.stdin(Stdio::piped())' "${EXEC_SOURCE}" ||
+  fail 'exec does not hold a shim control pipe'
+if grep -Fq 'kill_on_drop(true)' "${EXEC_SOURCE}"; then
+  fail 'exec SIGKILLs the shim on drop, which skips process-tree containment'
+fi
+SHIM_SOURCE="${ROOT_DIR}/crates/tahiti-guest-channel/src/shim.rs"
+grep -Fq 'set_child_subreaper' "${SHIM_SOURCE}" || fail 'shim is not a child subreaper'
+grep -Fq 'Resource::Nproc' "${SHIM_SOURCE}" || fail 'shim does not bound processes'
+grep -Fq 'Resource::Fsize' "${SHIM_SOURCE}" || fail 'shim does not bound file size'
+grep -Fq 'std::process::abort()' "${SHIM_SOURCE}" ||
+  fail 'shim can report an ordinary result after failed containment'
 grep -Fq 'pub const MAX_OUTPUT_BYTES: usize = 1_048_576;' "${EXEC_SOURCE}" ||
   fail 'exec output budget is missing'
 grep -Fq 'canonical.starts_with(workspace)' "${EXEC_SOURCE}" ||
