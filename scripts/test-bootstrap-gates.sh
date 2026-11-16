@@ -14,6 +14,8 @@ trap cleanup EXIT
 cp "${ROOT_DIR}/Cargo.toml" "${ROOT_DIR}/Cargo.lock" \
   "${ROOT_DIR}/rust-toolchain.toml" "${FIXTURE_DIR}/"
 cp -R "${ROOT_DIR}/crates" "${FIXTURE_DIR}/"
+mkdir -p "${FIXTURE_DIR}/protocol"
+cp -R "${ROOT_DIR}/protocol/fixtures" "${FIXTURE_DIR}/protocol/"
 
 printf 'fn main(){println!("format gate fixture");}\n' \
   >"${FIXTURE_DIR}/crates/tahiti/src/main.rs"
