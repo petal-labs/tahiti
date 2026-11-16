@@ -39,6 +39,7 @@ cargo deny --offline --locked --all-features check advisories bans licenses sour
 cargo test -p tahiti-protocol --test protocol_contract
 cargo test -p tahiti-auth --all-targets
 cargo test -p tahiti-driver --all-targets
+cargo test -p tahiti-manager --all-targets
 cargo test -p tahiti-threat-harness --all-targets
 cargo run --quiet -p tahiti-threat-harness --bin threat-harness -- security/probes.json
 cargo test -p tahiti-driver-k8s-spike --all-targets
@@ -57,6 +58,8 @@ Workload authentication and immutable authorization context decisions are in
 and [`docs/adr/003-authorization-context.md`](docs/adr/003-authorization-context.md).
 The runtime-neutral create/status/destroy boundary and deterministic fake are
 documented in [`docs/sandbox-driver.md`](docs/sandbox-driver.md).
+Persistent lifecycle state, exclusive lease ownership, and deterministic expiry
+are documented in [`docs/manager-state.md`](docs/manager-state.md).
 Threat probe registration and fail-closed outcome policy are documented in
 [`docs/security/threat-probes.md`](docs/security/threat-probes.md) and
 [`docs/adr/011-threat-probe-harness.md`](docs/adr/011-threat-probe-harness.md).

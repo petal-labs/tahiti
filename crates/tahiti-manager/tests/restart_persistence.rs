@@ -1,0 +1,134 @@
+mod support;
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+use tahiti_manager::{FakeClock, FileStateStore, LeaseManager, LeaseRequest, LeaseTarget};
+use tahiti_protocol::SandboxState;
+
+use support::authorization;
+
+static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
+
+#[test]
+fn lifecycle_and_lease_state_survive_manager_restart() {
+    let directory = TestDirectory::new();
+    let state_path = directory.path().join("manager-state.json");
+    assert_eq!(
+        format!("{:?}", FileStateStore::new(&state_path)),
+        "FileStateStore { path: redacted }"
+    );
+    let clock = FakeClock::new(5_000);
+    let owner = authorization("tenant-a", "workspace-a", "run-a");
+    let target = LeaseTarget::new("lease-1", "sandbox-1").expect("target");
+
+    {
+        let manager = LeaseManager::open(FileStateStore::new(&state_path), clock.clone())
+            .expect("open first manager");
+        manager
+            .acquire(
+                &owner,
+                &LeaseRequest::new("lease-1", "sandbox-1", 500).expect("request"),
+            )
+            .expect("acquire lease");
+        manager
+            .transition(&owner, &target, SandboxState::Ready)
+            .expect("transition sandbox");
+    }
+    assert_private_permissions(&state_path);
+
+    let restarted = LeaseManager::open(FileStateStore::new(&state_path), clock.clone())
+        .expect("restart manager");
+    assert_eq!(
+        restarted
+            .status(&owner, &target)
+            .expect("persisted status")
+            .state,
+        SandboxState::Ready
+    );
+    clock.set(5_200);
+    assert_eq!(
+        restarted
+            .renew(&owner, &target, 1_000)
+            .expect("renew persisted lease")
+            .expires_at_unix_ms,
+        6_200
+    );
+}
+
+#[cfg(unix)]
+fn assert_private_permissions(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mode = fs::metadata(path)
+        .expect("state metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600);
+}
+
+#[cfg(not(unix))]
+fn assert_private_permissions(_path: &Path) {}
+
+#[test]
+fn malformed_or_oversized_persisted_state_fails_closed() {
+    let directory = TestDirectory::new();
+    let malformed = directory.path().join("malformed.json");
+    fs::write(&malformed, br#"{"records":[],"unknown":true}"#).expect("write fixture");
+    assert!(LeaseManager::open(FileStateStore::new(&malformed), FakeClock::new(1)).is_err());
+
+    let oversized = directory.path().join("oversized.json");
+    fs::write(&oversized, vec![b' '; 1_048_577]).expect("write fixture");
+    assert!(LeaseManager::open(FileStateStore::new(&oversized), FakeClock::new(1)).is_err());
+}
+
+#[test]
+fn persistence_failure_does_not_commit_in_memory_state() {
+    let directory = TestDirectory::new();
+    let missing_parent = directory.path().join("missing");
+    let state_path = missing_parent.join("manager-state.json");
+    let manager = LeaseManager::open(FileStateStore::new(&state_path), FakeClock::new(1_000))
+        .expect("open without existing state");
+    let owner = authorization("tenant-a", "workspace-a", "run-a");
+    let target = LeaseTarget::new("lease-1", "sandbox-1").expect("target");
+
+    assert!(
+        manager
+            .acquire(
+                &owner,
+                &LeaseRequest::new("lease-1", "sandbox-1", 500).expect("request")
+            )
+            .is_err()
+    );
+    assert!(manager.status(&owner, &target).is_err());
+}
+
+struct TestDirectory {
+    path: PathBuf,
+}
+
+impl TestDirectory {
+    fn new() -> Self {
+        let sequence = NEXT_DIRECTORY.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "tahiti-manager-test-{}-{sequence}",
+            std::process::id()
+        ));
+        fs::create_dir(&path).expect("create test directory");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TestDirectory {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.path).expect("remove test directory");
+    }
+}
