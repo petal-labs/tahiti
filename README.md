@@ -88,3 +88,5 @@ Proxy-side DNS resolution, unsafe-address blocking, and address pinning are
 recorded in [`docs/adr/020-egress-dns-and-ip-controls.md`](docs/adr/020-egress-dns-and-ip-controls.md).
 In-tunnel HTTP interception, redirect revalidation, and protocol limits are
 recorded in [`docs/adr/021-egress-redirects-and-protocols.md`](docs/adr/021-egress-redirects-and-protocols.md).
+Per-workspace egress budgets and request audit are recorded in
+[`docs/adr/022-egress-accounting-and-quotas.md`](docs/adr/022-egress-accounting-and-quotas.md).
