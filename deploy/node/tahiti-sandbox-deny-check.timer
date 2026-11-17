@@ -1,0 +1,10 @@
+[Unit]
+Description=Re-verify the Tahiti sandbox node network baseline every 10 seconds
+
+[Timer]
+OnBootSec=10s
+OnUnitActiveSec=10s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

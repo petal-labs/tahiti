@@ -1,0 +1,14 @@
+# Live egress probe image for crates/tahiti-driver-k8s/tests/live_egress.rs.
+# Build from the repository root:
+#   docker build -f deploy/images/egress-probe/Containerfile -t <registry>/tahiti-egress-probe .
+# then pass the pushed image by digest as TAHITI_LIVE_PROBE_IMAGE.
+FROM docker.io/library/rust:1.100.0-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea AS build
+WORKDIR /src
+COPY . .
+RUN cargo build --locked --release -p tahiti-egress-probe
+
+FROM docker.io/library/debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc
+COPY --from=build /src/target/release/tahiti-egress-probe /usr/local/bin/tahiti-egress-probe
+USER 65532:65532
+# Stays running so the probe can be executed inside the sandbox.
+ENTRYPOINT ["/bin/sleep", "infinity"]

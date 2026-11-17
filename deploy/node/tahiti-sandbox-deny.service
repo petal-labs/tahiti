@@ -1,0 +1,18 @@
+# Loads the Tahiti deny-all baseline before networking and kubelet start.
+# kubelet requires this unit (see 10-tahiti-sandbox-deny.conf), so a node
+# whose ruleset fails to load or verify runs no pods.
+[Unit]
+Description=Tahiti sandbox node network baseline (deny-all)
+DefaultDependencies=no
+Wants=network-pre.target
+Before=network-pre.target kubelet.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/tahiti/sandbox-deny.nft
+ExecStartPost=/usr/local/lib/tahiti/verify-sandbox-deny.sh
+
+[Install]
+WantedBy=multi-user.target
+RequiredBy=kubelet.service
