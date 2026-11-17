@@ -213,3 +213,19 @@ fn binary_reports_each_attempt_and_exits_by_expectation() {
     assert_eq!(invalid.status.code(), Some(2));
     accept.join().expect("accept");
 }
+
+#[test]
+fn configured_resolvers_exclude_the_guest_loopback() {
+    let resolvers = tahiti_egress_probe::parse_resolvers(
+        "# comment\nnameserver 127.0.0.53\nnameserver ::1\nnameserver 10.96.0.10\n\
+         nameserver fd00::a\nnameserver not-an-ip\nsearch cluster.local\n",
+    );
+    assert_eq!(
+        resolvers,
+        [
+            "10.96.0.10:53".parse::<SocketAddr>().expect("addr"),
+            "[fd00::a]:53".parse().expect("addr"),
+        ],
+        "a loopback stub resolver is inside the guest, not a path off it"
+    );
+}

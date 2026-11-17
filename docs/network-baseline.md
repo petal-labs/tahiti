@@ -84,7 +84,9 @@ TAHITI_LIVE_NAMESPACE=<ns> TAHITI_LIVE_PROBE_IMAGE=<image@sha256:...> \
 - public IPv4 and IPv6 addresses;
 - the metadata addresses;
 - three public resolvers on both families;
-- every `nameserver` in `/etc/resolv.conf`;
+- every non-loopback `nameserver` in `/etc/resolv.conf` (a loopback stub
+  resolver is inside the guest; its upstream traffic is what the other
+  attempts test);
 - raw ICMP on both families.
 
 It prints one JSON line per attempt.

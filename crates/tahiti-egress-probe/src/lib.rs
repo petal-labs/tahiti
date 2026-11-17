@@ -200,12 +200,19 @@ fn default_attempts() -> Vec<Attempt> {
 }
 
 fn configured_resolvers() -> Vec<SocketAddr> {
-    let Ok(text) = std::fs::read_to_string(RESOLV_CONF) else {
-        return Vec::new();
-    };
+    std::fs::read_to_string(RESOLV_CONF)
+        .map_or_else(|_error| Vec::new(), |text| parse_resolvers(&text))
+}
+
+/// The `nameserver` entries of a `resolv.conf`, at most four. A loopback
+/// resolver is a stub inside the guest itself rather than a path off it, so
+/// it is skipped; the stub's upstream traffic is what the other attempts test.
+#[must_use]
+pub fn parse_resolvers(text: &str) -> Vec<SocketAddr> {
     text.lines()
         .filter_map(|line| line.trim().strip_prefix("nameserver"))
         .filter_map(|address| address.trim().parse::<IpAddr>().ok())
+        .filter(|address| !address.is_loopback())
         .map(|address| SocketAddr::new(address, 53))
         .take(4)
         .collect()
