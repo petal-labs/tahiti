@@ -42,6 +42,8 @@ TAHITI_QUOTA_DIR=<small tmpfs> ./scripts/verify-phase2-gate.sh  # Linux only
 ./tests/egress_proxy_contract.sh
 cargo test -p tahiti-egress --all-targets
 sudo tests/network_baseline_fixture.sh target/debug/tahiti-egress-probe  # Linux only
+./tests/phase3_exit_gate_contract.sh
+./scripts/verify-phase3-gate.sh  # Linux, root or passwordless sudo
 ./scripts/test-security-gates.sh unsafe
 ./scripts/test-security-gates.sh dependency
 cargo test -p tahiti-protocol --test protocol_contract
@@ -90,3 +92,5 @@ In-tunnel HTTP interception, redirect revalidation, and protocol limits are
 recorded in [`docs/adr/021-egress-redirects-and-protocols.md`](docs/adr/021-egress-redirects-and-protocols.md).
 Per-workspace egress budgets and request audit are recorded in
 [`docs/adr/022-egress-accounting-and-quotas.md`](docs/adr/022-egress-accounting-and-quotas.md).
+The end-to-end Phase 3 mediation evidence is in
+[`docs/phase3-exit-gate.md`](docs/phase3-exit-gate.md).
