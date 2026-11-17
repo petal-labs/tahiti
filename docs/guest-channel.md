@@ -2,8 +2,8 @@
 
 The `tahiti-guest-channel` crate connects the manager to the helper running in
 each sandbox. ADR-012 records the channel design, ADR-013 the exec design, and
-ADR-014 process-tree cancellation and budgets, and ADR-015 confined workspace
-reads.
+ADR-014 process-tree cancellation and budgets, ADR-015 confined workspace
+reads, and ADR-016 atomic workspace writes.
 
 ## Credentials and lifetime
 
@@ -93,6 +93,35 @@ scope (`FS_READ_SCOPE`) and target the lease's sandbox.
   and FIFOs, sockets, and devices with `unsupported_file_type`.
 - Other errors are `invalid_request`, `not_found`, `not_a_directory`,
   `is_a_directory`, and `rejected`. None of them contains a path.
+
+## Writing files and creating directories
+
+`GuestChannelClient::write_file` takes a `FileSession`, a protocol
+`FileWriteRequest`, and the content. `create_directory` takes a
+`DirectoryCreateRequest`. Both require the `fs.write` scope (`FS_WRITE_SCOPE`)
+and the lease's sandbox; `fs.read` alone cannot write.
+
+- A write carries at most 16 MiB. The request declares the content's `size`
+  and lowercase hex `sha256`; the client refuses content that does not match,
+  and the guest checks again before committing.
+- The parent directory must already exist; create it first with
+  `create_directory` and `parents: true` if needed.
+- Without `overwrite`, an existing entry fails with `already_exists`, and of
+  several concurrent creates of one name exactly one succeeds. With
+  `overwrite`, an existing regular file is atomically replaced. Directories
+  (`is_a_directory`), symlinks, and special files (`unsupported_file_type`)
+  are never replaced. Replacing a hard-linked name changes only that name.
+- Success means the content and its directory entry were fsynced. On any
+  error, including `checksum_mismatch`, `quota_exceeded`, a dropped connection,
+  or the 60-second `WRITE_TIMEOUT`, the target keeps its previous content or
+  stays absent, and the temporary file is removed.
+- `create_directory` without `parents` fails with `already_exists` for any
+  existing entry. With `parents`, it creates missing parents and returns
+  `created: false` for an existing directory.
+
+The workspace budget comes from the pod's `workspace` emptyDir `sizeLimit`
+(1 GiB) and node storage, not from the helper. If the helper is killed during
+a write, a `.tahiti-write-*` file may remain beside an intact target.
 
 ## Running the guest helper
 
