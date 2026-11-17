@@ -1,0 +1,8 @@
+# Re-verifies the baseline and reloads it if something removed or altered it.
+[Unit]
+Description=Re-verify the Tahiti sandbox node network baseline
+After=tahiti-sandbox-deny.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/tahiti/verify-sandbox-deny.sh --repair

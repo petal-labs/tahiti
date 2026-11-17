@@ -36,8 +36,8 @@ is gone can leak policies when no later destroy or reap call arrives.
 
 NetworkPolicies are additive, and only the CNI enforces them. The namespace must
 therefore be dedicated to Tahiti, with no other policy that selects its pods, on
-a cluster whose CNI enforces NetworkPolicy. Proving enforcement against bypass
-attempts, and controls that do not depend on the CNI, remain #20.
+a cluster whose CNI enforces NetworkPolicy. ADR-018 adds the node-enforced
+baseline that does not depend on the CNI and proves it against bypass attempts.
 
 A tampered policy blocks all new sandboxes in the namespace until an operator
 restores it. That is the intended fail-closed outcome.

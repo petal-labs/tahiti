@@ -535,6 +535,12 @@ impl FakeApi {
             Value::String(runtime.to_owned());
     }
 
+    fn set_node_selector(&self, name: &str, selector: Value) {
+        let mut state = self.state.lock().expect("fake lock");
+        state.resources.get_mut(name).expect("resource")["spec"]["podTemplate"]["spec"]["nodeSelector"] =
+            selector;
+    }
+
     fn set_uid(&self, name: &str, uid: &str) {
         self.state
             .lock()
@@ -764,4 +770,49 @@ async fn weakened_or_missing_isolation_blocks_create_and_ready() {
         .await
         .expect_err("never Ready without isolation");
     assert_eq!(error.code(), DriverErrorCode::Internal);
+}
+
+const BASELINE_LABEL: &str = "tahiti.dev/network-baseline";
+
+#[test]
+fn sandbox_pods_schedule_only_on_nodes_attested_for_the_network_baseline() {
+    let manifest = render_sandbox(&authorization(), &spec("registry.test/workload@sha256:111"))
+        .expect("render");
+    let pod = &manifest["spec"]["podTemplate"]["spec"];
+    assert_eq!(pod["nodeSelector"], json!({BASELINE_LABEL: "v1"}));
+    assert_eq!(
+        pod["tolerations"],
+        json!([{
+            "key": "tahiti.dev/sandbox",
+            "operator": "Equal",
+            "value": "true",
+            "effect": "NoSchedule"
+        }])
+    );
+    assert!(pod.get("affinity").is_none(), "no alternative placement");
+}
+
+#[tokio::test]
+async fn status_never_reports_a_sandbox_placed_off_attested_nodes() {
+    for weakened in [json!(null), json!({}), json!({BASELINE_LABEL: "v0"})] {
+        let api = Arc::new(FakeApi::default());
+        let driver = driver_for(api.clone());
+        let cancellation = CancellationToken::new();
+        driver
+            .create(
+                &authorization(),
+                &spec("registry.test/workload@sha256:111"),
+                &cancellation,
+            )
+            .await
+            .expect("create");
+        let name = api.only_name();
+        api.mark_ready(&name);
+        api.set_node_selector(&name, weakened.clone());
+        let error = driver
+            .status(&authorization(), &target(), &cancellation)
+            .await
+            .expect_err("unattested placement must fail closed");
+        assert_eq!(error.code(), DriverErrorCode::Internal, "{weakened}");
+    }
 }

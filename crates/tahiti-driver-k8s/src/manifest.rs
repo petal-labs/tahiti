@@ -20,6 +20,10 @@ pub(crate) const LEASE_LABEL: &str = "tahiti.dev/lease";
 /// Tahiti-managed pod. It is never relaxed by the driver.
 pub(crate) const ISOLATION_POLICY_NAME: &str = "tahiti-sandbox-isolation";
 const MANAGED_BY_LABEL: &str = "app.kubernetes.io/managed-by";
+/// Node label set only after the node has loaded and verified the pinned
+/// deny-all nftables ruleset (ADR-018).
+pub(crate) const NETWORK_BASELINE_LABEL: &str = "tahiti.dev/network-baseline";
+pub(crate) const NETWORK_BASELINE_VERSION: &str = "v1";
 
 pub(crate) fn render_isolation_policy() -> Value {
     json!({
@@ -105,6 +109,13 @@ fn render_sandbox_with_lease(
                 "metadata": {"labels": labels},
                 "spec": {
                     "runtimeClassName": RUNTIME_CLASS,
+                    "nodeSelector": {NETWORK_BASELINE_LABEL: NETWORK_BASELINE_VERSION},
+                    "tolerations": [{
+                        "key": "tahiti.dev/sandbox",
+                        "operator": "Equal",
+                        "value": "true",
+                        "effect": "NoSchedule"
+                    }],
                     "automountServiceAccountToken": false,
                     "enableServiceLinks": false,
                     "hostNetwork": false,
@@ -206,6 +217,9 @@ pub(crate) fn is_hardened(resource: &Value) -> bool {
     let pod = &resource["spec"]["podTemplate"]["spec"];
     let container = &pod["containers"][0];
     pod["runtimeClassName"] == RUNTIME_CLASS
+        && pod["nodeSelector"] == json!({NETWORK_BASELINE_LABEL: NETWORK_BASELINE_VERSION})
+        && pod.get("affinity").is_none()
+        && pod.get("nodeName").is_none()
         && pod["automountServiceAccountToken"] == false
         && pod["hostNetwork"] == false
         && pod["hostPID"] == false
