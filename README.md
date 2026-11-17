@@ -94,3 +94,6 @@ Per-workspace egress budgets and request audit are recorded in
 [`docs/adr/022-egress-accounting-and-quotas.md`](docs/adr/022-egress-accounting-and-quotas.md).
 The end-to-end Phase 3 mediation evidence is in
 [`docs/phase3-exit-gate.md`](docs/phase3-exit-gate.md).
+Opaque, tenant-scoped credential references and their metadata-only schema are
+recorded in
+[`docs/adr/023-opaque-credential-references.md`](docs/adr/023-opaque-credential-references.md).
