@@ -32,6 +32,19 @@ assert_contains .github/workflows/ci.yml 'name: Egress proxy identity'
 # whole answer.
 assert_contains "${SRC}/policy.rs" 'return PolicyVerdict::deny(DenyReason::IpLiteral, Vec::new());'
 assert_contains "${SRC}/policy.rs" 'if !resolved.iter().copied().all(is_public) {'
+# No opaque tunnels: every tunnel is intercepted HTTP/1.1 (ADR-021).
+[[ -f "${ROOT_DIR}/docs/adr/021-egress-redirects-and-protocols.md" ]] || fail 'missing ADR-021'
+[[ -f "${ROOT_DIR}/crates/tahiti-egress/tests/egress_http.rs" ]] || fail 'missing HTTP relay tests'
+if grep -REq 'copy_bidirectional' "${ROOT_DIR}/${SRC}/proxy.rs" "${ROOT_DIR}/${SRC}/relay.rs"; then
+  fail 'the proxy relays opaque bytes'
+fi
+if grep -REq 'dangerous|NoVerifier|ServerCertVerified::assertion' "${ROOT_DIR}/${SRC}"; then
+  fail 'the proxy can skip destination certificate verification'
+fi
+[[ "$(grep -c 'config.alpn_protocols = vec!\[HTTP_1_1.to_vec()\];' "${ROOT_DIR}/${SRC}/proxy.rs")" == 2 ]] ||
+  fail 'interception is not limited to HTTP/1.1'
+assert_contains "${SRC}/relay.rs" 'pub const MAX_REDIRECTS: usize = 10;'
+assert_contains "${SRC}/relay.rs" '&& !vet_redirect(relay, location.as_bytes()).await'
 # The proxy resolves names only through its Resolver, and dials only the
 # pinned address through its UpstreamConnector.
 if [[ "$(grep -R -c 'lookup_host' "${ROOT_DIR}/${SRC}" | awk -F: '{sum += $2} END {print sum}')" != 1 ]]; then
@@ -42,9 +55,14 @@ if [[ "$(grep -c 'TcpStream::connect(' "${ROOT_DIR}/${SRC}/proxy.rs")" != 1 ]]; 
 fi
 
 # Identity comes only from the verified certificate and the manager's grant:
-# the proxy never reads header values.
-if grep -REiq 'proxy-authorization|x-tahiti|x-forwarded|header_value|\.headers' "${ROOT_DIR}/${SRC}"; then
-  fail 'egress proxy source reads request headers'
+# the CONNECT phase never reads header values. (Inside a tunnel the relay
+# reads Host and strips hop-by-hop headers, but never derives identity.)
+if grep -Eiq 'proxy-authorization|x-tahiti|x-forwarded|header_value|\.headers' \
+  "${ROOT_DIR}/${SRC}/proxy.rs" "${ROOT_DIR}/${SRC}/request.rs"; then
+  fail 'egress proxy reads CONNECT request headers'
+fi
+if grep -Eiq 'x-tahiti|x-forwarded|EgressSubject::new' "${ROOT_DIR}/${SRC}/relay.rs"; then
+  fail 'the relay derives identity from request data'
 fi
 if grep -REq 'println!|eprintln!|dbg!|tracing::|log::' "${ROOT_DIR}/${SRC}"; then
   fail 'egress proxy source logs'
