@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: Tahiti Sandbox Protocol
-  version: 1.3.0
+  version: 1.4.0
   description: |
     Versioned control-plane models for Tahiti sandboxes. Tenant identity is
     derived from authenticated transport context and is never accepted in a
@@ -120,6 +120,82 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/FileListing"
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "413":
+          $ref: "#/components/responses/MessageTooLarge"
+        "426":
+          $ref: "#/components/responses/IncompatibleVersion"
+  /v1/files/write:
+    post:
+      operationId: writeFile
+      description: |
+        Atomically creates, or with `overwrite` replaces, one regular file of at
+        most 16 MiB. The content must match the declared size and SHA-256; on any
+        failure the target is left unchanged. Requires the `fs.write` scope.
+      parameters:
+        - $ref: "#/components/parameters/RequestedProtocolVersion"
+        - name: Tahiti-File-Write
+          in: header
+          required: true
+          description: The write request as compact JSON; the body is the raw content.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FileWriteRequest"
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+              maxLength: 16777216
+      responses:
+        "200":
+          description: Durably committed file
+          headers:
+            Tahiti-Protocol-Version:
+              $ref: "#/components/headers/NegotiatedProtocolVersion"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FileWriteResult"
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "413":
+          $ref: "#/components/responses/MessageTooLarge"
+        "426":
+          $ref: "#/components/responses/IncompatibleVersion"
+  /v1/files/mkdir:
+    post:
+      operationId: createDirectory
+      parameters:
+        - $ref: "#/components/parameters/RequestedProtocolVersion"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DirectoryCreateRequest"
+      responses:
+        "200":
+          description: Directory present
+          headers:
+            Tahiti-Protocol-Version:
+              $ref: "#/components/headers/NegotiatedProtocolVersion"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DirectoryCreateResult"
         "400":
           $ref: "#/components/responses/InvalidRequest"
         "401":
@@ -451,6 +527,94 @@ components:
           type: string
           format: byte
           maxLength: 43692
+    Sha256:
+      type: string
+      description: Lowercase hexadecimal SHA-256 digest.
+      pattern: "^[0-9a-f]{64}$"
+    FileWriteRequest:
+      type: object
+      additionalProperties: false
+      required: [version, sandbox_id, path, size, sha256, scopes]
+      properties:
+        version:
+          $ref: "#/components/schemas/ProtocolVersion"
+        sandbox_id:
+          $ref: "#/components/schemas/Identifier"
+        path:
+          type: string
+          description: Workspace-relative file path; its parent directory must exist.
+          minLength: 1
+          maxLength: 1024
+          pattern: "^[^/\\u0000]+(/[^/\\u0000]+)*$"
+        size:
+          type: integer
+          format: uint64
+          minimum: 0
+          maximum: 16777216
+        sha256:
+          $ref: "#/components/schemas/Sha256"
+        overwrite:
+          type: boolean
+          default: false
+          description: Replace an existing regular file; otherwise an existing entry fails.
+        scopes:
+          type: array
+          maxItems: 32
+          uniqueItems: true
+          items:
+            $ref: "#/components/schemas/Scope"
+    FileWriteResult:
+      type: object
+      additionalProperties: false
+      required: [version, size, sha256, modified_unix_ms]
+      properties:
+        version:
+          $ref: "#/components/schemas/ProtocolVersion"
+        size:
+          type: integer
+          format: uint64
+          minimum: 0
+          maximum: 16777216
+        sha256:
+          $ref: "#/components/schemas/Sha256"
+        modified_unix_ms:
+          type: integer
+          format: uint64
+          minimum: 0
+    DirectoryCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [version, sandbox_id, path, scopes]
+      properties:
+        version:
+          $ref: "#/components/schemas/ProtocolVersion"
+        sandbox_id:
+          $ref: "#/components/schemas/Identifier"
+        path:
+          type: string
+          minLength: 1
+          maxLength: 1024
+          pattern: "^[^/\\u0000]+(/[^/\\u0000]+)*$"
+        parents:
+          type: boolean
+          default: false
+          description: Create missing parents and accept an existing directory.
+        scopes:
+          type: array
+          maxItems: 32
+          uniqueItems: true
+          items:
+            $ref: "#/components/schemas/Scope"
+    DirectoryCreateResult:
+      type: object
+      additionalProperties: false
+      required: [version, created]
+      properties:
+        version:
+          $ref: "#/components/schemas/ProtocolVersion"
+        created:
+          type: boolean
+          description: False when parents was set and the directory already existed.
     ErrorCode:
       type: string
       enum:

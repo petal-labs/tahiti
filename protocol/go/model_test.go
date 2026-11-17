@@ -72,6 +72,27 @@ func TestGeneratedModelsReadGoldenProtocolValues(t *testing.T) {
 		t.Fatalf("unexpected read result: %#v", readResult)
 	}
 
+	writeRequest := readFixture[FileWriteRequest](t, "file-write-request.json")
+	if writeRequest.Path != "src/main.rs" || writeRequest.Size != 5 ||
+		writeRequest.Overwrite == nil || *writeRequest.Overwrite {
+		t.Fatalf("unexpected write request: %#v", writeRequest)
+	}
+
+	writeResult := readFixture[FileWriteResult](t, "file-write-result.json")
+	if writeResult.Sha256 != writeRequest.Sha256 || writeResult.Size != 5 {
+		t.Fatalf("unexpected write result: %#v", writeResult)
+	}
+
+	mkdirRequest := readFixture[DirectoryCreateRequest](t, "directory-create-request.json")
+	if mkdirRequest.Path != "src/nested" || mkdirRequest.Parents == nil || !*mkdirRequest.Parents {
+		t.Fatalf("unexpected directory request: %#v", mkdirRequest)
+	}
+
+	mkdirResult := readFixture[DirectoryCreateResult](t, "directory-create-result.json")
+	if !mkdirResult.Created {
+		t.Fatalf("unexpected directory result: %#v", mkdirResult)
+	}
+
 	errorEnvelope := readFixture[ErrorEnvelope](t, "error-envelope.json")
 	if errorEnvelope.Code != ErrorCodeInvalidRequest || errorEnvelope.Message != "request is invalid" {
 		t.Fatalf("unexpected error envelope: %#v", errorEnvelope)

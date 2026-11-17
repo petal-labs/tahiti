@@ -9,9 +9,10 @@ mod version;
 pub use codec::{MAX_MESSAGE_BYTES, decode, encode};
 pub use error::{ErrorCode, ErrorEnvelope, ProtocolError};
 pub use model::{
-    ExecRequest, FileEntry, FileKind, FileListRequest, FileListing, FileReadRequest,
-    FileReadResult, Lease, MAX_LIST_ENTRIES, MAX_READ_BYTES, SandboxSpec, SandboxState,
-    SandboxStatus,
+    DirectoryCreateRequest, DirectoryCreateResult, ExecRequest, FileEntry, FileKind,
+    FileListRequest, FileListing, FileReadRequest, FileReadResult, FileWriteRequest,
+    FileWriteResult, Lease, MAX_LIST_ENTRIES, MAX_READ_BYTES, MAX_WRITE_BYTES, SandboxSpec,
+    SandboxState, SandboxStatus,
 };
 pub use validation::Validate;
 pub use version::{PROTOCOL_MAJOR, PROTOCOL_MINOR, ProtocolVersion, negotiate};
