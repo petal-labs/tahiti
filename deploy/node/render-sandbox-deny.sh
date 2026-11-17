@@ -3,19 +3,24 @@
 # standard output. Nothing is printed unless every input is valid.
 #
 #   render-sandbox-deny.sh --pod-cidr <cidr> [--pod-cidr <cidr>]...
-#                          [--pod-interface <glob>]...
+#                          [--pod-interface <glob>]... [--proxy <ip:port>]...
 #
 # --pod-cidr        The node's pod address ranges, IPv4 and IPv6. Required.
 # --pod-interface   Host-side pod interface name globs, for example 'veth*',
 #                   'cali*', 'lxc*', or the CNI bridge 'cni0'. Matching by
 #                   interface also covers IPv6 link-local traffic, which no
 #                   pod CIDR contains.
+# --proxy           The authenticated egress proxy (ADR-019), as an IPv4
+#                   'a.b.c.d:port' or IPv6 '[addr]:port' literal; at most
+#                   four. The proxy must run off sandbox nodes.
 #
 # The ruleset drops every packet from or to a sandbox pod in the forward
 # hook, and every packet from a sandbox pod to the node in the input hook,
 # for all protocols and both families, including bridged traffic between
-# pods. It has no allow rules: a drop in any base chain is final, so other
-# tables such as CNI or kube-proxy rules cannot re-admit the traffic.
+# pods. A drop in any base chain is final, so other tables such as CNI or
+# kube-proxy rules cannot re-admit the traffic. Its only allow rules are the
+# proxy exceptions: TCP from a sandbox pod to exactly the proxy address and
+# port, and established replies from it.
 set -euo pipefail
 
 readonly VERSION=v1
@@ -42,9 +47,19 @@ valid_ipv6_cidr() {
   ((10#${BASH_REMATCH[2]} <= 128))
 }
 
+valid_ipv4_address() {
+  valid_ipv4_cidr "$1/32"
+}
+
+valid_port() {
+  [[ "$1" =~ ^[0-9]{1,5}$ ]] && ((10#$1 >= 1 && 10#$1 <= 65535))
+}
+
 ipv4=()
 ipv6=()
 interfaces=()
+proxy_rules=''
+proxies=0
 while (($# > 0)); do
   [[ $# -ge 2 ]] || fail "$1 needs a value"
   case "$1" in
@@ -56,6 +71,23 @@ while (($# > 0)); do
       else
         fail 'invalid --pod-cidr'
       fi
+      ;;
+    --proxy)
+      # Capture before validating: the validators overwrite BASH_REMATCH.
+      if [[ "$2" =~ ^([0-9.]+):([0-9]+)$ ]]; then
+        address="${BASH_REMATCH[1]}" port="${BASH_REMATCH[2]}" family=ip set=sandbox_v4
+        valid_ipv4_address "${address}" || fail 'invalid --proxy'
+      elif [[ "$2" =~ ^\[([0-9a-fA-F:]+)\]:([0-9]+)$ ]]; then
+        address="${BASH_REMATCH[1]}" port="${BASH_REMATCH[2]}" family=ip6 set=sandbox_v6
+        valid_ipv6_cidr "${address}/128" || fail 'invalid --proxy'
+      else
+        fail 'invalid --proxy'
+      fi
+      valid_port "${port}" || fail 'invalid --proxy'
+      port="$((10#${port}))"
+      ((++proxies <= 4)) || fail 'at most four --proxy values'
+      proxy_rules+="    ${family} saddr @${set} ${family} daddr ${address} tcp dport ${port} accept"$'\n'
+      proxy_rules+="    ${family} daddr @${set} ${family} saddr ${address} tcp sport ${port} ct state established accept"$'\n'
       ;;
     --pod-interface)
       [[ "$2" =~ ^[A-Za-z0-9_.-]{1,14}\*?$ ]] || fail 'invalid --pod-interface'
@@ -111,7 +143,7 @@ table inet tahiti_sandbox_deny {
 
   chain forward {
     type filter hook forward priority filter - 100; policy accept;
-${interface_rules}    ip saddr @sandbox_v4 drop
+${proxy_rules}${interface_rules}    ip saddr @sandbox_v4 drop
     ip daddr @sandbox_v4 drop
     ip6 saddr @sandbox_v6 drop
     ip6 daddr @sandbox_v6 drop
