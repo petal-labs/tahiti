@@ -8,7 +8,7 @@ use std::{
 use rustls::{RootCertStore, ServerConfig, server::WebPkiClientVerifier};
 use tahiti_manager::Clock;
 use tokio::{
-    io::{AsyncWriteExt, BufReader},
+    io::{AsyncWrite, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
     sync::Semaphore,
 };
@@ -17,12 +17,15 @@ use tokio_rustls::{TlsAcceptor, server::TlsStream};
 use crate::{
     ExecConfig, GuestBinding, GuestBundle, GuestChannelError, GuestHealth,
     clock::ClockTimeProvider,
-    crypto_provider, exec,
+    crypto_provider, exec, files,
     wire::{
-        GuestOperation, GuestRequest, MAX_FRAME_BYTES, MAX_REQUEST_FRAME_BYTES, decode_request,
-        encode_frame, read_frame,
+        FileFrame, GuestOperation, GuestRequest, MAX_FRAME_BYTES, MAX_REQUEST_FRAME_BYTES,
+        decode_request, encode_frame, read_frame,
     },
 };
+
+/// Raw bytes per file data frame; base64 keeps each frame under the frame limit.
+const FILE_CHUNK_BYTES: usize = 2_048;
 
 /// Maximum simultaneously served manager connections per guest.
 pub const MAX_CONCURRENT_CONNECTIONS: usize = 16;
@@ -198,8 +201,8 @@ async fn handle(inner: &Inner, stream: TcpStream) -> Option<()> {
         tokio::time::timeout(CONNECTION_TIMEOUT, authenticate(inner, stream))
             .await
             .ok()??;
-    match (request.operation, request.exec) {
-        (GuestOperation::Health, None) => {
+    match request.operation {
+        GuestOperation::Health => {
             let response = encode_frame(&GuestHealth::ok(version), MAX_FRAME_BYTES).ok()?;
             tokio::time::timeout(CONNECTION_TIMEOUT, async {
                 tls.write_all(&response).await.ok()?;
@@ -208,7 +211,8 @@ async fn handle(inner: &Inner, stream: TcpStream) -> Option<()> {
             .await
             .ok()?
         }
-        (GuestOperation::Exec, Some(exec)) => {
+        GuestOperation::Exec => {
+            let exec = request.exec?;
             // A command never outlives the guest's credential: the deadline is
             // the earlier of the request timeout and the bundle expiry.
             let deadline =
@@ -231,8 +235,65 @@ async fn handle(inner: &Inner, stream: TcpStream) -> Option<()> {
             .await
             .ok()?
         }
-        _ => None,
+        GuestOperation::Read => {
+            let read = request.read?;
+            let root = inner.exec.as_ref().map(ExecConfig::shared_root);
+            tokio::time::timeout(CONNECTION_TIMEOUT, async {
+                let outcome = tokio::task::spawn_blocking(move || files::read(root, &read))
+                    .await
+                    .ok()?;
+                let frames = match outcome {
+                    Ok(content) => content
+                        .data
+                        .chunks(FILE_CHUNK_BYTES)
+                        .map(|chunk| FileFrame::data(version, chunk))
+                        .chain(std::iter::once(FileFrame::read_end(
+                            version,
+                            content.size,
+                            content.modified_unix_ms,
+                        )))
+                        .collect(),
+                    Err(error) => vec![FileFrame::error(version, error)],
+                };
+                send_frames(&mut tls, &frames).await
+            })
+            .await
+            .ok()?
+        }
+        GuestOperation::List => {
+            let list = request.list?;
+            let root = inner.exec.as_ref().map(ExecConfig::shared_root);
+            tokio::time::timeout(CONNECTION_TIMEOUT, async {
+                let outcome = tokio::task::spawn_blocking(move || files::list(root, &list))
+                    .await
+                    .ok()?;
+                let frames: Vec<FileFrame> = match outcome {
+                    Ok(content) => content
+                        .entries
+                        .into_iter()
+                        .map(|entry| FileFrame::entry(version, entry))
+                        .chain(std::iter::once(FileFrame::list_end(
+                            version,
+                            content.omitted,
+                        )))
+                        .collect(),
+                    Err(error) => vec![FileFrame::error(version, error)],
+                };
+                send_frames(&mut tls, &frames).await
+            })
+            .await
+            .ok()?
+        }
+        GuestOperation::Cancel => None,
     }
+}
+
+async fn send_frames<W: AsyncWrite + Unpin>(writer: &mut W, frames: &[FileFrame]) -> Option<()> {
+    for frame in frames {
+        let encoded = encode_frame(frame, MAX_FRAME_BYTES).ok()?;
+        writer.write_all(&encoded).await.ok()?;
+    }
+    writer.shutdown().await.ok()
 }
 
 async fn authenticate(

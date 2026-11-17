@@ -42,19 +42,27 @@ pub(crate) fn validate_argv(argv: &[String]) -> Result<(), ProtocolError> {
     Ok(())
 }
 
-/// Accepts only a relative path of normal components; canonical confinement
-/// to the workspace is enforced where the path is resolved.
-pub(crate) fn validate_cwd(cwd: &str) -> Result<(), ProtocolError> {
-    let valid = !cwd.is_empty()
-        && cwd.len() <= 1_024
-        && !cwd.contains('\0')
-        && cwd
-            .split('/')
-            .all(|component| !component.is_empty() && component != "." && component != "..");
+/// Accepts only a relative path of normal components; confinement to the
+/// workspace is enforced where the path is resolved.
+pub(crate) fn validate_workspace_path(path: &str) -> Result<(), ProtocolError> {
+    let valid = !path.is_empty()
+        && path.len() <= 1_024
+        && !path.contains('\0')
+        && path.split('/').all(is_entry_name);
     if !valid {
         return Err(ProtocolError::invalid_request());
     }
     Ok(())
+}
+
+/// A single directory entry name: non-empty, at most 255 bytes, and neither
+/// `.`, `..`, nor containing `/` or NUL.
+pub(crate) fn is_entry_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && name != "."
+        && name != ".."
+        && !name.contains(['/', '\0'])
 }
 
 pub(crate) fn validate_scopes(scopes: &[String]) -> Result<(), ProtocolError> {

@@ -14,6 +14,10 @@ pub enum GuestChannelErrorCode {
     InvalidConfiguration,
     Audit,
     Rejected,
+    NotFound,
+    NotADirectory,
+    IsADirectory,
+    UnsupportedFileType,
     Privileged,
     Internal,
 }
@@ -102,6 +106,38 @@ impl GuestChannelError {
             GuestChannelErrorCode::Rejected,
             ErrorCode::Forbidden,
             "guest rejected the request",
+        )
+    }
+
+    pub(crate) fn not_found() -> Self {
+        Self::new(
+            GuestChannelErrorCode::NotFound,
+            ErrorCode::InvalidRequest,
+            "workspace path was not found",
+        )
+    }
+
+    pub(crate) fn not_a_directory() -> Self {
+        Self::new(
+            GuestChannelErrorCode::NotADirectory,
+            ErrorCode::InvalidRequest,
+            "workspace path is not a directory",
+        )
+    }
+
+    pub(crate) fn is_a_directory() -> Self {
+        Self::new(
+            GuestChannelErrorCode::IsADirectory,
+            ErrorCode::InvalidRequest,
+            "workspace path is a directory",
+        )
+    }
+
+    pub(crate) fn unsupported_file_type() -> Self {
+        Self::new(
+            GuestChannelErrorCode::UnsupportedFileType,
+            ErrorCode::InvalidRequest,
+            "workspace path has an unsupported file type",
         )
     }
 

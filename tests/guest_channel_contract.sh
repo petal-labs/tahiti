@@ -18,6 +18,9 @@ for file in \
   crates/tahiti-guest-channel/src/exec.rs \
   crates/tahiti-guest-channel/src/shim.rs \
   crates/tahiti-guest-channel/src/audit.rs \
+  crates/tahiti-guest-channel/src/files.rs \
+  crates/tahiti-guest-channel/tests/guest_files.rs \
+  docs/adr/015-confined-workspace-reads.md \
   docs/adr/014-process-tree-budgets.md \
   crates/tahiti-guest-channel/tests/guest_exec.rs \
   docs/adr/013-guest-exec.md \
@@ -85,6 +88,16 @@ if grep -R -Eq '"(/bin/|/usr/bin/)?(ba|da|z)?sh"|"-c"' "${ROOT_DIR}/crates/tahit
 fi
 if grep -Eq 'pub (env|environment|shell):' "${ROOT_DIR}/crates/tahiti-protocol/src/model.rs"; then
   fail 'exec request schema accepts environment or shell input'
+fi
+
+FILES_SOURCE="${ROOT_DIR}/crates/tahiti-guest-channel/src/files.rs"
+[[ "$(grep -c 'union(OFlags::NOFOLLOW)' "${FILES_SOURCE}")" -ge 2 ]] ||
+  fail 'workspace file access can follow symlinks'
+grep -Fq 'st_nlink != 1' "${FILES_SOURCE}" || fail 'hard-linked files are not refused'
+grep -Fq 'same_regular_file(&inspected, &opened)' "${FILES_SOURCE}" ||
+  fail 'opened files are not re-checked against the inspected entry'
+if grep -Eq 'canonicalize|std::fs::(read|File::open|read_dir)' "${FILES_SOURCE}"; then
+  fail 'workspace file access resolves path strings instead of directory handles'
 fi
 
 printf 'guest channel contract passed\n'

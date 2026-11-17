@@ -9,6 +9,7 @@ mod client;
 mod clock;
 mod error;
 mod exec;
+mod files;
 mod issuer;
 mod server;
 mod shim;
@@ -24,11 +25,12 @@ pub use audit::{
 };
 pub use binding::GuestBinding;
 pub use bundle::{GuestBundle, MAX_BUNDLE_BYTES};
-pub use client::{ExecSession, GuestChannelClient};
+pub use client::{ExecSession, FileSession, GuestChannelClient};
 pub use error::{GuestChannelError, GuestChannelErrorCode};
 pub use exec::{
     EXEC_SCOPE, ExecConfig, ExecLimits, ExecTermination, MAX_OUTPUT_BYTES, OutputStream,
 };
+pub use files::FS_READ_SCOPE;
 pub use issuer::{
     GuestCredentialIssuer, IssuedCredentials, MAX_AUTHORITY_LIFETIME_MS,
     MAX_CREDENTIAL_LIFETIME_MS, ManagerCredential,
