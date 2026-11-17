@@ -86,3 +86,5 @@ The authenticated, lease-bound egress proxy is documented in
 [`docs/adr/019-egress-proxy-identity.md`](docs/adr/019-egress-proxy-identity.md).
 Proxy-side DNS resolution, unsafe-address blocking, and address pinning are
 recorded in [`docs/adr/020-egress-dns-and-ip-controls.md`](docs/adr/020-egress-dns-and-ip-controls.md).
+In-tunnel HTTP interception, redirect revalidation, and protocol limits are
+recorded in [`docs/adr/021-egress-redirects-and-protocols.md`](docs/adr/021-egress-redirects-and-protocols.md).

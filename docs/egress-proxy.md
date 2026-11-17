@@ -42,9 +42,32 @@ let policy = ResolvingPolicy::new(
   otherwise not public, the request is denied.
 - Otherwise the proxy connects to exactly the first address of the answer.
 
+## Inside a tunnel
+
+The proxy never relays opaque bytes (ADR-021). For an approved `CONNECT` it:
+
+- verifies the destination's real certificate;
+- terminates the guest's TLS with a short-lived leaf from the grant's own
+  interception authority;
+- relays HTTP/1.1 only.
+
+The guest must trust `EgressIdentity::interception_authority()` (for example
+with `SSL_CERT_FILE`). Inside the tunnel:
+
+- `CONNECT`, WebSocket or `h2c` upgrades, HTTP/2-only clients, non-HTTP
+  bytes, and a `Host` or target other than the tunnel's are refused.
+- Hop-by-hop headers, including `Proxy-Authorization`, never reach the
+  destination.
+- Every redirect `Location` must be an `https` URL without userinfo or an IP
+  literal, and must pass the same allowlist and address checks as a
+  `CONNECT`. Otherwise the guest receives a bare 403 instead.
+- At most 10 redirects pass per tunnel.
+
 ## Running the proxy
 
 ```rust
+// Verifies destinations against the proxy host's trust store; use
+// EgressProxy::with_options and ProxyOptions::new for explicit roots.
 let proxy = EgressProxy::new(
     &issuer.issue_proxy_identity()?,
     manager.clone(),        // LeaseAuthority: re-checks every lease
@@ -76,7 +99,11 @@ sudo deploy/node/install-sandbox-deny.sh --pod-cidr 10.244.3.0/24 \
 | IP literal destination | 403 | `denied_ip_literal` |
 | Answer contains a non-public address | 403 | `denied_unsafe_address`, with every resolved address |
 | Name did not resolve in 2 s, or the answer is empty or over 32 addresses | 403 | `resolution_failed` |
-| Policy allows | 200, then tunnel | `allowed`, with resolved addresses and the pinned address (written before connecting) |
+| Policy allows | 200, then intercepted HTTPS | `allowed`, with resolved addresses and the pinned address (written before connecting) |
+| Destination certificate does not verify, or it can't be reached | 502 | `upstream_failed` |
+| Redirect passes policy | the 3xx | `redirect_allowed` |
+| Redirect fails policy, or more than 10 in the tunnel | bare 403 instead | `redirect_denied`, with the reason |
+| Not TLS, not HTTP/1.1, nested `CONNECT`, upgrade, or wrong `Host` | handshake failure, 405, 403, or closed | `protocol_denied`, with the reason |
 | Record cannot be stored | 503 | none (fail closed) |
 
 Records carry the subject from the grant (tenant, workspace, run, sandbox,
