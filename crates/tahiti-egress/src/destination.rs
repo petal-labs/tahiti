@@ -80,8 +80,19 @@ impl fmt::Display for Destination {
     }
 }
 
+/// A multi-label name whose last label is a real top-level domain: letters
+/// only, or an IDNA `xn--` label. That rules out every numeric spelling a
+/// resolver could read as an address (`2130706433`, `0x7f000001`,
+/// `0177.0.0.1`, `127.1`), single-label names such as `localhost`, and a
+/// trailing dot.
 fn is_dns_name(name: &str) -> bool {
-    !name.is_empty()
+    let Some((_rest, tld)) = name.rsplit_once('.') else {
+        return false;
+    };
+    let real_tld = tld.len() >= 2
+        && (tld.bytes().all(|byte| byte.is_ascii_alphabetic())
+            || tld.to_ascii_lowercase().starts_with("xn--"));
+    real_tld
         && name.len() <= MAX_NAME_BYTES
         && name.split('.').all(|label| {
             !label.is_empty()

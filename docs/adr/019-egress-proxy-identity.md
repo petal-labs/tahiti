@@ -51,7 +51,7 @@ refused request must never fall back to a direct network path.
    identity is bound. Header values are ignored.
 4. **Policy.** A `DestinationPolicy` decides only for an authenticated, live
    subject and returns the exact address to connect to. The default is
-   `DenyAll`. DNS and IP controls are #22.
+   `DenyAll`. `ResolvingPolicy` adds proxy-side DNS and IP controls (ADR-020).
 5. **Audit.** Every decision with a known subject or destination is recorded
    before any upstream connection. A failed record refuses the request
    with 503.

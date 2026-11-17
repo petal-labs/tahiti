@@ -84,3 +84,5 @@ The node-enforced deny-all network baseline is documented in
 The authenticated, lease-bound egress proxy is documented in
 [`docs/egress-proxy.md`](docs/egress-proxy.md) and
 [`docs/adr/019-egress-proxy-identity.md`](docs/adr/019-egress-proxy-identity.md).
+Proxy-side DNS resolution, unsafe-address blocking, and address pinning are
+recorded in [`docs/adr/020-egress-dns-and-ip-controls.md`](docs/adr/020-egress-dns-and-ip-controls.md).
