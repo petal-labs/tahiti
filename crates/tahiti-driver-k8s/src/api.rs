@@ -15,27 +15,37 @@ pub(crate) enum ApiError {
     Failed,
 }
 
-pub(crate) trait SandboxApi: Send + Sync {
+/// Create, read, and delete for one namespaced Kubernetes resource kind.
+pub(crate) trait ResourceApi: Send + Sync {
     fn create(&self, manifest: Value) -> ApiFuture<'_, Value>;
     fn get<'a>(&'a self, name: &'a str) -> ApiFuture<'a, Value>;
     fn delete<'a>(&'a self, name: &'a str, uid: &'a str) -> ApiFuture<'a, ()>;
 }
 
-pub(crate) struct KubeSandboxApi {
+pub(crate) struct KubeResourceApi {
     api: Api<DynamicObject>,
 }
 
-impl KubeSandboxApi {
-    pub(crate) fn new(client: Client, namespace: &str) -> Self {
+impl KubeResourceApi {
+    pub(crate) fn sandboxes(client: Client, namespace: &str) -> Self {
         let gvk = GroupVersionKind::gvk("agents.x-k8s.io", "v1beta1", "Sandbox");
-        let resource = ApiResource::from_gvk_with_plural(&gvk, "sandboxes");
+        Self::new(client, namespace, &gvk, "sandboxes")
+    }
+
+    pub(crate) fn network_policies(client: Client, namespace: &str) -> Self {
+        let gvk = GroupVersionKind::gvk("networking.k8s.io", "v1", "NetworkPolicy");
+        Self::new(client, namespace, &gvk, "networkpolicies")
+    }
+
+    fn new(client: Client, namespace: &str, gvk: &GroupVersionKind, plural: &str) -> Self {
+        let resource = ApiResource::from_gvk_with_plural(gvk, plural);
         Self {
             api: Api::namespaced_with(client, namespace, &resource),
         }
     }
 }
 
-impl SandboxApi for KubeSandboxApi {
+impl ResourceApi for KubeResourceApi {
     fn create(&self, manifest: Value) -> ApiFuture<'_, Value> {
         Box::pin(async move {
             let object = serde_json::from_value::<DynamicObject>(manifest)

@@ -37,6 +37,9 @@ assert_contains crates/tahiti-driver-k8s/src/manifest.rs 'tahiti.dev/lease'
 assert_contains crates/tahiti-driver-k8s/src/manifest.rs '"limits": {"cpu": "1", "memory": "1Gi"}'
 assert_contains crates/tahiti-driver-k8s/src/manifest.rs '"emptyDir": {"sizeLimit": "1Gi"}'
 assert_contains crates/tahiti-driver-k8s/src/driver.rs 'impl ReconcileDriver for KubernetesSandboxDriver'
+# No sandbox exists without the namespace deny-all isolation policy.
+assert_contains crates/tahiti-driver-k8s/src/manifest.rs '"policyTypes": ["Ingress", "Egress"]'
+assert_contains crates/tahiti-driver-k8s/src/driver.rs 'self.ensure_isolation().await?;'
 
 if grep -REq 'RuntimeClass.*(gvisor|runc)|runtime_class.*(gvisor|runc)' \
   "${ROOT_DIR}/crates/tahiti-driver-k8s/src"; then
