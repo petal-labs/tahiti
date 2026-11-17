@@ -65,6 +65,18 @@ pub(crate) fn is_entry_name(name: &str) -> bool {
         && !name.contains(['/', '\0'])
 }
 
+/// Exactly 64 lowercase hexadecimal digits.
+pub(crate) fn validate_sha256(value: &str) -> Result<(), ProtocolError> {
+    let valid = value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+    if !valid {
+        return Err(ProtocolError::invalid_request());
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_scopes(scopes: &[String]) -> Result<(), ProtocolError> {
     if scopes.len() > 32 {
         return Err(ProtocolError::invalid_request());

@@ -1,12 +1,14 @@
 use std::{
     fmt,
     net::SocketAddr,
+    os::fd::OwnedFd,
     sync::{Arc, RwLock},
     time::Duration,
 };
 
 use rustls::{RootCertStore, ServerConfig, server::WebPkiClientVerifier};
 use tahiti_manager::Clock;
+use tahiti_protocol::{FileWriteRequest, ProtocolVersion};
 use tokio::{
     io::{AsyncWrite, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
@@ -17,10 +19,11 @@ use tokio_rustls::{TlsAcceptor, server::TlsStream};
 use crate::{
     ExecConfig, GuestBinding, GuestBundle, GuestChannelError, GuestHealth,
     clock::ClockTimeProvider,
-    crypto_provider, exec, files,
+    crypto_provider, exec,
+    files::{self, FileError},
     wire::{
         FileFrame, GuestOperation, GuestRequest, MAX_FRAME_BYTES, MAX_REQUEST_FRAME_BYTES,
-        decode_request, encode_frame, read_frame,
+        MAX_WRITE_CHUNK_BYTES, decode_request, decode_write_chunk, encode_frame, read_frame,
     },
 };
 
@@ -32,6 +35,8 @@ pub const MAX_CONCURRENT_CONNECTIONS: usize = 16;
 /// Deadline for the TLS handshake and request, and for each health response.
 /// An execution is additionally bounded by its own request deadline.
 pub const CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
+/// Deadline for streaming and committing one file write.
+pub const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Unprivileged guest endpoint that answers only its bound manager credential.
 #[derive(Clone)]
@@ -238,54 +243,129 @@ async fn handle(inner: &Inner, stream: TcpStream) -> Option<()> {
         GuestOperation::Read => {
             let read = request.read?;
             let root = inner.exec.as_ref().map(ExecConfig::shared_root);
-            tokio::time::timeout(CONNECTION_TIMEOUT, async {
-                let outcome = tokio::task::spawn_blocking(move || files::read(root, &read))
-                    .await
-                    .ok()?;
-                let frames = match outcome {
-                    Ok(content) => content
-                        .data
-                        .chunks(FILE_CHUNK_BYTES)
-                        .map(|chunk| FileFrame::data(version, chunk))
-                        .chain(std::iter::once(FileFrame::read_end(
-                            version,
-                            content.size,
-                            content.modified_unix_ms,
-                        )))
-                        .collect(),
-                    Err(error) => vec![FileFrame::error(version, error)],
-                };
-                send_frames(&mut tls, &frames).await
+            reply_blocking(&mut tls, move || match files::read(root, &read) {
+                Ok(content) => content
+                    .data
+                    .chunks(FILE_CHUNK_BYTES)
+                    .map(|chunk| FileFrame::data(version, chunk))
+                    .chain(std::iter::once(FileFrame::read_end(
+                        version,
+                        content.size,
+                        content.modified_unix_ms,
+                    )))
+                    .collect(),
+                Err(error) => vec![FileFrame::error(version, error)],
             })
             .await
-            .ok()?
         }
         GuestOperation::List => {
             let list = request.list?;
             let root = inner.exec.as_ref().map(ExecConfig::shared_root);
-            tokio::time::timeout(CONNECTION_TIMEOUT, async {
-                let outcome = tokio::task::spawn_blocking(move || files::list(root, &list))
-                    .await
-                    .ok()?;
-                let frames: Vec<FileFrame> = match outcome {
-                    Ok(content) => content
-                        .entries
-                        .into_iter()
-                        .map(|entry| FileFrame::entry(version, entry))
-                        .chain(std::iter::once(FileFrame::list_end(
-                            version,
-                            content.omitted,
-                        )))
-                        .collect(),
-                    Err(error) => vec![FileFrame::error(version, error)],
-                };
-                send_frames(&mut tls, &frames).await
+            reply_blocking(&mut tls, move || match files::list(root, &list) {
+                Ok(content) => content
+                    .entries
+                    .into_iter()
+                    .map(|entry| FileFrame::entry(version, entry))
+                    .chain(std::iter::once(FileFrame::list_end(
+                        version,
+                        content.omitted,
+                    )))
+                    .collect(),
+                Err(error) => vec![FileFrame::error(version, error)],
             })
             .await
-            .ok()?
+        }
+        GuestOperation::Write => {
+            let write = request.write?;
+            let root = inner.exec.as_ref().map(ExecConfig::shared_root);
+            let deadline = WRITE_TIMEOUT.min(inner.remaining_validity()?);
+            // Expiry drops the pending write, which removes its temporary file.
+            tokio::time::timeout(deadline, receive_write(&mut tls, root, write, version))
+                .await
+                .ok()?
+        }
+        GuestOperation::Mkdir => {
+            let mkdir = request.mkdir?;
+            let root = inner.exec.as_ref().map(ExecConfig::shared_root);
+            reply_blocking(&mut tls, move || {
+                vec![match files::create_directory(root, &mkdir) {
+                    Ok(created) => FileFrame::created(version, created),
+                    Err(error) => FileFrame::error(version, error),
+                }]
+            })
+            .await
         }
         GuestOperation::Cancel => None,
     }
+}
+
+/// Runs one blocking file operation and sends its reply frames.
+async fn reply_blocking<F>(stream: &mut BufReader<TlsStream<TcpStream>>, operation: F) -> Option<()>
+where
+    F: FnOnce() -> Vec<FileFrame> + Send + 'static,
+{
+    tokio::time::timeout(CONNECTION_TIMEOUT, async {
+        let frames = tokio::task::spawn_blocking(operation).await.ok()?;
+        send_frames(stream, &frames).await
+    })
+    .await
+    .ok()?
+}
+
+/// Accepts a write, streams its content into a temporary file, and commits it
+/// only after the whole declared content arrived and matched its checksum. A
+/// closed or malformed stream ends the connection without committing.
+async fn receive_write(
+    stream: &mut BufReader<TlsStream<TcpStream>>,
+    root: Option<Arc<OwnedFd>>,
+    request: FileWriteRequest,
+    version: ProtocolVersion,
+) -> Option<()> {
+    let begun = tokio::task::spawn_blocking(move || files::begin_write(root, &request))
+        .await
+        .ok()?;
+    let mut pending = match begun {
+        Ok(pending) => pending,
+        Err(error) => return send_frames(stream, &[FileFrame::error(version, error)]).await,
+    };
+    let ready = encode_frame(&FileFrame::ready(version), MAX_FRAME_BYTES).ok()?;
+    stream.write_all(&ready).await.ok()?;
+    stream.flush().await.ok()?;
+
+    while pending.remaining() > 0 {
+        let frame = read_frame(stream, MAX_REQUEST_FRAME_BYTES).await.ok()?;
+        let chunk = decode_write_chunk(&frame)?;
+        if chunk.len() > MAX_WRITE_CHUNK_BYTES {
+            return send_frames(
+                stream,
+                &[FileFrame::error(version, FileError::InvalidRequest)],
+            )
+            .await;
+        }
+        let (returned, appended) = tokio::task::spawn_blocking(move || {
+            let appended = pending.append(&chunk);
+            (pending, appended)
+        })
+        .await
+        .ok()?;
+        pending = returned;
+        if let Err(error) = appended {
+            return send_frames(stream, &[FileFrame::error(version, error)]).await;
+        }
+    }
+    let finished = tokio::task::spawn_blocking(move || pending.finish())
+        .await
+        .ok()?;
+    let frame = match finished {
+        Ok(written) => FileFrame::written(
+            version,
+            written.size,
+            written.sha256,
+            written.modified_unix_ms,
+        ),
+        Err(error) => FileFrame::error(version, error),
+    };
+    send_frames(stream, &[frame]).await
 }
 
 async fn send_frames<W: AsyncWrite + Unpin>(writer: &mut W, frames: &[FileFrame]) -> Option<()> {
@@ -302,7 +382,7 @@ async fn authenticate(
 ) -> Option<(
     BufReader<TlsStream<TcpStream>>,
     GuestRequest,
-    tahiti_protocol::ProtocolVersion,
+    ProtocolVersion,
 )> {
     let active = Arc::clone(&*inner.active.read().ok()?);
     if inner.clock.now_unix_ms().ok()? / 1_000 >= active.not_after_unix_seconds {

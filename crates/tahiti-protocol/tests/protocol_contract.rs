@@ -1,9 +1,10 @@
 use serde::{Deserialize, Serialize};
 use tahiti_protocol::{
-    ErrorCode, ErrorEnvelope, ExecRequest, FileListRequest, FileListing, FileReadRequest,
-    FileReadResult, Lease, MAX_LIST_ENTRIES, MAX_MESSAGE_BYTES, MAX_READ_BYTES, PROTOCOL_MAJOR,
-    PROTOCOL_MINOR, ProtocolVersion, SandboxSpec, SandboxStatus, Validate, decode, encode,
-    negotiate,
+    DirectoryCreateRequest, DirectoryCreateResult, ErrorCode, ErrorEnvelope, ExecRequest,
+    FileListRequest, FileListing, FileReadRequest, FileReadResult, FileWriteRequest,
+    FileWriteResult, Lease, MAX_LIST_ENTRIES, MAX_MESSAGE_BYTES, MAX_READ_BYTES, MAX_WRITE_BYTES,
+    PROTOCOL_MAJOR, PROTOCOL_MINOR, ProtocolVersion, SandboxSpec, SandboxStatus, Validate, decode,
+    encode, negotiate,
 };
 
 const SPEC_FIXTURE: &[u8] = include_bytes!("../../../protocol/fixtures/sandbox-spec.json");
@@ -15,6 +16,12 @@ const READ_FIXTURE: &[u8] = include_bytes!("../../../protocol/fixtures/file-read
 const LIST_FIXTURE: &[u8] = include_bytes!("../../../protocol/fixtures/file-list-request.json");
 const LISTING_FIXTURE: &[u8] = include_bytes!("../../../protocol/fixtures/file-listing.json");
 const RESULT_FIXTURE: &[u8] = include_bytes!("../../../protocol/fixtures/file-read-result.json");
+const WRITE_FIXTURE: &[u8] = include_bytes!("../../../protocol/fixtures/file-write-request.json");
+const WRITTEN_FIXTURE: &[u8] = include_bytes!("../../../protocol/fixtures/file-write-result.json");
+const MKDIR_FIXTURE: &[u8] =
+    include_bytes!("../../../protocol/fixtures/directory-create-request.json");
+const CREATED_FIXTURE: &[u8] =
+    include_bytes!("../../../protocol/fixtures/directory-create-result.json");
 
 fn assert_round_trip<T>(fixture: &[u8])
 where
@@ -43,6 +50,10 @@ fn golden_fixtures_round_trip_without_information_loss() {
     assert_round_trip::<FileListRequest>(LIST_FIXTURE);
     assert_round_trip::<FileListing>(LISTING_FIXTURE);
     assert_round_trip::<FileReadResult>(RESULT_FIXTURE);
+    assert_round_trip::<FileWriteRequest>(WRITE_FIXTURE);
+    assert_round_trip::<FileWriteResult>(WRITTEN_FIXTURE);
+    assert_round_trip::<DirectoryCreateRequest>(MKDIR_FIXTURE);
+    assert_round_trip::<DirectoryCreateResult>(CREATED_FIXTURE);
 }
 
 #[test]
@@ -317,4 +328,87 @@ fn file_read_result_is_consistent() {
     }
     let result: FileReadResult = decode(RESULT_FIXTURE).expect("result");
     assert_eq!(result.decoded_data().expect("data"), b"hello");
+}
+
+#[test]
+fn write_and_mkdir_paths_are_workspace_relative() {
+    for path in [
+        "",
+        "/etc/passwd",
+        "..",
+        "../escape",
+        "src/../../x",
+        "./src",
+        "src//x",
+        "src/",
+    ] {
+        let write = fixture_with(WRITE_FIXTURE, "\"src/main.rs\"", &format!("\"{path}\""));
+        let error = decode::<FileWriteRequest>(write.as_bytes()).expect_err("unsafe write path");
+        assert_eq!(error.envelope().code, ErrorCode::InvalidRequest, "{path}");
+        let mkdir = fixture_with(MKDIR_FIXTURE, "\"src/nested\"", &format!("\"{path}\""));
+        let error = decode::<DirectoryCreateRequest>(mkdir.as_bytes()).expect_err("unsafe mkdir");
+        assert_eq!(error.envelope().code, ErrorCode::InvalidRequest, "{path}");
+    }
+}
+
+#[test]
+fn file_write_size_checksum_and_overwrite_are_explicit() {
+    let oversized = format!("\"size\": {}", MAX_WRITE_BYTES + 1);
+    for (needle, replacement) in [
+        ("\"size\": 5", oversized.as_str()),
+        ("\"2cf24dba", "\"2CF24DBA"),
+        ("\"2cf24dba", "\"zz"),
+        ("b9824\"", "b98\""),
+        ("b9824\"", "b982400\""),
+        ("\"overwrite\": false", "\"overwrite\": \"yes\""),
+    ] {
+        let payload = fixture_with(WRITE_FIXTURE, needle, replacement);
+        let error = decode::<FileWriteRequest>(payload.as_bytes()).expect_err("invalid write");
+        assert_eq!(
+            error.envelope().code,
+            ErrorCode::InvalidRequest,
+            "{replacement}"
+        );
+    }
+    for field in [
+        "\"follow_symlinks\": true",
+        "\"mode\": 4095",
+        "\"data\": \"aGk=\"",
+    ] {
+        let payload = fixture_with(
+            WRITE_FIXTURE,
+            "\"size\": 5",
+            &format!("\"size\": 5, {field}"),
+        );
+        assert!(
+            decode::<FileWriteRequest>(payload.as_bytes()).is_err(),
+            "{field}"
+        );
+    }
+    let at_limit = fixture_with(
+        WRITE_FIXTURE,
+        "\"size\": 5",
+        &format!("\"size\": {MAX_WRITE_BYTES}"),
+    );
+    decode::<FileWriteRequest>(at_limit.as_bytes()).expect("a write at the size limit");
+    let default = fixture_with(WRITE_FIXTURE, "\"overwrite\": false,", "");
+    let request: FileWriteRequest = decode(default.as_bytes()).expect("overwrite is optional");
+    assert!(!request.overwrite, "writes never replace unless asked");
+    let default = fixture_with(MKDIR_FIXTURE, "\"parents\": true,", "");
+    let request: DirectoryCreateRequest = decode(default.as_bytes()).expect("parents optional");
+    assert!(!request.parents);
+}
+
+#[test]
+fn file_write_result_is_bounded() {
+    let oversized = format!("\"size\": {}", MAX_WRITE_BYTES + 1);
+    for (needle, replacement) in [("\"size\": 5", oversized.as_str()), ("\"2cf24dba", "\"xyz")] {
+        let payload = fixture_with(WRITTEN_FIXTURE, needle, replacement);
+        let error = decode::<FileWriteResult>(payload.as_bytes()).expect_err("invalid result");
+        assert_eq!(
+            error.envelope().code,
+            ErrorCode::InvalidRequest,
+            "{replacement}"
+        );
+    }
 }

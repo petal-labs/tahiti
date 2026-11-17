@@ -100,4 +100,16 @@ if grep -Eq 'canonicalize|std::fs::(read|File::open|read_dir)' "${FILES_SOURCE}"
   fail 'workspace file access resolves path strings instead of directory handles'
 fi
 
+grep -Fq 'union(OFlags::EXCL)' "${FILES_SOURCE}" ||
+  fail 'write temporary files are not created exclusively'
+grep -Fq 'rustix::fs::renameat(' "${FILES_SOURCE}" || fail 'replacing writes are not atomic'
+grep -Fq 'rustix::fs::linkat(' "${FILES_SOURCE}" ||
+  fail 'creating writes can replace an existing name'
+grep -Fq 'rustix::fs::fsync(&self.directory)' "${FILES_SOURCE}" ||
+  fail 'committed writes do not fsync their directory'
+grep -Fq 'impl Drop for PendingWrite' "${FILES_SOURCE}" ||
+  fail 'abandoned writes do not remove their temporary file'
+grep -Fq 'TAHITI_REQUIRE_QUOTA_TEST: "1"' "${ROOT_DIR}/.github/workflows/ci.yml" ||
+  fail 'CI does not require the disk-quota probe'
+
 printf 'guest channel contract passed\n'

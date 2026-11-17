@@ -4,7 +4,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 
 use crate::validation::{
     is_entry_name, validate_argv, validate_identifier, validate_image, validate_scopes,
-    validate_workspace_path,
+    validate_sha256, validate_workspace_path,
 };
 use crate::{ProtocolError, ProtocolVersion, Validate};
 
@@ -257,5 +257,95 @@ impl Validate for FileReadResult {
             return Err(ProtocolError::invalid_request());
         }
         Ok(())
+    }
+}
+
+/// Largest file one write creates or replaces.
+pub const MAX_WRITE_BYTES: u64 = 16_777_216;
+
+/// Creates or, when `overwrite` is set, atomically replaces one regular file.
+/// The content is streamed separately and must match `size` and `sha256`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileWriteRequest {
+    pub version: ProtocolVersion,
+    pub sandbox_id: String,
+    /// Workspace-relative path of the file; its parent directory must exist.
+    pub path: String,
+    pub size: u64,
+    /// Lowercase hex SHA-256 of the complete content.
+    pub sha256: String,
+    /// Replace an existing regular file; otherwise an existing entry fails.
+    #[serde(default)]
+    pub overwrite: bool,
+    pub scopes: Vec<String>,
+}
+
+impl Validate for FileWriteRequest {
+    fn validate(&self) -> Result<(), ProtocolError> {
+        self.version.validate()?;
+        validate_identifier(&self.sandbox_id)?;
+        validate_workspace_path(&self.path)?;
+        if self.size > MAX_WRITE_BYTES {
+            return Err(ProtocolError::invalid_request());
+        }
+        validate_sha256(&self.sha256)?;
+        validate_scopes(&self.scopes)
+    }
+}
+
+/// A committed write: the content is durable under the requested path.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileWriteResult {
+    pub version: ProtocolVersion,
+    pub size: u64,
+    pub sha256: String,
+    pub modified_unix_ms: u64,
+}
+
+impl Validate for FileWriteResult {
+    fn validate(&self) -> Result<(), ProtocolError> {
+        self.version.validate()?;
+        if self.size > MAX_WRITE_BYTES {
+            return Err(ProtocolError::invalid_request());
+        }
+        validate_sha256(&self.sha256)
+    }
+}
+
+/// Creates one workspace directory, and its missing parents when `parents`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectoryCreateRequest {
+    pub version: ProtocolVersion,
+    pub sandbox_id: String,
+    pub path: String,
+    /// Create missing parents and accept an existing directory.
+    #[serde(default)]
+    pub parents: bool,
+    pub scopes: Vec<String>,
+}
+
+impl Validate for DirectoryCreateRequest {
+    fn validate(&self) -> Result<(), ProtocolError> {
+        self.version.validate()?;
+        validate_identifier(&self.sandbox_id)?;
+        validate_workspace_path(&self.path)?;
+        validate_scopes(&self.scopes)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectoryCreateResult {
+    pub version: ProtocolVersion,
+    /// False when `parents` was set and the directory already existed.
+    pub created: bool,
+}
+
+impl Validate for DirectoryCreateResult {
+    fn validate(&self) -> Result<(), ProtocolError> {
+        self.version.validate()
     }
 }

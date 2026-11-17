@@ -93,6 +93,23 @@ func (e SandboxStatusState) Valid() bool {
 	}
 }
 
+// DirectoryCreateRequest defines model for DirectoryCreateRequest.
+type DirectoryCreateRequest struct {
+	// Parents Create missing parents and accept an existing directory.
+	Parents   *bool           `json:"parents,omitempty"`
+	Path      string          `json:"path"`
+	SandboxId Identifier      `json:"sandbox_id"`
+	Scopes    []Scope         `json:"scopes"`
+	Version   ProtocolVersion `json:"version"`
+}
+
+// DirectoryCreateResult defines model for DirectoryCreateResult.
+type DirectoryCreateResult struct {
+	// Created False when parents was set and the directory already existed.
+	Created bool            `json:"created"`
+	Version ProtocolVersion `json:"version"`
+}
+
 // ErrorCode defines model for ErrorCode.
 type ErrorCode string
 
@@ -169,6 +186,32 @@ type FileReadResult struct {
 	Version        ProtocolVersion `json:"version"`
 }
 
+// FileWriteRequest defines model for FileWriteRequest.
+type FileWriteRequest struct {
+	// Overwrite Replace an existing regular file; otherwise an existing entry fails.
+	Overwrite *bool `json:"overwrite,omitempty"`
+
+	// Path Workspace-relative file path; its parent directory must exist.
+	Path      string     `json:"path"`
+	SandboxId Identifier `json:"sandbox_id"`
+	Scopes    []Scope    `json:"scopes"`
+
+	// Sha256 Lowercase hexadecimal SHA-256 digest.
+	Sha256  Sha256          `json:"sha256"`
+	Size    uint64          `json:"size"`
+	Version ProtocolVersion `json:"version"`
+}
+
+// FileWriteResult defines model for FileWriteResult.
+type FileWriteResult struct {
+	ModifiedUnixMs uint64 `json:"modified_unix_ms"`
+
+	// Sha256 Lowercase hexadecimal SHA-256 digest.
+	Sha256  Sha256          `json:"sha256"`
+	Size    uint64          `json:"size"`
+	Version ProtocolVersion `json:"version"`
+}
+
 // Identifier defines model for Identifier.
 type Identifier = string
 
@@ -207,6 +250,9 @@ type SandboxStatusState string
 // Scope defines model for Scope.
 type Scope = string
 
+// Sha256 Lowercase hexadecimal SHA-256 digest.
+type Sha256 = string
+
 // IdempotencyKey defines model for IdempotencyKey.
 type IdempotencyKey = string
 
@@ -240,10 +286,25 @@ type ListFilesParams struct {
 	TahitiProtocolVersion RequestedProtocolVersion `json:"Tahiti-Protocol-Version"`
 }
 
+// CreateDirectoryParams defines parameters for CreateDirectory.
+type CreateDirectoryParams struct {
+	// TahitiProtocolVersion Requested major and minor protocol version.
+	TahitiProtocolVersion RequestedProtocolVersion `json:"Tahiti-Protocol-Version"`
+}
+
 // ReadFileParams defines parameters for ReadFile.
 type ReadFileParams struct {
 	// TahitiProtocolVersion Requested major and minor protocol version.
 	TahitiProtocolVersion RequestedProtocolVersion `json:"Tahiti-Protocol-Version"`
+}
+
+// WriteFileParams defines parameters for WriteFile.
+type WriteFileParams struct {
+	// TahitiProtocolVersion Requested major and minor protocol version.
+	TahitiProtocolVersion RequestedProtocolVersion `json:"Tahiti-Protocol-Version"`
+
+	// TahitiFileWrite The write request as compact JSON; the body is the raw content.
+	TahitiFileWrite FileWriteRequest `json:"Tahiti-File-Write"`
 }
 
 // GetLeaseParams defines parameters for GetLease.
@@ -266,6 +327,9 @@ type ExecSandboxJSONRequestBody = ExecRequest
 
 // ListFilesJSONRequestBody defines body for ListFiles for application/json ContentType.
 type ListFilesJSONRequestBody = FileListRequest
+
+// CreateDirectoryJSONRequestBody defines body for CreateDirectory for application/json ContentType.
+type CreateDirectoryJSONRequestBody = DirectoryCreateRequest
 
 // ReadFileJSONRequestBody defines body for ReadFile for application/json ContentType.
 type ReadFileJSONRequestBody = FileReadRequest

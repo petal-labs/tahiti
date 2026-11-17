@@ -299,7 +299,14 @@ jobs:
             ~/.cargo/registry/src
             ~/.cargo/git/db
           key: ${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - name: Mount a 2 MiB filesystem for the disk-quota probe
+        run: |
+          sudo mkdir -p /mnt/tahiti-quota
+          sudo mount -t tmpfs -o size=2m,mode=1777 tmpfs /mnt/tahiti-quota
       - name: Test channel authentication, authorization, and denial paths
+        env:
+          TAHITI_QUOTA_DIR: /mnt/tahiti-quota
+          TAHITI_REQUIRE_QUOTA_TEST: "1"
         run: cargo test -p tahiti-guest-channel --all-targets
 
   phase-1-exit-gate:

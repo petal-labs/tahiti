@@ -645,3 +645,164 @@ async fn guest_rejects_unsafe_file_requests_independently_of_manager() {
         "structurally invalid read must not be answered"
     );
 }
+
+/// Like [`raw_exchange`], but closes the sending half after `payload`.
+async fn raw_exchange_closing(
+    address: SocketAddr,
+    binding: &str,
+    identity: (CertificateDer<'static>, PrivateKeyDer<'static>),
+    clock: &FakeClock,
+    payload: &[u8],
+) -> Vec<u8> {
+    let provider = crypto_provider();
+    let config = ClientConfig::builder_with_details(
+        Arc::clone(&provider),
+        Arc::new(ClockTimeProvider::new(Arc::new(clock.clone()))),
+    )
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .expect("versions")
+    .dangerous()
+    .with_custom_certificate_verifier(Arc::new(AcceptAnyServer(provider)))
+    .with_client_auth_cert(vec![identity.0], identity.1)
+    .expect("client identity");
+    let stream = TcpStream::connect(address).await.expect("connect");
+    let server_name = ServerName::try_from(binding.to_owned()).expect("server name");
+    let mut tls = TlsConnector::from(Arc::new(config))
+        .connect(server_name, stream)
+        .await
+        .expect("handshake");
+    tls.write_all(payload).await.expect("send");
+    tls.shutdown().await.expect("close sending half");
+    let mut response = Vec::new();
+    let _outcome = tls.read_to_end(&mut response).await;
+    response
+}
+
+fn write_body(path: &str, declared: &[u8], overwrite: bool, scopes: &[&str]) -> serde_json::Value {
+    let digest = crate::files::sha256_hex(declared);
+    serde_json::json!({
+        "version": serde_json::from_str::<serde_json::Value>(EXEC_VERSION).expect("version"),
+        "sandbox_id": "sandbox-1",
+        "path": path,
+        "size": declared.len(),
+        "sha256": digest,
+        "overwrite": overwrite,
+        "scopes": scopes,
+    })
+}
+
+fn chunk_frame(data: &[u8]) -> Vec<u8> {
+    use base64::Engine as _;
+    let mut frame = serde_json::to_vec(&serde_json::json!({
+        "version": serde_json::from_str::<serde_json::Value>(EXEC_VERSION).expect("version"),
+        "data": base64::engine::general_purpose::STANDARD.encode(data),
+    }))
+    .expect("encode chunk");
+    frame.push(b'\n');
+    frame
+}
+
+fn entries(directory: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(directory)
+        .expect("read dir")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn guest_commits_only_complete_checksummed_writes() {
+    let fixture = Fixture::new();
+    let target = fixture.lease("lease-1", "sandbox-1");
+    let (bundle, credential) = fixture.issue(&target).into_parts();
+    let workspace = TempWorkspace::new("writes");
+    std::fs::write(workspace.path.join("keep.txt"), b"original").expect("keep");
+    let address = fixture.guest_with_workspace(&bundle, &workspace.path).await;
+    let exchange = |payload: Vec<u8>, close: bool| {
+        let identity = manager_identity(&credential);
+        let binding = bundle.binding_name().to_owned();
+        let clock = fixture.clock.clone();
+        async move {
+            if close {
+                raw_exchange_closing(address, &binding, identity, &clock, &payload).await
+            } else {
+                raw_exchange(address, &binding, identity, &clock, &payload).await
+            }
+        }
+    };
+    let with_chunks = |body: &serde_json::Value, chunks: &[&[u8]]| {
+        let mut payload = file_frame("write", body);
+        for chunk in chunks {
+            payload.extend(chunk_frame(chunk));
+        }
+        payload
+    };
+
+    for (body, chunks, error) in [
+        (
+            write_body("new.txt", b"hello", false, &["fs.write"]),
+            vec![&b"hellx"[..]],
+            "checksum_mismatch",
+        ),
+        (
+            write_body("keep.txt", b"hello", true, &["fs.write"]),
+            vec![&b"he"[..], b"llx"],
+            "checksum_mismatch",
+        ),
+        (
+            write_body("new.txt", b"hello", false, &["fs.write"]),
+            vec![&b"hello!"[..]],
+            "invalid_request",
+        ),
+        (
+            write_body("new.txt", b"hello", false, &["fs.write"]),
+            vec![&b""[..]],
+            "invalid_request",
+        ),
+    ] {
+        let response = exchange(with_chunks(&body, &chunks), false).await;
+        assert_eq!(frame_kinds(&response), ["ready", "error"], "{body}");
+        assert_eq!(frame_errors(&response), [error], "{body}");
+    }
+
+    let unscoped = write_body("new.txt", b"hello", false, &["fs.read"]);
+    let response = exchange(with_chunks(&unscoped, &[b"hello"]), false).await;
+    assert_eq!(frame_errors(&response), ["rejected"]);
+    assert_eq!(frame_kinds(&response), ["error"], "no ready before refusal");
+
+    // The manager disappears mid-stream: nothing may be committed.
+    for path in ["new.txt", "keep.txt"] {
+        let truncated = write_body(path, b"0123456789", true, &["fs.write"]);
+        let response = exchange(with_chunks(&truncated, &[b"01234"]), true).await;
+        assert_eq!(frame_kinds(&response), ["ready"], "{path}");
+    }
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while entries(&workspace.path) != ["keep.txt"] && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        entries(&workspace.path),
+        ["keep.txt"],
+        "failed writes leave neither a target nor a temporary file"
+    );
+    assert_eq!(
+        std::fs::read(workspace.path.join("keep.txt")).expect("keep"),
+        b"original"
+    );
+
+    let valid = write_body("new.txt", b"hello", false, &["fs.write"]);
+    let response = exchange(with_chunks(&valid, &[b"hel", b"lo"]), false).await;
+    assert_eq!(frame_kinds(&response), ["ready", "written"]);
+    assert_eq!(
+        std::fs::read(workspace.path.join("new.txt")).expect("new"),
+        b"hello"
+    );
+}
