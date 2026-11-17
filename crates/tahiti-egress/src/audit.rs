@@ -1,6 +1,7 @@
 use std::{
     error::Error,
     fmt,
+    net::{IpAddr, SocketAddr},
     sync::{Mutex, PoisonError},
 };
 
@@ -18,6 +19,18 @@ pub struct EgressSubject {
 }
 
 impl EgressSubject {
+    /// Builds a subject directly, for policies evaluated outside the proxy.
+    #[must_use]
+    pub fn new(tenant: &str, workspace: &str, run: &str, sandbox_id: &str, lease_id: &str) -> Self {
+        Self {
+            tenant: tenant.to_owned(),
+            workspace: workspace.to_owned(),
+            run: run.to_owned(),
+            sandbox_id: sandbox_id.to_owned(),
+            lease_id: lease_id.to_owned(),
+        }
+    }
+
     pub(crate) fn from_grant(grant: &EgressGrant) -> Self {
         Self {
             tenant: grant.authorization().tenant().to_owned(),
@@ -56,9 +69,18 @@ impl EgressSubject {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EgressDecision {
-    /// Policy allowed the destination; the proxy then connects to it.
+    /// Policy allowed the destination; the proxy then connects to the
+    /// pinned address.
     Allowed,
+    /// No allow rule matched the subject, name, and port.
     DeniedByPolicy,
+    /// The guest asked for an IP address instead of an allowlisted name.
+    DeniedIpLiteral,
+    /// The answer contained a private, link-local, metadata, or other
+    /// non-public address.
+    DeniedUnsafeAddress,
+    /// The name did not resolve in time, or the answer was empty or too large.
+    ResolutionFailed,
     /// A certificate from the authority whose name has no registered grant.
     UnknownIdentity,
     ExpiredIdentity,
@@ -74,6 +96,8 @@ pub struct EgressAuditEvent {
     pub(crate) decision: EgressDecision,
     pub(crate) subject: Option<EgressSubject>,
     pub(crate) destination: Option<String>,
+    pub(crate) resolved: Vec<IpAddr>,
+    pub(crate) pinned: Option<SocketAddr>,
     pub(crate) at_unix_ms: u64,
 }
 
@@ -93,6 +117,18 @@ impl EgressAuditEvent {
     #[must_use]
     pub fn destination(&self) -> Option<&str> {
         self.destination.as_deref()
+    }
+
+    /// Every address the proxy resolved for the request, in resolver order.
+    #[must_use]
+    pub fn resolved(&self) -> &[IpAddr] {
+        &self.resolved
+    }
+
+    /// The address the proxy connected to, for an allowed request.
+    #[must_use]
+    pub const fn pinned(&self) -> Option<SocketAddr> {
+        self.pinned
     }
 
     #[must_use]

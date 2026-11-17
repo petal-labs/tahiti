@@ -1,7 +1,7 @@
 use std::{
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
@@ -9,9 +9,10 @@ use std::{
 
 use tahiti_auth::{AuthorizationContext, IdentityBinding};
 use tahiti_egress::{
-    Destination, DestinationHost, EgressAuditEvent, EgressAuditSink, EgressClient,
-    EgressClientErrorCode, EgressDecision, EgressProxy, EgressSubject, MemoryEgressAuditSink,
-    PolicyDecision,
+    AllowRule, ConnectFuture, DenyReason, Destination, DestinationHost, EgressAuditEvent,
+    EgressAuditSink, EgressClient, EgressClientErrorCode, EgressDecision, EgressProxy,
+    EgressSubject, MemoryEgressAuditSink, PolicyFuture, PolicyVerdict, ResolveFuture, Resolver,
+    ResolvingPolicy, UpstreamConnector,
 };
 use tahiti_guest_channel::{EgressGrant, EgressIdentity, GuestCredentialIssuer, IssueOptions};
 use tahiti_manager::{FakeClock, LeaseManager, LeaseRequest, LeaseTarget, MemoryStateStore};
@@ -27,13 +28,47 @@ const LEASE_MS: u64 = 600_000;
 struct AllowLoopback;
 
 impl tahiti_egress::DestinationPolicy for AllowLoopback {
-    fn decide(&self, _subject: &EgressSubject, destination: &Destination) -> PolicyDecision {
-        match destination.host() {
+    fn decide<'a>(
+        &'a self,
+        _subject: &'a EgressSubject,
+        destination: &'a Destination,
+    ) -> PolicyFuture<'a> {
+        let verdict = match destination.host() {
             DestinationHost::Ip(ip) if ip.is_loopback() => {
-                PolicyDecision::Allow(SocketAddr::new(*ip, destination.port()))
+                PolicyVerdict::allow(SocketAddr::new(*ip, destination.port()), Vec::new())
             }
-            _ => PolicyDecision::Deny,
-        }
+            _ => PolicyVerdict::deny(DenyReason::NotAllowed, Vec::new()),
+        };
+        Box::pin(async move { verdict })
+    }
+}
+
+/// Resolves names from a fixed table.
+struct TableResolver(Vec<(&'static str, Vec<IpAddr>)>);
+
+impl Resolver for TableResolver {
+    fn resolve<'a>(&'a self, name: &'a str) -> ResolveFuture<'a> {
+        let answer = self
+            .0
+            .iter()
+            .find(|(entry, _)| *entry == name)
+            .map(|(_, addresses)| addresses.clone())
+            .ok_or(tahiti_egress::ResolveError);
+        Box::pin(async move { answer })
+    }
+}
+
+/// Records the pinned address the proxy dials, then reaches a local server
+/// in its place, since tests cannot connect to real public addresses.
+struct RecordingConnector {
+    local: SocketAddr,
+    dialed: Mutex<Vec<SocketAddr>>,
+}
+
+impl UpstreamConnector for RecordingConnector {
+    fn connect(&self, address: SocketAddr) -> ConnectFuture<'_> {
+        self.dialed.lock().expect("lock").push(address);
+        Box::pin(tokio::net::TcpStream::connect(self.local))
     }
 }
 
@@ -64,6 +99,14 @@ impl Fixture {
         policy: Arc<dyn tahiti_egress::DestinationPolicy>,
         audit_override: Option<Arc<dyn EgressAuditSink>>,
     ) -> Self {
+        Self::build(policy, audit_override, None).await
+    }
+
+    async fn build(
+        policy: Arc<dyn tahiti_egress::DestinationPolicy>,
+        audit_override: Option<Arc<dyn EgressAuditSink>>,
+        upstream: Option<Arc<dyn UpstreamConnector>>,
+    ) -> Self {
         let clock = FakeClock::new(NOW_MS);
         let manager =
             Arc::new(LeaseManager::open(MemoryStateStore::new(), clock.clone()).expect("manager"));
@@ -71,13 +114,18 @@ impl Fixture {
         let owner = owner("workspace-a");
         let audit = Arc::new(MemoryEgressAuditSink::new());
         let sink: Arc<dyn EgressAuditSink> = audit_override.unwrap_or_else(|| audit.clone());
-        let proxy = EgressProxy::new(
-            &issuer.issue_proxy_identity().expect("proxy identity"),
-            manager.clone(),
-            policy,
-            sink,
-            clock.clone(),
-        )
+        let identity = issuer.issue_proxy_identity().expect("proxy identity");
+        let proxy = match upstream {
+            Some(upstream) => EgressProxy::with_upstream(
+                &identity,
+                manager.clone(),
+                policy,
+                sink,
+                upstream,
+                clock.clone(),
+            ),
+            None => EgressProxy::new(&identity, manager.clone(), policy, sink, clock.clone()),
+        }
         .expect("proxy");
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let address = listener.local_addr().expect("address");
@@ -620,4 +668,124 @@ fn destinations_render_ipv6_with_brackets() {
     ] {
         assert!(Destination::parse(invalid).is_err(), "{invalid}");
     }
+}
+
+const PUBLIC_V4: &str = "93.184.215.14";
+const PUBLIC_V6: &str = "2606:2800:21f:cb07:6820:80da:af6b:8b2c";
+
+async fn resolving_fixture(local: SocketAddr) -> (Fixture, Arc<RecordingConnector>) {
+    let resolver = TableResolver(vec![
+        ("mirror.example.com", vec![PUBLIC_V4.parse().expect("ip")]),
+        ("v6.example.com", vec![PUBLIC_V6.parse().expect("ip")]),
+        (
+            "rebound.example.com",
+            vec![
+                PUBLIC_V4.parse().expect("ip"),
+                "127.0.0.1".parse().expect("ip"),
+            ],
+        ),
+    ]);
+    let policy = ResolvingPolicy::new(
+        vec![
+            AllowRule::new("mirror.example.com", &[443]).expect("rule"),
+            AllowRule::new("v6.example.com", &[443]).expect("rule"),
+            AllowRule::new("rebound.example.com", &[443]).expect("rule"),
+        ],
+        Arc::new(resolver),
+    )
+    .expect("policy");
+    let connector = Arc::new(RecordingConnector {
+        local,
+        dialed: Mutex::new(Vec::new()),
+    });
+    let fixture = Fixture::build(Arc::new(policy), None, Some(connector.clone())).await;
+    (fixture, connector)
+}
+
+#[tokio::test]
+async fn allowed_public_hostnames_tunnel_to_exactly_the_pinned_address() {
+    let (echo, _accepted) = echo_server().await;
+    let (fixture, connector) = resolving_fixture(echo).await;
+    let target = fixture.lease(&fixture.owner, "lease-1", "sandbox-1");
+    let identity = fixture.guest(&fixture.owner, &target);
+
+    for (name, pinned) in [
+        ("mirror.example.com:443", format!("{PUBLIC_V4}:443")),
+        ("v6.example.com:443", format!("[{PUBLIC_V6}]:443")),
+    ] {
+        let mut tunnel = fixture
+            .client(&identity)
+            .connect(fixture.address, name)
+            .await
+            .expect("tunnel");
+        assert_echo(&mut tunnel).await;
+        let pinned: SocketAddr = pinned.parse().expect("addr");
+        assert_eq!(connector.dialed.lock().expect("lock").last(), Some(&pinned));
+        let event = fixture.audit.events().last().cloned().expect("event");
+        assert_eq!(event.decision(), EgressDecision::Allowed);
+        assert_eq!(event.destination(), Some(name));
+        assert_eq!(event.pinned(), Some(pinned));
+        assert_eq!(event.resolved(), [pinned.ip()]);
+    }
+}
+
+#[tokio::test]
+async fn unsafe_and_literal_destinations_are_blocked_before_connecting() {
+    let (echo, _accepted) = echo_server().await;
+    let (fixture, connector) = resolving_fixture(echo).await;
+    let target = fixture.lease(&fixture.owner, "lease-1", "sandbox-1");
+    let identity = fixture.guest(&fixture.owner, &target);
+
+    for destination in [
+        "rebound.example.com:443",
+        "93.184.215.14:443",
+        "[::ffff:127.0.0.1]:443",
+        "169.254.169.254:80",
+        "unlisted.example.com:443",
+    ] {
+        let error = fixture
+            .client(&identity)
+            .connect(fixture.address, destination)
+            .await
+            .expect_err("blocked");
+        assert_eq!(error.code(), EgressClientErrorCode::Denied, "{destination}");
+    }
+    for destination in ["2130706433:80", "0x7f000001:80", "127.1:80"] {
+        let request = format!("CONNECT {destination} HTTP/1.1\r\n\r\n");
+        let error = fixture
+            .client(&identity)
+            .send_request(fixture.address, request.as_bytes())
+            .await
+            .expect_err("numeric name");
+        assert_eq!(
+            error.code(),
+            EgressClientErrorCode::Rejected,
+            "{destination}"
+        );
+    }
+    assert!(
+        connector.dialed.lock().expect("lock").is_empty(),
+        "nothing was dialed"
+    );
+    assert_eq!(
+        decisions(&fixture.audit),
+        [
+            EgressDecision::DeniedUnsafeAddress,
+            EgressDecision::DeniedIpLiteral,
+            EgressDecision::DeniedIpLiteral,
+            EgressDecision::DeniedIpLiteral,
+            EgressDecision::DeniedByPolicy,
+            EgressDecision::MalformedRequest,
+            EgressDecision::MalformedRequest,
+            EgressDecision::MalformedRequest,
+        ]
+    );
+    assert_eq!(
+        fixture.audit.events()[0].resolved(),
+        [
+            PUBLIC_V4.parse::<IpAddr>().expect("ip"),
+            "127.0.0.1".parse::<IpAddr>().expect("ip")
+        ],
+        "the rebinding answer is audited"
+    );
 }

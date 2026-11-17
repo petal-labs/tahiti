@@ -1,7 +1,9 @@
 use std::{
     collections::HashMap,
     fmt,
-    net::SocketAddr,
+    future::Future,
+    net::{IpAddr, SocketAddr},
+    pin::Pin,
     sync::{Arc, RwLock},
     time::Duration,
 };
@@ -19,8 +21,8 @@ use tokio::{
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
 
 use crate::{
-    DestinationPolicy, EgressAuditEvent, EgressAuditSink, EgressDecision, EgressError,
-    EgressSubject, PolicyDecision,
+    DenyReason, DestinationPolicy, EgressAuditEvent, EgressAuditSink, EgressDecision, EgressError,
+    EgressSubject, PolicyDecision, PolicyVerdict,
     request::{HeadError, read_head},
 };
 
@@ -73,7 +75,25 @@ struct Inner {
     leases: Arc<dyn LeaseAuthority>,
     policy: Arc<dyn DestinationPolicy>,
     audit: Arc<dyn EgressAuditSink>,
+    upstream: Arc<dyn UpstreamConnector>,
     clock: Arc<dyn Clock>,
+}
+
+pub type ConnectFuture<'a> = Pin<Box<dyn Future<Output = std::io::Result<TcpStream>> + Send + 'a>>;
+
+/// Opens the upstream connection to the address the policy pinned.
+pub trait UpstreamConnector: Send + Sync {
+    fn connect(&self, address: SocketAddr) -> ConnectFuture<'_>;
+}
+
+/// Connects directly to the pinned address.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DirectConnector;
+
+impl UpstreamConnector for DirectConnector {
+    fn connect(&self, address: SocketAddr) -> ConnectFuture<'_> {
+        Box::pin(TcpStream::connect(address))
+    }
 }
 
 impl EgressProxy {
@@ -90,6 +110,30 @@ impl EgressProxy {
         audit: Arc<dyn EgressAuditSink>,
         clock: impl Clock + 'static,
     ) -> Result<Self, EgressError> {
+        Self::with_upstream(
+            identity,
+            leases,
+            policy,
+            audit,
+            Arc::new(DirectConnector),
+            clock,
+        )
+    }
+
+    /// Like [`EgressProxy::new`], with a custom upstream connector. The
+    /// connector receives only addresses the policy pinned.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`EgressProxy::new`].
+    pub fn with_upstream(
+        identity: &ProxyIdentity,
+        leases: Arc<dyn LeaseAuthority>,
+        policy: Arc<dyn DestinationPolicy>,
+        audit: Arc<dyn EgressAuditSink>,
+        upstream: Arc<dyn UpstreamConnector>,
+        clock: impl Clock + 'static,
+    ) -> Result<Self, EgressError> {
         let clock: Arc<dyn Clock> = Arc::new(clock);
         let config = server_config(identity, &clock)?;
         Ok(Self {
@@ -100,6 +144,7 @@ impl EgressProxy {
                 leases,
                 policy,
                 audit,
+                upstream,
                 clock,
             }),
         })
@@ -232,23 +277,41 @@ impl Inner {
             && self.leases.is_active(grant.authorization(), grant.target())
     }
 
-    fn record(
-        &self,
-        decision: EgressDecision,
-        subject: Option<EgressSubject>,
-        destination: Option<String>,
-    ) -> bool {
+    fn record(&self, record: Record) -> bool {
         let Some(at_unix_ms) = self.now_ms() else {
             return false;
         };
         self.audit
             .record(&EgressAuditEvent {
-                decision,
-                subject,
-                destination,
+                decision: record.decision,
+                subject: record.subject,
+                destination: record.destination,
+                resolved: record.resolved,
+                pinned: record.pinned,
                 at_unix_ms,
             })
             .is_ok()
+    }
+}
+
+/// One decision to audit, before the timestamp is added.
+struct Record {
+    decision: EgressDecision,
+    subject: Option<EgressSubject>,
+    destination: Option<String>,
+    resolved: Vec<IpAddr>,
+    pinned: Option<SocketAddr>,
+}
+
+impl Record {
+    const fn new(decision: EgressDecision, subject: Option<EgressSubject>) -> Self {
+        Self {
+            decision,
+            subject,
+            destination: None,
+            resolved: Vec::new(),
+            pinned: None,
+        }
     }
 }
 
@@ -308,9 +371,7 @@ async fn handle(inner: &Inner, stream: TcpStream) -> Option<()> {
         return refuse(
             inner,
             &mut guest,
-            EgressDecision::UnknownIdentity,
-            None,
-            None,
+            Record::new(EgressDecision::UnknownIdentity, None),
         )
         .await;
     };
@@ -322,9 +383,7 @@ async fn handle(inner: &Inner, stream: TcpStream) -> Option<()> {
         return refuse(
             inner,
             &mut guest,
-            EgressDecision::ExpiredIdentity,
-            Some(subject),
-            None,
+            Record::new(EgressDecision::ExpiredIdentity, Some(subject)),
         )
         .await;
     }
@@ -335,9 +394,7 @@ async fn handle(inner: &Inner, stream: TcpStream) -> Option<()> {
         return refuse(
             inner,
             &mut guest,
-            EgressDecision::InactiveLease,
-            Some(subject),
-            None,
+            Record::new(EgressDecision::InactiveLease, Some(subject)),
         )
         .await;
     }
@@ -351,26 +408,36 @@ async fn handle(inner: &Inner, stream: TcpStream) -> Option<()> {
             } else {
                 BAD_REQUEST
             };
-            let recorded = inner.record(EgressDecision::MalformedRequest, Some(subject), None);
+            let recorded =
+                inner.record(Record::new(EgressDecision::MalformedRequest, Some(subject)));
             return reply_and_close(&mut guest, if recorded { reply } else { UNAVAILABLE }).await;
         }
     };
-    let decision = inner.policy.decide(&subject, &destination);
-    let PolicyDecision::Allow(address) = decision else {
-        return refuse(
-            inner,
-            &mut guest,
-            EgressDecision::DeniedByPolicy,
-            Some(subject),
-            Some(destination.to_string()),
-        )
-        .await;
+    // The policy bounds its own resolution; this also bounds any policy.
+    let verdict =
+        tokio::time::timeout(REQUEST_TIMEOUT, inner.policy.decide(&subject, &destination))
+            .await
+            .unwrap_or_else(|_elapsed| {
+                PolicyVerdict::deny(DenyReason::ResolutionFailed, Vec::new())
+            });
+    let decision = verdict.decision();
+    let mut record = Record::new(EgressDecision::Allowed, Some(subject));
+    record.destination = Some(destination.to_string());
+    record.resolved = verdict.into_resolved();
+    let address = match decision {
+        PolicyDecision::Allow(address) => address,
+        PolicyDecision::Deny(reason) => {
+            record.decision = match reason {
+                DenyReason::NotAllowed => EgressDecision::DeniedByPolicy,
+                DenyReason::IpLiteral => EgressDecision::DeniedIpLiteral,
+                DenyReason::UnsafeAddress => EgressDecision::DeniedUnsafeAddress,
+                DenyReason::ResolutionFailed => EgressDecision::ResolutionFailed,
+            };
+            return refuse(inner, &mut guest, record).await;
+        }
     };
-    if !inner.record(
-        EgressDecision::Allowed,
-        Some(subject),
-        Some(destination.to_string()),
-    ) {
+    record.pinned = Some(address);
+    if !inner.record(record) {
         return reply_and_close(&mut guest, UNAVAILABLE).await;
     }
 
@@ -385,7 +452,7 @@ async fn tunnel(
     address: SocketAddr,
 ) -> Option<()> {
     let Ok(Ok(mut upstream)) =
-        tokio::time::timeout(REQUEST_TIMEOUT, TcpStream::connect(address)).await
+        tokio::time::timeout(REQUEST_TIMEOUT, inner.upstream.connect(address)).await
     else {
         return reply_and_close(guest, BAD_GATEWAY).await;
     };
@@ -409,14 +476,8 @@ async fn tunnel(
 }
 
 /// Records a refusal and answers 403, or 503 when the record failed.
-async fn refuse(
-    inner: &Inner,
-    guest: &mut GuestStream,
-    decision: EgressDecision,
-    subject: Option<EgressSubject>,
-    destination: Option<String>,
-) -> Option<()> {
-    let recorded = inner.record(decision, subject, destination);
+async fn refuse(inner: &Inner, guest: &mut GuestStream, record: Record) -> Option<()> {
+    let recorded = inner.record(record);
     reply_and_close(guest, if recorded { FORBIDDEN } else { UNAVAILABLE }).await
 }
 
