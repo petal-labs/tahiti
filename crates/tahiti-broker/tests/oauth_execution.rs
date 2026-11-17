@@ -6,11 +6,12 @@ use std::sync::{
 use serde_json::to_string;
 use tahiti_auth::{AuthorizationContext, IdentityBinding};
 use tahiti_broker::{
-    BrokerActionRequest, BrokerActionScope, BrokerAuthorizer, BrokerCancellationToken,
-    BrokerConnector, BrokerExecutionErrorCode, BrokerExecutor, BrokerIdentityScope, BrokerPolicy,
-    BrokerRetrySafety, BrokerRule, ConnectorError, ConnectorInvocation, ConnectorOutput,
-    MAX_OAUTH_TOKEN_LIFETIME_MS, MemoryBrokerAuditSink, OAuthAccessToken, OAuthTokenError,
-    OAuthTokenLifecycle, OAuthTokenResolver, ResponseProjection,
+    ApprovalGrant, ApprovalInput, ApprovalLedger, ApprovedBrokerAction, BrokerActionRequest,
+    BrokerActionScope, BrokerAuthorizer, BrokerCancellationToken, BrokerConnector,
+    BrokerExecutionErrorCode, BrokerExecutor, BrokerIdentityScope, BrokerPolicy, BrokerRetrySafety,
+    BrokerRule, ConnectorError, ConnectorInvocation, ConnectorOutput, MAX_OAUTH_TOKEN_LIFETIME_MS,
+    MemoryApprovalAuditSink, MemoryApprovalStateStore, MemoryBrokerAuditSink, OAuthAccessToken,
+    OAuthTokenError, OAuthTokenLifecycle, OAuthTokenResolver, ResponseProjection,
 };
 use tahiti_credentials::{ApprovedCredential, CredentialCatalog, CredentialReference};
 use tahiti_manager::{
@@ -24,6 +25,7 @@ const REQUEST: &str = "req_0123456789abcdef0123456789abcdef";
 const CONNECTION: &str = "conn_0123456789abcdef0123456789abcdef";
 const RESOURCE: &str = "repository:petal-labs/tahiti";
 const DESTINATION: &str = "https://api.github.test";
+const GRANT: &str = "grant_0123456789abcdef0123456789abcdef";
 
 fn owner() -> AuthorizationContext {
     IdentityBinding::new(
@@ -78,6 +80,30 @@ fn authorized_action(clock: &FakeClock) -> tahiti_broker::AuthorizedBrokerAction
     authorizer
         .authorize(&authorization, &request)
         .expect("authorized action")
+}
+
+fn approved_action(
+    action: tahiti_broker::AuthorizedBrokerAction,
+    clock: &FakeClock,
+) -> ApprovedBrokerAction {
+    let input =
+        ApprovalInput::try_new(std::iter::empty::<(&str, &str)>(), b"").expect("approval input");
+    let expires_at = action.lease_expires_at_unix_ms();
+    let ledger = ApprovalLedger::open(
+        MemoryApprovalStateStore::new(),
+        clock.clone(),
+        Arc::new(MemoryApprovalAuditSink::new()),
+    )
+    .expect("approval ledger");
+    ledger
+        .issue(
+            ApprovalGrant::for_action(GRANT, &action, &input, expires_at, 1)
+                .expect("approval grant"),
+        )
+        .expect("issue approval");
+    ledger
+        .consume(action, GRANT, &input)
+        .expect("consume approval")
 }
 
 #[derive(Clone, Copy)]
@@ -222,14 +248,14 @@ fn executor(
 #[test]
 fn authorized_connector_receives_short_lived_token_and_guest_gets_projection_only() {
     let clock = FakeClock::new(NOW_MS);
-    let action = authorized_action(&clock);
+    let action = approved_action(authorized_action(&clock), &clock);
     let resolver = Arc::new(FakeResolver::new(ResolverMode::Token {
         expires_at: NOW_MS + 5_000,
         lifecycle: OAuthTokenLifecycle::Refreshed,
     }));
     let connector = Arc::new(FakeConnector::new(ConnectorMode::Success));
     let result = executor(clock, resolver.clone(), connector.clone())
-        .execute(&action, &BrokerCancellationToken::new())
+        .execute(action, &BrokerCancellationToken::new())
         .expect("connector call");
 
     assert_eq!(result.field("repository"), Some("petal-labs/tahiti"));
@@ -248,20 +274,22 @@ fn authorized_connector_receives_short_lived_token_and_guest_gets_projection_onl
 #[test]
 fn guest_observable_results_errors_debug_and_process_surfaces_never_reveal_token() {
     let clock = FakeClock::new(NOW_MS);
-    let action = authorized_action(&clock);
+    let raw_action = authorized_action(&clock);
+    let action_snapshot = format!("{raw_action:?}");
+    let action = approved_action(raw_action, &clock);
     let resolver = Arc::new(FakeResolver::new(ResolverMode::Token {
         expires_at: NOW_MS + 5_000,
         lifecycle: OAuthTokenLifecycle::Issued,
     }));
     let connector = Arc::new(FakeConnector::new(ConnectorMode::Success));
     let result = executor(clock, resolver, connector)
-        .execute(&action, &BrokerCancellationToken::new())
+        .execute(action, &BrokerCancellationToken::new())
         .expect("connector call");
     let serialized = to_string(&result).expect("serialize result");
     let snapshots = [
         serialized,
         format!("{result:?}"),
-        format!("{action:?}"),
+        action_snapshot,
         std::env::args().collect::<Vec<_>>().join("\n"),
         std::env::vars()
             .map(|(key, value)| format!("{key}={value}"))
@@ -285,7 +313,10 @@ fn guest_observable_results_errors_debug_and_process_surfaces_never_reveal_token
         leaking_connector,
     )
     .execute(
-        &authorized_action(&FakeClock::new(NOW_MS)),
+        {
+            let clock = FakeClock::new(NOW_MS);
+            approved_action(authorized_action(&clock), &clock)
+        },
         &BrokerCancellationToken::new(),
     )
     .expect_err("selected token material must be rejected");
@@ -329,10 +360,10 @@ fn token_expiry_lifetime_and_refresh_failure_are_explicit_and_never_call_connect
         ),
     ] {
         let clock = FakeClock::new(NOW_MS);
-        let action = authorized_action(&clock);
+        let action = approved_action(authorized_action(&clock), &clock);
         let connector = Arc::new(FakeConnector::new(ConnectorMode::Success));
         let error = executor(clock, Arc::new(FakeResolver::new(mode)), connector.clone())
-            .execute(&action, &BrokerCancellationToken::new())
+            .execute(action, &BrokerCancellationToken::new())
             .expect_err("credential failure");
         assert_eq!(error.code(), code);
         assert_eq!(error.retry_safety(), BrokerRetrySafety::Safe);
@@ -344,7 +375,7 @@ fn token_expiry_lifetime_and_refresh_failure_are_explicit_and_never_call_connect
 #[test]
 fn cancellation_and_expired_authorization_stop_before_privileged_side_effects() {
     let clock = FakeClock::new(NOW_MS);
-    let action = authorized_action(&clock);
+    let action = approved_action(authorized_action(&clock), &clock);
     let resolver = Arc::new(FakeResolver::new(ResolverMode::Token {
         expires_at: NOW_MS + 5_000,
         lifecycle: OAuthTokenLifecycle::Issued,
@@ -353,16 +384,17 @@ fn cancellation_and_expired_authorization_stop_before_privileged_side_effects() 
     let cancellation = BrokerCancellationToken::new();
     cancellation.cancel();
     let error = executor(clock.clone(), resolver.clone(), connector.clone())
-        .execute(&action, &cancellation)
+        .execute(action, &cancellation)
         .expect_err("cancelled");
     assert_eq!(error.code(), BrokerExecutionErrorCode::Cancelled);
     assert_eq!(error.retry_safety(), BrokerRetrySafety::Safe);
     assert_eq!(resolver.calls(), 0);
     assert_eq!(connector.calls(), 0);
 
+    let expired_action = approved_action(authorized_action(&clock), &clock);
     clock.set(NOW_MS + LEASE_MS);
     let error = executor(clock, resolver.clone(), connector.clone())
-        .execute(&action, &BrokerCancellationToken::new())
+        .execute(expired_action, &BrokerCancellationToken::new())
         .expect_err("authorization expired");
     assert_eq!(error.code(), BrokerExecutionErrorCode::AuthorizationExpired);
     assert_eq!(resolver.calls(), 0);
@@ -399,7 +431,7 @@ fn connector_retry_and_partial_failure_outcomes_are_explicit_without_automatic_r
         ),
     ] {
         let clock = FakeClock::new(NOW_MS);
-        let action = authorized_action(&clock);
+        let action = approved_action(authorized_action(&clock), &clock);
         let connector = Arc::new(FakeConnector::new(mode));
         let error = executor(
             clock,
@@ -409,7 +441,7 @@ fn connector_retry_and_partial_failure_outcomes_are_explicit_without_automatic_r
             })),
             connector.clone(),
         )
-        .execute(&action, &BrokerCancellationToken::new())
+        .execute(action, &BrokerCancellationToken::new())
         .expect_err("connector failure");
         assert_eq!(error.code(), code);
         assert_eq!(error.retry_safety(), retry);
@@ -427,7 +459,8 @@ impl Clock for FailingClock {
 
 #[test]
 fn clock_and_connector_routing_uncertainty_fail_before_token_resolution() {
-    let action = authorized_action(&FakeClock::new(NOW_MS));
+    let approval_clock = FakeClock::new(NOW_MS);
+    let action = approved_action(authorized_action(&approval_clock), &approval_clock);
     let resolver = Arc::new(FakeResolver::new(ResolverMode::Token {
         expires_at: NOW_MS + 5_000,
         lifecycle: OAuthTokenLifecycle::Issued,
@@ -441,18 +474,19 @@ fn clock_and_connector_routing_uncertainty_fail_before_token_resolution() {
     )
     .expect("executor");
     let error = failing_clock
-        .execute(&action, &BrokerCancellationToken::new())
+        .execute(action, &BrokerCancellationToken::new())
         .expect_err("clock failure");
     assert_eq!(error.code(), BrokerExecutionErrorCode::ClockUnavailable);
     assert_eq!(error.retry_safety(), BrokerRetrySafety::Safe);
 
     let wrong_connector = Arc::new(FakeConnector::new(ConnectorMode::Success).with_name("gitlab"));
+    let action = approved_action(authorized_action(&approval_clock), &approval_clock);
     let error = executor(
         FakeClock::new(NOW_MS),
         resolver.clone(),
         wrong_connector.clone(),
     )
-    .execute(&action, &BrokerCancellationToken::new())
+    .execute(action, &BrokerCancellationToken::new())
     .expect_err("connector mismatch");
     assert_eq!(error.code(), BrokerExecutionErrorCode::ConnectorUnavailable);
     assert_eq!(resolver.calls(), 0);

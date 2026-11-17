@@ -17,8 +17,9 @@ duplicate a privileged operation.
 
 ## Decision
 
-The `tahiti-broker` crate executes one `AuthorizedBrokerAction` through a
-trusted `OAuthTokenResolver` and `BrokerConnector`.
+The `tahiti-broker` crate executes one consumed `ApprovedBrokerAction` through
+a trusted `OAuthTokenResolver` and `BrokerConnector`. ADR-026 defines the exact
+approval binding that produces this non-cloneable dispatch wrapper.
 
 ### Token boundary and lifecycle
 
@@ -53,8 +54,9 @@ is rejected rather than returned. This exact-value check is defense in depth;
 connectors remain trusted components and must never encode or transform
 credential material into output.
 
-Execution consumes the authorization decision from ADR-024, which can exist
-only after the external authorization audit was recorded successfully. No
+Execution consumes the approval decision from ADR-026, which wraps the
+authorization decision from ADR-024 after both external audits were recorded
+successfully. No
 connector call occurs when trusted time, authorization lifetime, connector
 routing, token resolution, or pre-dispatch cancellation is uncertain.
 
@@ -75,8 +77,7 @@ was rolled back. The connector receives the cancellation token so a concrete
 adapter can stop cooperative work, but must still report an honest outcome.
 
 Immediate connector/grant revocation, restart-persistent revocation state, and
-outage retry coordination are intentionally deferred to issue #30. Exact
-one-use approval binding remains issue #29.
+outage retry coordination are intentionally deferred to issue #30.
 
 ## Evidence
 
