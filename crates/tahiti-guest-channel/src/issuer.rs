@@ -4,12 +4,15 @@ use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, GeneralSubtree, IsCa,
     Issuer, KeyPair, KeyUsagePurpose, NameConstraints,
 };
-use rustls_pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tahiti_auth::AuthorizationContext;
 use tahiti_manager::{Clock, LeaseManager, LeaseTarget, ManagerErrorCode, StateStore};
 use time::OffsetDateTime;
 
-use crate::{GuestBinding, GuestBundle, GuestChannelError};
+use crate::{
+    EgressGrant, GuestBinding, GuestBundle, GuestChannelError, IssueOptions, PROXY_SERVER_NAME,
+    ProxyIdentity,
+};
 
 /// Upper bound for any guest or manager channel certificate lifetime.
 pub const MAX_CREDENTIAL_LIFETIME_MS: u64 = 900_000;
@@ -88,6 +91,24 @@ impl<C: Clock> GuestCredentialIssuer<C> {
         authorization: &AuthorizationContext,
         target: &LeaseTarget,
     ) -> Result<IssuedCredentials, GuestChannelError> {
+        self.issue_with(manager, authorization, target, IssueOptions::default())
+    }
+
+    /// Like [`GuestCredentialIssuer::issue`], and with `options.egress` also
+    /// issues a guest egress certificate (into the bundle) and the matching
+    /// [`EgressGrant`] for the proxy. Without it the guest has no proxy
+    /// credential at all.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`GuestCredentialIssuer::issue`].
+    pub fn issue_with<S: StateStore, M: Clock>(
+        &self,
+        manager: &LeaseManager<S, M>,
+        authorization: &AuthorizationContext,
+        target: &LeaseTarget,
+        options: IssueOptions,
+    ) -> Result<IssuedCredentials, GuestChannelError> {
         let now = self
             .clock
             .now_unix_ms()
@@ -119,25 +140,45 @@ impl<C: Clock> GuestCredentialIssuer<C> {
 
         let binding = GuestBinding::new(authorization, target);
         let (guest_certificate, guest_key) = self.leaf(
-            &binding,
+            binding.name(),
             ExtendedKeyUsagePurpose::ServerAuth,
             now_seconds,
             not_after_seconds,
         )?;
         let (manager_certificate, manager_key) = self.leaf(
-            &binding,
+            binding.name(),
             ExtendedKeyUsagePurpose::ClientAuth,
             now_seconds,
             not_after_seconds,
         )?;
-        Ok(IssuedCredentials {
-            guest: GuestBundle::new(
-                &binding,
+        let mut guest = GuestBundle::new(
+            &binding,
+            not_after_seconds,
+            guest_certificate.pem(),
+            guest_key.serialize_pem(),
+            self.authority_certificate_pem.clone(),
+        );
+        let egress = if options.egress {
+            let name = binding.egress_name();
+            let (certificate, key) = self.leaf(
+                &name,
+                ExtendedKeyUsagePurpose::ClientAuth,
+                now_seconds,
                 not_after_seconds,
-                guest_certificate.pem(),
-                guest_key.serialize_pem(),
-                self.authority_certificate_pem.clone(),
-            ),
+            )?;
+            guest.set_egress(certificate.pem(), key.serialize_pem());
+            Some(EgressGrant {
+                name,
+                authorization: authorization.clone(),
+                target: target.clone(),
+                not_after_unix_seconds: not_after_seconds,
+            })
+        } else {
+            None
+        };
+        Ok(IssuedCredentials {
+            guest,
+            egress,
             manager: ManagerCredential {
                 binding,
                 not_after_unix_seconds: not_after_seconds,
@@ -148,15 +189,48 @@ impl<C: Clock> GuestCredentialIssuer<C> {
         })
     }
 
+    /// Issues the egress proxy's server certificate, valid for at most
+    /// [`MAX_CREDENTIAL_LIFETIME_MS`]. Reissue to rotate.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Expired` when the authority has expired, and sanitized
+    /// internal errors.
+    pub fn issue_proxy_identity(&self) -> Result<ProxyIdentity, GuestChannelError> {
+        let now_seconds = self
+            .clock
+            .now_unix_ms()
+            .map_err(|_error| GuestChannelError::internal())?
+            / 1_000;
+        let not_after_seconds = now_seconds
+            .saturating_add(MAX_CREDENTIAL_LIFETIME_MS / 1_000)
+            .min(self.authority_not_after_unix_seconds);
+        if not_after_seconds <= now_seconds {
+            return Err(GuestChannelError::expired());
+        }
+        let (certificate, key) = self.leaf(
+            PROXY_SERVER_NAME,
+            ExtendedKeyUsagePurpose::ServerAuth,
+            now_seconds,
+            not_after_seconds,
+        )?;
+        Ok(ProxyIdentity {
+            certificate: certificate.der().clone(),
+            private_key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+            authority: self.authority_certificate.clone(),
+            not_after_unix_seconds: not_after_seconds,
+        })
+    }
+
     fn leaf(
         &self,
-        binding: &GuestBinding,
+        name: &str,
         usage: ExtendedKeyUsagePurpose,
         not_before_seconds: u64,
         not_after_seconds: u64,
     ) -> Result<(rcgen::Certificate, KeyPair), GuestChannelError> {
         let key = KeyPair::generate().map_err(|_error| GuestChannelError::internal())?;
-        let mut params = CertificateParams::new(vec![binding.name().to_owned()])
+        let mut params = CertificateParams::new(vec![name.to_owned()])
             .map_err(|_error| GuestChannelError::internal())?;
         params
             .distinguished_name
@@ -188,10 +262,18 @@ fn timestamp(unix_seconds: u64) -> Result<OffsetDateTime, GuestChannelError> {
 /// Matched credentials produced by one issuance.
 pub struct IssuedCredentials {
     guest: GuestBundle,
+    egress: Option<EgressGrant>,
     manager: ManagerCredential,
 }
 
 impl IssuedCredentials {
+    /// The proxy grant, present only when egress was issued. Register it with
+    /// the egress proxy.
+    #[must_use]
+    pub const fn egress_grant(&self) -> Option<&EgressGrant> {
+        self.egress.as_ref()
+    }
+
     /// Splits the guest bundle (for delivery) from the manager-held credential.
     #[must_use]
     pub fn into_parts(self) -> (GuestBundle, ManagerCredential) {
@@ -218,6 +300,15 @@ impl ManagerCredential {
     #[must_use]
     pub const fn not_after_unix_seconds(&self) -> u64 {
         self.not_after_unix_seconds
+    }
+
+    /// The manager's client certificate and key, for its own TLS stacks.
+    #[must_use]
+    pub fn client_identity(&self) -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
+        (
+            self.certificate.clone(),
+            PrivateKeyDer::Pkcs8(self.private_key.clone_key()),
+        )
     }
 }
 

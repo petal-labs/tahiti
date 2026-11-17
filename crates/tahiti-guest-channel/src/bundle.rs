@@ -1,10 +1,10 @@
 use std::{fmt, fs::File, io::Read, path::Path};
 
-use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject};
 use serde::{Deserialize, Serialize};
 use tahiti_protocol::{ProtocolVersion, Validate};
 
-use crate::{GuestBinding, GuestChannelError};
+use crate::{EgressIdentity, GuestBinding, GuestChannelError};
 
 /// Maximum encoded guest credential bundle size.
 pub const MAX_BUNDLE_BYTES: usize = 16_384;
@@ -23,6 +23,11 @@ pub struct GuestBundle {
     certificate_pem: String,
     private_key_pem: String,
     ca_certificate_pem: String,
+    /// Present only when the manager granted egress (ADR-019).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    egress_certificate_pem: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    egress_private_key_pem: Option<String>,
 }
 
 pub(crate) struct ParsedBundle {
@@ -31,6 +36,7 @@ pub(crate) struct ParsedBundle {
     pub certificate: CertificateDer<'static>,
     pub private_key: PrivateKeyDer<'static>,
     pub ca_certificate: CertificateDer<'static>,
+    pub egress: Option<EgressIdentity>,
 }
 
 impl GuestBundle {
@@ -48,7 +54,20 @@ impl GuestBundle {
             certificate_pem,
             private_key_pem,
             ca_certificate_pem,
+            egress_certificate_pem: None,
+            egress_private_key_pem: None,
         }
+    }
+
+    pub(crate) fn set_egress(&mut self, certificate_pem: String, private_key_pem: String) {
+        self.egress_certificate_pem = Some(certificate_pem);
+        self.egress_private_key_pem = Some(private_key_pem);
+    }
+
+    /// The guest's egress proxy client identity, when egress was granted.
+    #[must_use]
+    pub fn egress_identity(&self) -> Option<EgressIdentity> {
+        self.parse().ok()?.egress
     }
 
     /// Decodes and validates a bundle from bounded JSON.
@@ -134,12 +153,33 @@ impl GuestBundle {
                 .map_err(|_error| GuestChannelError::invalid_bundle())?,
         )
         .map_err(|_error| GuestChannelError::invalid_bundle())?;
+        let egress = match (&self.egress_certificate_pem, &self.egress_private_key_pem) {
+            (None, None) => None,
+            (Some(certificate_pem), Some(private_key_pem)) => {
+                let name = binding.egress_name();
+                let certificate = single_certificate(certificate_pem)?;
+                let server_name = ServerName::try_from(name.clone())
+                    .map_err(|_error| GuestChannelError::invalid_bundle())?;
+                webpki::EndEntityCert::try_from(&certificate)
+                    .and_then(|leaf| leaf.verify_is_valid_for_subject_name(&server_name))
+                    .map_err(|_error| GuestChannelError::invalid_bundle())?;
+                Some(EgressIdentity {
+                    name,
+                    certificate,
+                    private_key: PrivateKeyDer::from_pem_slice(private_key_pem.as_bytes())
+                        .map_err(|_error| GuestChannelError::invalid_bundle())?,
+                    authority: ca_certificate.clone(),
+                })
+            }
+            _ => return Err(GuestChannelError::invalid_bundle()),
+        };
         Ok(ParsedBundle {
             binding,
             not_after_unix_seconds: self.not_after_unix_seconds,
             certificate,
             private_key,
             ca_certificate,
+            egress,
         })
     }
 }

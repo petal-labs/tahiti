@@ -5,12 +5,13 @@ use rustls_pki_types::UnixTime;
 use tahiti_manager::Clock;
 
 /// Feeds the trusted Tahiti clock into rustls certificate validity checks.
-pub(crate) struct ClockTimeProvider<C: ?Sized> {
+pub struct ClockTimeProvider<C: ?Sized> {
     clock: Arc<C>,
 }
 
 impl<C: ?Sized> ClockTimeProvider<C> {
-    pub(crate) const fn new(clock: Arc<C>) -> Self {
+    #[must_use]
+    pub const fn new(clock: Arc<C>) -> Self {
         Self { clock }
     }
 }
