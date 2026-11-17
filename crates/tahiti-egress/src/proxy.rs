@@ -4,7 +4,10 @@ use std::{
     future::Future,
     net::{IpAddr, SocketAddr},
     pin::Pin,
-    sync::{Arc, RwLock, atomic::AtomicUsize},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -24,7 +27,8 @@ use tokio_rustls::{TlsAcceptor, TlsConnector, server::TlsStream};
 use crate::{
     DenyReason, DestinationHost, DestinationPolicy, EgressAuditEvent, EgressAuditSink,
     EgressDecision, EgressError, EgressSubject, PolicyDecision, PolicyVerdict, ProtocolDenial,
-    RedirectDenial,
+    QuotaKind, RedirectDenial, RequestSummary,
+    quota::{EgressQuotas, QuotaLedger, TunnelPermit},
     relay::Relay,
     request::{HeadError, read_head},
 };
@@ -51,6 +55,8 @@ const UNAVAILABLE: &[u8] =
     b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 const ESTABLISHED: &[u8] = b"HTTP/1.1 200 Connection Established\r\n\r\n";
 const HTTP_1_1: &[u8] = b"http/1.1";
+const TOO_MANY: &[u8] =
+    b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 
 type GuestStream = BufReader<TlsStream<TcpStream>>;
 
@@ -81,7 +87,9 @@ pub(crate) struct Inner {
     audit: Arc<dyn EgressAuditSink>,
     upstream: Arc<dyn UpstreamConnector>,
     upstream_tls: Arc<ClientConfig>,
-    clock: Arc<dyn Clock>,
+    pub(crate) ledger: Arc<QuotaLedger>,
+    next_tunnel: AtomicU64,
+    pub(crate) clock: Arc<dyn Clock>,
 }
 
 /// How the proxy reaches allowlisted destinations.
@@ -89,6 +97,7 @@ pub(crate) struct Inner {
 pub struct ProxyOptions {
     upstream: Arc<dyn UpstreamConnector>,
     upstream_roots: Arc<RootCertStore>,
+    quotas: EgressQuotas,
 }
 
 impl ProxyOptions {
@@ -109,13 +118,22 @@ impl ProxyOptions {
         Ok(Self::new(Arc::new(DirectConnector), roots))
     }
 
-    /// A custom connector and explicit destination roots.
+    /// A custom connector and explicit destination roots, with the default
+    /// [`EgressLimits`](crate::EgressLimits) for every workspace.
     #[must_use]
     pub fn new(upstream: Arc<dyn UpstreamConnector>, upstream_roots: RootCertStore) -> Self {
         Self {
             upstream,
             upstream_roots: Arc::new(upstream_roots),
+            quotas: EgressQuotas::default(),
         }
+    }
+
+    /// Replaces the per-workspace egress budgets.
+    #[must_use]
+    pub fn with_quotas(mut self, quotas: EgressQuotas) -> Self {
+        self.quotas = quotas;
+        self
     }
 }
 
@@ -186,6 +204,7 @@ impl EgressProxy {
         let config = server_config(identity, &clock)?;
         let upstream_tls = upstream_config(&options.upstream_roots, &clock)?;
         let upstream = options.upstream;
+        let ledger = Arc::new(QuotaLedger::new(options.quotas));
         Ok(Self {
             inner: Arc::new(Inner {
                 config: RwLock::new(config),
@@ -196,6 +215,8 @@ impl EgressProxy {
                 audit,
                 upstream,
                 upstream_tls,
+                ledger,
+                next_tunnel: AtomicU64::new(1),
                 clock,
             }),
         })
@@ -294,7 +315,7 @@ impl Inner {
             .map_err(|_error| EgressError::internal())
     }
 
-    fn now_ms(&self) -> Option<u64> {
+    pub(crate) fn now_ms(&self) -> Option<u64> {
         self.clock.now_unix_ms().ok()
     }
 
@@ -341,6 +362,9 @@ impl Inner {
                 pinned: record.pinned,
                 redirect_denial: record.redirect_denial,
                 protocol_denial: record.protocol_denial,
+                tunnel: record.tunnel,
+                request: record.request,
+                quota: record.quota,
                 at_unix_ms,
             })
             .is_ok()
@@ -356,6 +380,9 @@ pub(crate) struct Record {
     pub(crate) pinned: Option<SocketAddr>,
     pub(crate) redirect_denial: Option<RedirectDenial>,
     pub(crate) protocol_denial: Option<ProtocolDenial>,
+    pub(crate) tunnel: Option<u64>,
+    pub(crate) request: Option<RequestSummary>,
+    pub(crate) quota: Option<QuotaKind>,
 }
 
 impl Record {
@@ -368,6 +395,9 @@ impl Record {
             pinned: None,
             redirect_denial: None,
             protocol_denial: None,
+            tunnel: None,
+            request: None,
+            quota: None,
         }
     }
 }
@@ -489,16 +519,15 @@ async fn handle(inner: &Arc<Inner>, stream: TcpStream) -> Option<()> {
             return refuse(inner, &mut guest, record).await;
         }
         (PolicyDecision::Deny(reason), _) => {
-            record.decision = match reason {
-                DenyReason::NotAllowed => EgressDecision::DeniedByPolicy,
-                DenyReason::IpLiteral => EgressDecision::DeniedIpLiteral,
-                DenyReason::UnsafeAddress => EgressDecision::DeniedUnsafeAddress,
-                DenyReason::ResolutionFailed => EgressDecision::ResolutionFailed,
-            };
+            record.decision = denial_decision(reason);
             return refuse(inner, &mut guest, record).await;
         }
     };
+    // 4. Budgets, before anything is dialed.
+    let (permit, mut record) = admit(inner, &mut guest, &subject, record).await?;
+    let tunnel = inner.next_tunnel.fetch_add(1, Ordering::SeqCst);
     record.pinned = Some(address);
+    record.tunnel = Some(tunnel);
     if !inner.record(record) {
         return reply_and_close(&mut guest, UNAVAILABLE).await;
     }
@@ -511,8 +540,41 @@ async fn handle(inner: &Arc<Inner>, stream: TcpStream) -> Option<()> {
         name: name.clone(),
         port: destination.port(),
         address,
+        tunnel,
+        _permit: permit,
     };
     intercept(inner, &mut guest, &grant, target).await
+}
+
+const fn denial_decision(reason: DenyReason) -> EgressDecision {
+    match reason {
+        DenyReason::NotAllowed => EgressDecision::DeniedByPolicy,
+        DenyReason::IpLiteral => EgressDecision::DeniedIpLiteral,
+        DenyReason::UnsafeAddress => EgressDecision::DeniedUnsafeAddress,
+        DenyReason::ResolutionFailed => EgressDecision::ResolutionFailed,
+    }
+}
+
+/// Refuses the tunnel with 429 when the workspace's request or byte budget
+/// is spent or it already has its maximum of concurrent tunnels. Otherwise
+/// returns the concurrency permit and the pending `allowed` record.
+async fn admit(
+    inner: &Inner,
+    guest: &mut GuestStream,
+    subject: &EgressSubject,
+    mut record: Record,
+) -> Option<(TunnelPermit, Record)> {
+    let now_ms = inner.now_ms()?;
+    match inner.ledger.open_tunnel(subject, now_ms) {
+        Ok(permit) => Some((permit, record)),
+        Err(kind) => {
+            record.decision = EgressDecision::QuotaExceeded;
+            record.quota = Some(kind);
+            let recorded = inner.record(record);
+            reply_and_close(guest, if recorded { TOO_MANY } else { UNAVAILABLE }).await;
+            None
+        }
+    }
 }
 
 /// An approved destination for one tunnel.
@@ -521,6 +583,9 @@ struct Target {
     name: String,
     port: u16,
     address: SocketAddr,
+    tunnel: u64,
+    /// Holds the workspace's concurrency slot for the tunnel's lifetime.
+    _permit: TunnelPermit,
 }
 
 /// Opens verified TLS to the pinned address, terminates the guest's TLS with
@@ -534,8 +599,9 @@ async fn intercept(
 ) -> Option<()> {
     let destination = format!("{}:{}", target.name, target.port);
     let Some(upstream) = connect_upstream(inner, &target).await else {
-        let mut record = Record::new(EgressDecision::UpstreamFailed, Some(target.subject));
+        let mut record = Record::new(EgressDecision::UpstreamFailed, Some(target.subject.clone()));
         record.destination = Some(destination);
+        record.tunnel = Some(target.tunnel);
         let _recorded = inner.record(record);
         return reply_and_close(guest, BAD_GATEWAY).await;
     };
@@ -546,6 +612,7 @@ async fn intercept(
         let mut record = Record::new(EgressDecision::ProtocolDenied, Some(subject));
         record.destination = Some(destination.clone());
         record.protocol_denial = Some(denial);
+        record.tunnel = Some(target.tunnel);
         let _recorded = inner.record(record);
     };
     let leaf = inner
@@ -559,7 +626,7 @@ async fn intercept(
     )
     .await
     else {
-        protocol_denied(ProtocolDenial::TlsHandshake, target.subject);
+        protocol_denied(ProtocolDenial::TlsHandshake, target.subject.clone());
         return None;
     };
 
@@ -574,6 +641,8 @@ async fn intercept(
         port: target.port,
         upstream: tokio::sync::Mutex::new(sender),
         redirects: AtomicUsize::new(0),
+        tunnel: target.tunnel,
+        requests: AtomicU64::new(0),
     });
     let service = hyper::service::service_fn(move |request| {
         crate::relay::handle_request(Arc::clone(&relay), request)
@@ -582,6 +651,7 @@ async fn intercept(
         .timer(TokioTimer::new())
         .header_read_timeout(REQUEST_TIMEOUT)
         .serve_connection(TokioIo::new(guest_tls), service);
+    let deadline = tokio::time::Instant::now() + inner.ledger.tunnel_duration(&target.subject);
     let watch = async {
         let mut interval = tokio::time::interval(LEASE_WATCH_INTERVAL);
         loop {
@@ -589,12 +659,21 @@ async fn intercept(
             if !inner.still_authorized(grant) {
                 return;
             }
+            if tokio::time::Instant::now() >= deadline {
+                let mut record =
+                    Record::new(EgressDecision::QuotaExceeded, Some(target.subject.clone()));
+                record.destination = Some(destination.clone());
+                record.tunnel = Some(target.tunnel);
+                record.quota = Some(QuotaKind::Duration);
+                let _recorded = inner.record(record);
+                return;
+            }
         }
     };
     tokio::select! {
         served = serving => {
             if served.is_err_and(|error| error.is_parse() || error.is_parse_status()) {
-                protocol_denied(ProtocolDenial::NotHttp, target.subject);
+                protocol_denied(ProtocolDenial::NotHttp, target.subject.clone());
             }
         }
         () = watch => {}

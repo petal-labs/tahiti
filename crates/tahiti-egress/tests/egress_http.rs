@@ -12,8 +12,20 @@ use tahiti_egress::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+/// The latest redirect, protocol, or upstream decision; per-request start
+/// and completion records are skipped.
 fn last(fixture: &Fixture) -> EgressAuditEvent {
-    fixture.audit.events().last().cloned().expect("event")
+    fixture
+        .audit
+        .events()
+        .into_iter()
+        .rfind(|event| {
+            !matches!(
+                event.decision(),
+                EgressDecision::RequestStarted | EgressDecision::RequestCompleted
+            )
+        })
+        .expect("event")
 }
 
 /// The proxy records a refused handshake just after the guest sees it fail,

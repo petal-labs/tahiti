@@ -78,6 +78,8 @@ pub enum EgressClientErrorCode {
     Denied,
     /// The request was malformed (400 or 405).
     Rejected,
+    /// A workspace egress budget is spent (429).
+    QuotaExceeded,
     Unavailable,
     InvalidResponse,
     Internal,
@@ -106,6 +108,10 @@ impl EgressClientError {
         Self::new(EgressClientErrorCode::Rejected)
     }
 
+    pub(crate) const fn quota_exceeded() -> Self {
+        Self::new(EgressClientErrorCode::QuotaExceeded)
+    }
+
     pub(crate) const fn unavailable() -> Self {
         Self::new(EgressClientErrorCode::Unavailable)
     }
@@ -130,6 +136,7 @@ impl fmt::Display for EgressClientError {
             EgressClientErrorCode::Unauthenticated => "egress proxy authentication failed",
             EgressClientErrorCode::Denied => "egress was denied",
             EgressClientErrorCode::Rejected => "egress request was rejected",
+            EgressClientErrorCode::QuotaExceeded => "egress budget is exhausted",
             EgressClientErrorCode::Unavailable => "egress proxy is unavailable",
             EgressClientErrorCode::InvalidResponse => "egress proxy response is invalid",
             EgressClientErrorCode::Internal => "egress client operation failed",

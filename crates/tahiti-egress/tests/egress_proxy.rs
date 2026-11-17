@@ -33,8 +33,8 @@ async fn valid_scoped_guest_reaches_an_allowed_destination_and_is_recorded() {
     assert_reaches(&fixture, &identity, tunnel).await;
     assert_eq!(fixture.connector.dialed().len(), 1);
 
+    assert_eq!(fixture.decisions(), [EgressDecision::Allowed]);
     let events = fixture.audit.events();
-    assert_eq!(events.len(), 1);
     let event = &events[0];
     assert_eq!(event.decision(), EgressDecision::Allowed);
     let subject = event.subject().expect("authenticated subject");

@@ -7,6 +7,8 @@ use std::{
 
 use tahiti_guest_channel::EgressGrant;
 
+use crate::QuotaKind;
+
 /// The authenticated owner of an egress request, taken from the manager's
 /// grant for the verified certificate. Nothing in it comes from the guest.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -96,6 +98,68 @@ pub enum EgressDecision {
     RedirectDenied,
     /// Traffic inside the tunnel was not plain HTTP/1.1 to the destination.
     ProtocolDenied,
+    /// A request or tunnel exhausted a workspace budget.
+    QuotaExceeded,
+    /// A request inside a tunnel is about to be forwarded. Recorded first; a
+    /// request that cannot be recorded is not forwarded.
+    RequestStarted,
+    /// A forwarded request finished, with its status and byte counts.
+    RequestCompleted,
+}
+
+/// One request inside a tunnel, redacted: the path carries no query or
+/// fragment and is capped at [`crate::MAX_AUDIT_PATH_BYTES`]. Headers, query
+/// values, and bodies are never recorded.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RequestSummary {
+    pub(crate) sequence: u64,
+    pub(crate) method: String,
+    pub(crate) path: String,
+    pub(crate) status: Option<u16>,
+    pub(crate) bytes_up: u64,
+    pub(crate) bytes_down: u64,
+    pub(crate) duration_ms: u64,
+}
+
+impl RequestSummary {
+    /// The request's position in its tunnel, from 1.
+    #[must_use]
+    pub const fn sequence(&self) -> u64 {
+        self.sequence
+    }
+
+    #[must_use]
+    pub fn method(&self) -> &str {
+        &self.method
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// The upstream status, once a response arrived.
+    #[must_use]
+    pub const fn status(&self) -> Option<u16> {
+        self.status
+    }
+
+    /// Request body bytes sent upstream.
+    #[must_use]
+    pub const fn bytes_up(&self) -> u64 {
+        self.bytes_up
+    }
+
+    /// Response body bytes delivered to the guest.
+    #[must_use]
+    pub const fn bytes_down(&self) -> u64 {
+        self.bytes_down
+    }
+
+    #[must_use]
+    pub const fn duration_ms(&self) -> u64 {
+        self.duration_ms
+    }
 }
 
 /// Why a redirect was withheld from the guest.
@@ -144,6 +208,9 @@ pub struct EgressAuditEvent {
     pub(crate) pinned: Option<SocketAddr>,
     pub(crate) redirect_denial: Option<RedirectDenial>,
     pub(crate) protocol_denial: Option<ProtocolDenial>,
+    pub(crate) tunnel: Option<u64>,
+    pub(crate) request: Option<RequestSummary>,
+    pub(crate) quota: Option<QuotaKind>,
     pub(crate) at_unix_ms: u64,
 }
 
@@ -187,6 +254,25 @@ impl EgressAuditEvent {
     #[must_use]
     pub const fn protocol_denial(&self) -> Option<ProtocolDenial> {
         self.protocol_denial
+    }
+
+    /// The tunnel this record belongs to, shared by its `allowed` decision
+    /// and every request inside it.
+    #[must_use]
+    pub const fn tunnel(&self) -> Option<u64> {
+        self.tunnel
+    }
+
+    /// The request, for request records.
+    #[must_use]
+    pub const fn request(&self) -> Option<&RequestSummary> {
+        self.request.as_ref()
+    }
+
+    /// Which budget was exhausted, for [`EgressDecision::QuotaExceeded`].
+    #[must_use]
+    pub const fn quota(&self) -> Option<QuotaKind> {
+        self.quota
     }
 
     #[must_use]

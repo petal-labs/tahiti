@@ -45,6 +45,17 @@ fi
   fail 'interception is not limited to HTTP/1.1'
 assert_contains "${SRC}/relay.rs" 'pub const MAX_REDIRECTS: usize = 10;'
 assert_contains "${SRC}/relay.rs" '&& !vet_redirect(relay, location.as_bytes()).await'
+# Budgets and request audit (ADR-022).
+[[ -f "${ROOT_DIR}/docs/adr/022-egress-accounting-and-quotas.md" ]] || fail 'missing ADR-022'
+[[ -f "${ROOT_DIR}/crates/tahiti-egress/tests/egress_quota.rs" ]] || fail 'missing quota tests'
+assert_contains "${SRC}/relay.rs" 'if let Err(kind) = relay.inner.ledger.begin_request(&relay.subject, now_ms) {'
+assert_contains "${SRC}/relay.rs" 'if !relay.record(started) {'
+assert_contains "${SRC}/relay.rs" 'Direction::Up,'
+assert_contains "${SRC}/relay.rs" 'Metered::new(body, meter, Direction::Down, Some(guard))'
+assert_contains "${SRC}/relay.rs" 'pub const MAX_AUDIT_PATH_BYTES: usize = 256;'
+if grep -Eq 'path_and_query' <(sed -n '/^fn redact_path/,/^}/p' "${ROOT_DIR}/${SRC}/relay.rs"); then
+  fail 'audit paths can carry query strings'
+fi
 # The proxy resolves names only through its Resolver, and dials only the
 # pinned address through its UpstreamConnector.
 if [[ "$(grep -R -c 'lookup_host' "${ROOT_DIR}/${SRC}" | awk -F: '{sum += $2} END {print sum}')" != 1 ]]; then

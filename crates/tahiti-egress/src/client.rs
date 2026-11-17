@@ -128,6 +128,7 @@ impl EgressClient {
             match status {
                 200 => Ok(tunnel),
                 403 => Err(EgressClientError::denied()),
+                429 => Err(EgressClientError::quota_exceeded()),
                 400 | 405 => Err(EgressClientError::rejected()),
                 500..=599 => Err(EgressClientError::unavailable()),
                 _ => Err(EgressClientError::invalid_response()),

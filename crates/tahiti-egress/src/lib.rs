@@ -12,6 +12,7 @@ mod destination;
 mod error;
 mod policy;
 mod proxy;
+mod quota;
 mod redirect;
 mod relay;
 mod request;
@@ -20,7 +21,7 @@ mod resolver;
 pub use address::is_public;
 pub use audit::{
     EgressAuditError, EgressAuditEvent, EgressAuditSink, EgressDecision, EgressSubject,
-    MemoryEgressAuditSink, ProtocolDenial, RedirectDenial,
+    MemoryEgressAuditSink, ProtocolDenial, RedirectDenial, RequestSummary,
 };
 pub use client::{EgressClient, EgressTunnel};
 pub use destination::{Destination, DestinationHost, InvalidDestination};
@@ -34,7 +35,11 @@ pub use proxy::{
     ConnectFuture, DirectConnector, EgressProxy, LeaseAuthority, MAX_PROXY_CONNECTIONS,
     ProxyOptions, REQUEST_TIMEOUT, UpstreamConnector,
 };
+pub use quota::{
+    EgressLimits, EgressQuotas, InvalidQuota, MAX_QUOTA_WINDOW, MAX_TUNNEL_DURATION,
+    MAX_WORKSPACE_OVERRIDES, QuotaKind,
+};
 pub use redirect::MAX_LOCATION_BYTES;
-pub use relay::MAX_REDIRECTS;
+pub use relay::{MAX_AUDIT_PATH_BYTES, MAX_REDIRECTS};
 pub use request::{MAX_HEAD_BYTES, MAX_HEADERS};
 pub use resolver::{ResolveError, ResolveFuture, Resolver, SystemResolver};

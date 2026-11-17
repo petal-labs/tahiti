@@ -63,6 +63,28 @@ with `SSL_CERT_FILE`). Inside the tunnel:
   `CONNECT`. Otherwise the guest receives a bare 403 instead.
 - At most 10 redirects pass per tunnel.
 
+## Budgets
+
+`ProxyOptions::with_quotas(EgressQuotas)` sets per-workspace limits (ADR-022).
+The defaults per hour are 1,000 requests and 1 GiB of request plus response
+bodies, with 16 concurrent tunnels and tunnels of at most 10 minutes. Override
+them per tenant and workspace:
+
+```rust
+let quotas = EgressQuotas::new(EgressLimits::default())?
+    .with_workspace("tenant-a", "workspace-a", EgressLimits { requests: 100, ..EgressLimits::default() })?;
+let options = ProxyOptions::system()?.with_quotas(quotas);
+```
+
+When a budget is spent:
+
+- a new request or tunnel gets an empty 429;
+- a response that reaches the byte budget is cut at exactly the remaining
+  bytes, and its tunnel closes.
+
+Retries and parallel tunnels count like any other request. Counters live in
+the proxy process, so a restart resets the current window.
+
 ## Running the proxy
 
 ```rust
@@ -104,11 +126,18 @@ sudo deploy/node/install-sandbox-deny.sh --pod-cidr 10.244.3.0/24 \
 | Redirect passes policy | the 3xx | `redirect_allowed` |
 | Redirect fails policy, or more than 10 in the tunnel | bare 403 instead | `redirect_denied`, with the reason |
 | Not TLS, not HTTP/1.1, nested `CONNECT`, upgrade, or wrong `Host` | handshake failure, 405, 403, or closed | `protocol_denied`, with the reason |
+| Request or byte budget spent, or too many tunnels | 429 | `quota_exceeded`, with the budget |
+| Byte budget reached mid-response | truncated, tunnel closed | `quota_exceeded: bytes` |
+| Tunnel reaches its maximum duration | tunnel closed | `quota_exceeded: duration` |
+| Each forwarded request | — | `request_started` first (503 if it can't be stored), then `request_completed` |
 | Record cannot be stored | 503 | none (fail closed) |
 
 Records carry the subject from the grant (tenant, workspace, run, sandbox,
 lease), the requested `host:port`, the resolved and pinned addresses, and the
-time. Identity never comes from
+time. A tunnel id links a tunnel's `allowed` record to every request inside
+it. Request records add the method, the path without its query (at most 256
+bytes), the status, bytes up and down, and the duration. Headers, query
+values, and bodies are never recorded. Identity never comes from
 `Proxy-Authorization`, `X-Tahiti-*`, `X-Forwarded-For`, or any other header.
 
 ## Testing
