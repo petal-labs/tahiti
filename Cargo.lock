@@ -1546,6 +1546,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "tahiti-credentials"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tahiti-auth",
+]
+
+[[package]]
 name = "tahiti-driver"
 version = "0.1.0"
 dependencies = [
