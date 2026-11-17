@@ -17,8 +17,8 @@ use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, Server
 use tahiti_auth::{AuthorizationContext, IdentityBinding};
 use tahiti_egress::{
     AllowRule, ConnectFuture, DestinationPolicy, EgressAuditEvent, EgressAuditSink, EgressClient,
-    EgressDecision, EgressProxy, EgressTunnel, MemoryEgressAuditSink, ProxyOptions, ResolveFuture,
-    Resolver, ResolvingPolicy, UpstreamConnector,
+    EgressDecision, EgressProxy, EgressQuotas, EgressTunnel, MemoryEgressAuditSink, ProxyOptions,
+    ResolveFuture, Resolver, ResolvingPolicy, UpstreamConnector,
 };
 use tahiti_guest_channel::{
     ClockTimeProvider, EgressIdentity, GuestCredentialIssuer, IssueOptions,
@@ -159,7 +159,7 @@ impl Upstream {
                     };
                     let service = service_fn(move |request: Request<Incoming>| {
                         let headers = headers.clone();
-                        async move { Ok::<_, Infallible>(route(&request, &headers)) }
+                        async move { Ok::<_, Infallible>(route(request, &headers).await) }
                     });
                     let _served = hyper::server::conn::http1::Builder::new()
                         .serve_connection(TokioIo::new(tls), service)
@@ -175,8 +175,11 @@ impl Upstream {
     }
 }
 
-fn route(
-    request: &Request<Incoming>,
+/// Routes: `/ok`, `/host` (echoes Host), `/private` (private content),
+/// `/bytes/<n>` (n bytes), `/upload` (echoes the body length), and the
+/// `/redirect/<case>` table.
+async fn route(
+    request: Request<Incoming>,
     headers: &Mutex<Vec<(String, String)>>,
 ) -> Response<Full<Bytes>> {
     *headers.lock().expect("lock") = request
@@ -189,7 +192,18 @@ fn route(
             )
         })
         .collect();
-    let path = request.uri().path();
+    let path = request.uri().path().to_owned();
+    if let Some(count) = path.strip_prefix("/bytes/") {
+        let count: usize = count.parse().expect("byte count");
+        return Response::new(Full::new(Bytes::from(vec![b'x'; count])));
+    }
+    if path == "/upload" {
+        let received = match request.into_body().collect().await {
+            Ok(body) => body.to_bytes().len(),
+            Err(_error) => 0,
+        };
+        return Response::new(Full::new(Bytes::from(received.to_string())));
+    }
     if let Some(case) = path.strip_prefix("/redirect/") {
         let location = REDIRECTS
             .iter()
@@ -202,8 +216,9 @@ fn route(
             .body(Full::new(Bytes::new()))
             .expect("response");
     }
-    let body = match path {
+    let body = match path.as_str() {
         "/ok" => "ok".to_owned(),
+        "/private" => "PRIVATE-CONTENT".to_owned(),
         "/host" => request
             .headers()
             .get("host")
@@ -276,6 +291,19 @@ impl Fixture {
         policy: Arc<dyn DestinationPolicy>,
         audit_override: Option<Arc<dyn EgressAuditSink>>,
     ) -> Self {
+        Self::build_with(policy, audit_override, None).await
+    }
+
+    /// The default policy with explicit egress quotas.
+    pub async fn with_quotas(quotas: EgressQuotas) -> Self {
+        Self::build_with(Arc::new(resolving_policy()), None, Some(quotas)).await
+    }
+
+    pub async fn build_with(
+        policy: Arc<dyn DestinationPolicy>,
+        audit_override: Option<Arc<dyn EgressAuditSink>>,
+        quotas: Option<EgressQuotas>,
+    ) -> Self {
         let clock = FakeClock::new(NOW_MS);
         let manager =
             Arc::new(LeaseManager::open(MemoryStateStore::new(), clock.clone()).expect("manager"));
@@ -294,7 +322,10 @@ impl Fixture {
             manager.clone(),
             policy,
             sink,
-            ProxyOptions::new(connector.clone(), roots),
+            match quotas {
+                Some(quotas) => ProxyOptions::new(connector.clone(), roots).with_quotas(quotas),
+                None => ProxyOptions::new(connector.clone(), roots),
+            },
             clock.clone(),
         )
         .expect("proxy");
@@ -377,11 +408,19 @@ impl Fixture {
         );
     }
 
+    /// Tunnel-level decisions, without the per-request start and completion
+    /// records.
     pub fn decisions(&self) -> Vec<EgressDecision> {
         self.audit
             .events()
             .iter()
             .map(EgressAuditEvent::decision)
+            .filter(|decision| {
+                !matches!(
+                    decision,
+                    EgressDecision::RequestStarted | EgressDecision::RequestCompleted
+                )
+            })
             .collect()
     }
 }
@@ -453,6 +492,14 @@ impl Https {
         let request = Request::get(path)
             .header("host", self.host.clone())
             .body(Full::new(Bytes::new()))
+            .expect("request");
+        self.send(request).await
+    }
+
+    pub async fn post(&mut self, path: &str, body: Vec<u8>) -> Result<Reply, hyper::Error> {
+        let request = Request::post(path)
+            .header("host", self.host.clone())
+            .body(Full::new(Bytes::from(body)))
             .expect("request");
         self.send(request).await
     }
