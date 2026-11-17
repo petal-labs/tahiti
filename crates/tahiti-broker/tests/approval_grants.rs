@@ -9,8 +9,9 @@ use tahiti_broker::{
     ApprovalLedger, ApprovalStateStore, BrokerActionRequest, BrokerActionScope, BrokerAuthorizer,
     BrokerCancellationToken, BrokerConnector, BrokerExecutor, BrokerIdentityScope, BrokerPolicy,
     BrokerRule, ConnectorError, ConnectorInvocation, ConnectorOutput, MemoryApprovalAuditSink,
-    MemoryApprovalStateStore, MemoryBrokerAuditSink, OAuthAccessToken, OAuthTokenError,
-    OAuthTokenLifecycle, OAuthTokenResolver, ResponseProjection,
+    MemoryApprovalStateStore, MemoryBrokerAuditSink, MemoryRevocationAuditSink,
+    MemoryRevocationStateStore, OAuthAccessToken, OAuthTokenError, OAuthTokenLifecycle,
+    OAuthTokenResolver, ResponseProjection, RevocationChecker, RevocationRegistry,
 };
 use tahiti_credentials::{ApprovedCredential, CredentialCatalog, CredentialReference};
 use tahiti_manager::{FakeClock, LeaseManager, LeaseRequest, MemoryStateStore};
@@ -109,6 +110,17 @@ fn input(title: &str, body: &[u8]) -> ApprovalInput {
         .expect("approval input")
 }
 
+fn revocations(clock: &FakeClock) -> Arc<dyn RevocationChecker> {
+    Arc::new(
+        RevocationRegistry::open(
+            MemoryRevocationStateStore::new(),
+            clock.clone(),
+            Arc::new(MemoryRevocationAuditSink::new()),
+        )
+        .expect("revocation registry"),
+    )
+}
+
 struct FakeResolver;
 
 impl OAuthTokenResolver for FakeResolver {
@@ -158,6 +170,7 @@ fn exact_grant_is_consumed_once_audited_and_required_for_execution() {
         MemoryApprovalStateStore::new(),
         fixture.clock.clone(),
         audit.clone(),
+        revocations(&fixture.clock),
     )
     .expect("ledger");
     ledger
@@ -217,6 +230,7 @@ fn canonical_argument_order_matches_but_changed_arguments_body_and_destination_a
         MemoryApprovalStateStore::new(),
         fixture.clock.clone(),
         audit.clone(),
+        revocations(&fixture.clock),
     )
     .expect("ledger");
     ledger
@@ -267,8 +281,13 @@ fn expiry_replay_and_reopen_cannot_restore_a_consumed_use() {
     let store = MemoryApprovalStateStore::new();
     let approval_input = input("Bind approvals", b"body");
     let audit = Arc::new(MemoryApprovalAuditSink::new());
-    let ledger =
-        ApprovalLedger::open(store.clone(), fixture.clock.clone(), audit.clone()).expect("ledger");
+    let ledger = ApprovalLedger::open(
+        store.clone(),
+        fixture.clock.clone(),
+        audit.clone(),
+        revocations(&fixture.clock),
+    )
+    .expect("ledger");
     ledger
         .issue(
             ApprovalGrant::for_action(
@@ -314,7 +333,13 @@ fn expiry_replay_and_reopen_cannot_restore_a_consumed_use() {
         .consume(fixture.action(DESTINATION), second_grant, &approval_input)
         .expect("consume");
     drop(ledger);
-    let reopened = ApprovalLedger::open(store, fixture.clock.clone(), audit).expect("reopen");
+    let reopened = ApprovalLedger::open(
+        store,
+        fixture.clock.clone(),
+        audit,
+        revocations(&fixture.clock),
+    )
+    .expect("reopen");
     let error = reopened
         .consume(fixture.action(DESTINATION), second_grant, &approval_input)
         .expect_err("durable replay denial");
@@ -330,6 +355,7 @@ fn concurrent_double_use_has_exactly_one_winner() {
             MemoryApprovalStateStore::new(),
             fixture.clock.clone(),
             Arc::new(MemoryApprovalAuditSink::new()),
+            revocations(&fixture.clock),
         )
         .expect("ledger"),
     );
@@ -378,6 +404,7 @@ fn concurrent_ledgers_sharing_a_store_have_exactly_one_winner() {
             store.clone(),
             fixture.clock.clone(),
             Arc::new(MemoryApprovalAuditSink::new()),
+            revocations(&fixture.clock),
         )
         .expect("first ledger"),
     );
@@ -398,6 +425,7 @@ fn concurrent_ledgers_sharing_a_store_have_exactly_one_winner() {
             store,
             fixture.clock.clone(),
             Arc::new(MemoryApprovalAuditSink::new()),
+            revocations(&fixture.clock),
         )
         .expect("second ledger"),
     );
@@ -472,6 +500,7 @@ fn persistence_and_audit_uncertainty_fail_closed_without_an_executable_approval(
         store.clone(),
         fixture.clock.clone(),
         Arc::new(MemoryApprovalAuditSink::new()),
+        revocations(&fixture.clock),
     )
     .expect("ledger");
     ledger
@@ -493,9 +522,13 @@ fn persistence_and_audit_uncertainty_fail_closed_without_an_executable_approval(
     assert_eq!(error.code(), ApprovalErrorCode::StoreUnavailable);
 
     store.fail_saves.store(false, Ordering::Release);
-    let audit_failure =
-        ApprovalLedger::open(store.clone(), fixture.clock.clone(), Arc::new(FailingAudit))
-            .expect("reopen");
+    let audit_failure = ApprovalLedger::open(
+        store.clone(),
+        fixture.clock.clone(),
+        Arc::new(FailingAudit),
+        revocations(&fixture.clock),
+    )
+    .expect("reopen");
     let error = audit_failure
         .consume(fixture.action(DESTINATION), GRANT, &approval_input)
         .expect_err("audit failure");
@@ -504,6 +537,7 @@ fn persistence_and_audit_uncertainty_fail_closed_without_an_executable_approval(
         store,
         fixture.clock.clone(),
         Arc::new(MemoryApprovalAuditSink::new()),
+        revocations(&fixture.clock),
     )
     .expect("reopen after audit failure");
     let error = reopened

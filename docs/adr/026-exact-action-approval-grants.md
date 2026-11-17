@@ -92,8 +92,8 @@ cargo test -p tahiti-broker --all-targets --all-features
 
 ## Consequences
 
-Every privileged connector dispatch requires two exact, composable decisions:
-authorization and consumed approval. Changing any bound field requires a new
-grant. Durable state implementations must provide atomic replacement or an
-equivalent transactional conditional decrement; eventual-consistency stores
-are not suitable for grant consumption.
+Every privileged connector dispatch requires exact authorization, consumed
+approval, and the fresh revocation checks defined by ADR-027. Changing any
+bound field requires a new grant. Durable state implementations must provide
+atomic replacement or an equivalent transactional conditional decrement;
+eventual-consistency stores are not suitable for grant consumption.

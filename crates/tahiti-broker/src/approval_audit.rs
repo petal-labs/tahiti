@@ -15,6 +15,7 @@ pub enum ApprovalDenialReason {
     Exhausted,
     Scope,
     Input,
+    Revoked,
 }
 
 #[derive(Clone, Eq, PartialEq)]

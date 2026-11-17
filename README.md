@@ -106,3 +106,6 @@ projection, and retry-safe failure classification are recorded in
 Exact action, destination, normalized argument/body digest, expiry, and use-count
 approval binding is recorded in
 [`docs/adr/026-exact-action-approval-grants.md`](docs/adr/026-exact-action-approval-grants.md).
+Immediate durable connector/grant revocation and explicit fail-closed retry
+semantics are recorded in
+[`docs/adr/027-broker-revocation-and-failure-semantics.md`](docs/adr/027-broker-revocation-and-failure-semantics.md).

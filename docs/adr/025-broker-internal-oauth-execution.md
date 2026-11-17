@@ -77,7 +77,7 @@ was rolled back. The connector receives the cancellation token so a concrete
 adapter can stop cooperative work, but must still report an honest outcome.
 
 Immediate connector/grant revocation, restart-persistent revocation state, and
-outage retry coordination are intentionally deferred to issue #30.
+outage retry coordination are defined by ADR-027.
 
 ## Evidence
 

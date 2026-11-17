@@ -1,5 +1,7 @@
 use std::{error::Error, fmt};
 
+use crate::BrokerRetrySafety;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BrokerErrorCode {
     InvalidRequest,
@@ -49,6 +51,18 @@ impl BrokerError {
     #[must_use]
     pub const fn code(&self) -> BrokerErrorCode {
         self.code
+    }
+
+    #[must_use]
+    pub const fn retry_safety(&self) -> BrokerRetrySafety {
+        match self.code {
+            BrokerErrorCode::AuditUnavailable | BrokerErrorCode::Internal => {
+                BrokerRetrySafety::Safe
+            }
+            BrokerErrorCode::InvalidRequest
+            | BrokerErrorCode::Denied
+            | BrokerErrorCode::Configuration => BrokerRetrySafety::Never,
+        }
     }
 }
 

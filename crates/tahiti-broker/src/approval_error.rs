@@ -1,11 +1,14 @@
 use std::{error::Error, fmt};
 
+use crate::BrokerRetrySafety;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ApprovalErrorCode {
     InvalidInput,
     Denied,
     AuditUnavailable,
     StoreUnavailable,
+    RevocationUnavailable,
     ClockUnavailable,
     Configuration,
 }
@@ -46,6 +49,13 @@ impl ApprovalError {
         )
     }
 
+    pub(crate) const fn revocation_unavailable() -> Self {
+        Self::new(
+            ApprovalErrorCode::RevocationUnavailable,
+            "approval revocation state is unavailable",
+        )
+    }
+
     pub(crate) const fn configuration() -> Self {
         Self::new(
             ApprovalErrorCode::Configuration,
@@ -60,6 +70,19 @@ impl ApprovalError {
     #[must_use]
     pub const fn code(&self) -> ApprovalErrorCode {
         self.code
+    }
+
+    #[must_use]
+    pub const fn retry_safety(&self) -> BrokerRetrySafety {
+        match self.code {
+            ApprovalErrorCode::AuditUnavailable
+            | ApprovalErrorCode::StoreUnavailable
+            | ApprovalErrorCode::RevocationUnavailable
+            | ApprovalErrorCode::ClockUnavailable => BrokerRetrySafety::Safe,
+            ApprovalErrorCode::InvalidInput
+            | ApprovalErrorCode::Denied
+            | ApprovalErrorCode::Configuration => BrokerRetrySafety::Never,
+        }
     }
 }
 

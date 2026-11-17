@@ -6,13 +6,13 @@ use tahiti_manager::{Clock, LeaseManager, ManagerErrorCode, StateStore};
 
 use crate::{
     AuthorizedBrokerAction, BrokerActionRequest, BrokerAuditEvent, BrokerAuditSink,
-    BrokerDenialReason, BrokerError, BrokerPolicy, BrokerSubject,
+    BrokerDenialReason, BrokerError, BrokerPolicy, BrokerPolicyEvaluator, BrokerSubject,
 };
 
 pub struct BrokerAuthorizer<S, C> {
     manager: Arc<LeaseManager<S, C>>,
     credentials: CredentialCatalog,
-    policy: BrokerPolicy,
+    policy: Arc<dyn BrokerPolicyEvaluator>,
     audit: Arc<dyn BrokerAuditSink>,
 }
 
@@ -22,6 +22,21 @@ impl<S, C> BrokerAuthorizer<S, C> {
         manager: LeaseManager<S, C>,
         credentials: CredentialCatalog,
         policy: BrokerPolicy,
+        audit: Arc<dyn BrokerAuditSink>,
+    ) -> Self {
+        Self {
+            manager: Arc::new(manager),
+            credentials,
+            policy: Arc::new(policy),
+            audit,
+        }
+    }
+
+    #[must_use]
+    pub fn new_with_policy_evaluator(
+        manager: LeaseManager<S, C>,
+        credentials: CredentialCatalog,
+        policy: Arc<dyn BrokerPolicyEvaluator>,
         audit: Arc<dyn BrokerAuditSink>,
     ) -> Self {
         Self {
@@ -87,8 +102,10 @@ impl<S: StateStore, C: Clock> BrokerAuthorizer<S, C> {
         if let Err(reason) = self.credential_scope(authorization, request) {
             return self.deny(subject, request, reason, now);
         }
-        if !self.policy.allows(authorization, &subject, request) {
-            return self.deny(subject, request, BrokerDenialReason::Scope, now);
+        match self.policy.allows(authorization, &subject, request) {
+            Ok(true) => {}
+            Ok(false) => return self.deny(subject, request, BrokerDenialReason::Scope, now),
+            Err(_error) => return self.policy_unavailable(subject, request, now),
         }
         self.audit
             .record(&BrokerAuditEvent::allowed(subject.clone(), request, now))
@@ -142,6 +159,23 @@ impl<S: StateStore, C: Clock> BrokerAuthorizer<S, C> {
             .record(&BrokerAuditEvent::denied(reason, subject, request, now))
             .map_err(|_error| BrokerError::audit_unavailable())?;
         Err(BrokerError::denied())
+    }
+
+    fn policy_unavailable(
+        &self,
+        subject: BrokerSubject,
+        request: &BrokerActionRequest,
+        now: u64,
+    ) -> Result<AuthorizedBrokerAction, BrokerError> {
+        self.audit
+            .record(&BrokerAuditEvent::denied(
+                BrokerDenialReason::PolicyUnavailable,
+                subject,
+                request,
+                now,
+            ))
+            .map_err(|_error| BrokerError::audit_unavailable())?;
+        Err(BrokerError::internal())
     }
 }
 

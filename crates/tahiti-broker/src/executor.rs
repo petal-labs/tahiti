@@ -6,7 +6,7 @@ use crate::{
     ApprovedBrokerAction, AuthorizedBrokerAction, BrokerCancellationToken, BrokerConnector,
     BrokerExecutionError, BrokerExecutionErrorCode, BrokerRetrySafety, BrokerToolResult,
     ConnectorErrorCode, ConnectorInvocation, MAX_OAUTH_TOKEN_LIFETIME_MS, OAuthTokenErrorCode,
-    OAuthTokenResolver, ResponseProjection,
+    OAuthTokenResolver, ResponseProjection, RevocationChecker, RevocationErrorCode,
 };
 
 pub struct BrokerExecutor<R, C, K> {
@@ -62,8 +62,9 @@ where
         approval: ApprovedBrokerAction,
         cancellation: &BrokerCancellationToken,
     ) -> Result<BrokerToolResult, BrokerExecutionError> {
-        let action = approval.into_action();
+        let (action, grant_id, revocations) = approval.into_parts();
         require_not_cancelled(cancellation)?;
+        check_revocation(revocations.as_ref(), &grant_id, action.scope().connector())?;
         let now = self
             .clock
             .now_unix_ms()
@@ -82,6 +83,7 @@ where
             .map_err(map_token_error)?;
         validate_token_lifetime(&token, now, action.lease_expires_at_unix_ms())?;
         require_not_cancelled(cancellation)?;
+        check_revocation(revocations.as_ref(), &grant_id, action.scope().connector())?;
         let invocation = ConnectorInvocation::new(
             action.scope().action(),
             action.scope().resource(),
@@ -93,6 +95,27 @@ where
             .map_err(map_connector_error)?;
         self.projection.project(&output, &token)
     }
+}
+
+fn check_revocation(
+    revocations: &dyn RevocationChecker,
+    grant_id: &str,
+    connector: &str,
+) -> Result<(), BrokerExecutionError> {
+    revocations
+        .check(grant_id, connector)
+        .map_err(|error| match error.code() {
+            RevocationErrorCode::Revoked => BrokerExecutionError::new(
+                BrokerExecutionErrorCode::Revoked,
+                BrokerRetrySafety::Never,
+                "broker authority is revoked",
+            ),
+            _ => BrokerExecutionError::new(
+                BrokerExecutionErrorCode::RevocationUnavailable,
+                BrokerRetrySafety::Safe,
+                "broker revocation state is unavailable",
+            ),
+        })
 }
 
 fn valid_connector_name(value: &str) -> bool {
