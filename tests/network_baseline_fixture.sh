@@ -29,6 +29,12 @@ cleanup() {
   nft delete table bridge tahiti_sandbox_deny 2>/dev/null || true
   nft delete table ip tahiti_fixture_nat 2>/dev/null || true
   ip netns delete "${NS}" 2>/dev/null || true
+  if [[ -n "${HOST_ACCEPTS:-}" ]]; then
+    for direction in -i -o; do
+      iptables -D FORWARD "${direction}" "${HOST_IF}" -j ACCEPT 2>/dev/null || true
+      ip6tables -D FORWARD "${direction}" "${HOST_IF}" -j ACCEPT 2>/dev/null || true
+    done
+  fi
   ip link delete tahiti-meta 2>/dev/null || true
   ip netns delete tahiti-pod-a 2>/dev/null || true
   ip netns delete tahiti-pod-b 2>/dev/null || true
@@ -64,6 +70,17 @@ table ip tahiti_fixture_nat {
   }
 }
 EOF
+
+# Like a CNI, admit the fixture's forwarded traffic past host firewalls that
+# default to dropping it (Docker sets the iptables FORWARD policy to DROP).
+# These accepts stay in place under the ruleset: its drops are final anyway.
+if command -v iptables >/dev/null 2>&1; then
+  iptables -I FORWARD 1 -i "${HOST_IF}" -j ACCEPT
+  iptables -I FORWARD 1 -o "${HOST_IF}" -j ACCEPT
+  ip6tables -I FORWARD 1 -i "${HOST_IF}" -j ACCEPT
+  ip6tables -I FORWARD 1 -o "${HOST_IF}" -j ACCEPT
+  HOST_ACCEPTS=1
+fi
 
 # Node-local services: DNS on both families, a TCP service, and metadata.
 ip link add tahiti-meta type dummy
