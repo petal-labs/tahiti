@@ -16,6 +16,49 @@ pub(crate) const OWNER_LABEL: &str = "tahiti.dev/owner";
 pub(crate) const SPEC_LABEL: &str = "tahiti.dev/spec";
 pub(crate) const LEASE_LABEL: &str = "tahiti.dev/lease";
 
+/// Namespace baseline that denies all ingress and egress for every
+/// Tahiti-managed pod. It is never relaxed by the driver.
+pub(crate) const ISOLATION_POLICY_NAME: &str = "tahiti-sandbox-isolation";
+const MANAGED_BY_LABEL: &str = "app.kubernetes.io/managed-by";
+
+pub(crate) fn render_isolation_policy() -> Value {
+    json!({
+        "apiVersion": "networking.k8s.io/v1",
+        "kind": "NetworkPolicy",
+        "metadata": {
+            "name": ISOLATION_POLICY_NAME,
+            "labels": {MANAGED_BY_LABEL: "tahiti"},
+        },
+        "spec": {
+            "podSelector": {"matchLabels": {MANAGED_BY_LABEL: "tahiti"}},
+            "policyTypes": ["Ingress", "Egress"],
+        }
+    })
+}
+
+/// True only for a policy that still selects every Tahiti pod and allows no
+/// traffic in either direction. Any added rule, narrowed selector, or dropped
+/// policy type counts as weakened.
+pub(crate) fn is_isolating(policy: &Value) -> bool {
+    let spec = &policy["spec"];
+    let no_rules = |field: &str| {
+        spec.get(field)
+            .is_none_or(|rules| rules.as_array().is_some_and(Vec::is_empty))
+    };
+    let mut types: Vec<&str> = spec["policyTypes"]
+        .as_array()
+        .map_or_else(Vec::new, |types| {
+            types.iter().filter_map(Value::as_str).collect()
+        });
+    types.sort_unstable();
+    policy["apiVersion"] == "networking.k8s.io/v1"
+        && policy["kind"] == "NetworkPolicy"
+        && spec["podSelector"] == json!({"matchLabels": {MANAGED_BY_LABEL: "tahiti"}})
+        && types == ["Egress", "Ingress"]
+        && no_rules("ingress")
+        && no_rules("egress")
+}
+
 pub(crate) fn render_sandbox(
     authorization: &AuthorizationContext,
     spec: &SandboxSpec,
@@ -188,7 +231,7 @@ fn labels(
     lease_id: Option<&str>,
 ) -> Value {
     let mut labels = json!({
-        "app.kubernetes.io/managed-by": "tahiti",
+        MANAGED_BY_LABEL: "tahiti",
         TENANT_LABEL: label_value(authorization.tenant()),
         WORKSPACE_LABEL: label_value(authorization.workspace()),
         RUN_LABEL: label_value(authorization.run()),

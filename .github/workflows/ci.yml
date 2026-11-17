@@ -330,6 +330,33 @@ jobs:
       - name: Run lifecycle and security-negative gate
         run: ./scripts/verify-phase1-gate.sh
 
+  phase-2-exit-gate:
+    name: Phase 2 exit gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Restore locked Cargo downloads
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+          key: ${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - name: Verify gate artifact contract
+        run: ./tests/phase2_exit_gate_contract.sh
+      - name: Mount a 2 MiB filesystem for the disk-quota probe
+        run: |
+          sudo mkdir -p /mnt/tahiti-quota
+          sudo mount -t tmpfs -o size=2m,mode=1777 tmpfs /mnt/tahiti-quota
+      - name: Run exec, file, isolation, and security-negative gate
+        env:
+          TAHITI_QUOTA_DIR: /mnt/tahiti-quota
+        run: ./scripts/verify-phase2-gate.sh
+
   threat-probes:
     name: Threat probes (container-vm)
     runs-on: ubuntu-24.04

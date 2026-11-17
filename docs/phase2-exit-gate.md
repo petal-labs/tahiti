@@ -1,0 +1,94 @@
+# Phase 2 exit gate
+
+Phase 2 is complete only when the deterministic gate below passes. It runs the
+guest helper in-process on Linux over real mutual TLS, so it is reproducible
+without a cluster. Live conformance in the accepted Kata runtime is tracked in
+#79 (see [Outstanding live evidence](#outstanding-live-evidence)).
+
+## Reproduction
+
+The gate requires Linux and a small filesystem for the disk-quota probe:
+
+```sh
+sudo mkdir -p /mnt/tahiti-quota
+sudo mount -t tmpfs -o size=2m,mode=1777 tmpfs /mnt/tahiti-quota
+./tests/phase2_exit_gate_contract.sh
+TAHITI_QUOTA_DIR=/mnt/tahiti-quota ./scripts/verify-phase2-gate.sh
+```
+
+The dedicated `Phase 2 exit gate` CI job runs the same commands. The script
+runs each selected test with `--exact` and fails unless it reports exactly one
+passing test. A renamed test, a test skipped on the platform, or a missing
+quota filesystem therefore fails the gate instead of passing it silently. Run
+as a non-root user: root bypasses the process budget.
+
+## Dependency evidence
+
+| Capability | Closed issue | Merged implementation |
+| --- | --- | --- |
+| Authenticated, lease-bound guest channel | [#14](https://github.com/petal-labs/tahiti/issues/14) | [PR #72](https://github.com/petal-labs/tahiti/pull/72) |
+| Exec by argv, no implicit shell | [#15](https://github.com/petal-labs/tahiti/issues/15) | [PR #73](https://github.com/petal-labs/tahiti/pull/73) |
+| Process-tree cancellation and budgets | [#16](https://github.com/petal-labs/tahiti/issues/16) | [PR #74](https://github.com/petal-labs/tahiti/pull/74) |
+| Confined workspace reads and listings | [#17](https://github.com/petal-labs/tahiti/issues/17) | [PR #75](https://github.com/petal-labs/tahiti/pull/75) |
+| Atomic workspace writes | [#18](https://github.com/petal-labs/tahiti/issues/18) | [PR #76](https://github.com/petal-labs/tahiti/pull/76) |
+
+## Exact gate tests
+
+`phase_two_gate_runs_commands_and_confined_file_operations` drives one
+lease-bound guest end to end with a single manager credential. It:
+
+- health-checks the guest;
+- creates a directory and writes a checksummed file;
+- runs a command that reads that file and writes another;
+- reads the result back and lists the directory;
+- passes shell metacharacters as a literal argument;
+- cancels a long-running command;
+- is refused a path escape.
+
+The gate also runs the identity, exec, and file acceptance tests of each
+dependency.
+
+The required security-negative evidence, by gate failure condition:
+
+| Failure condition | Gate tests |
+| --- | --- |
+| Shell injection | `shell_injection_string_is_a_literal_argument`, `unauthorized_cwd_is_rejected`, `guest_rejects_unauthorized_exec_independently_of_manager` |
+| Process escape | `detached_descendants_cannot_escape_the_command`, `children_cannot_outlive_a_command_that_exits`, `cancellation_stops_the_process_tree_with_a_stable_result`, `lease_end_cancels_a_running_command` |
+| Path escape | `traversal_and_absolute_paths_are_rejected`, `symlinks_cannot_escape_the_workspace`, `hardlinks_cannot_expose_outside_files`, `toctou_swaps_cannot_escape_the_workspace`, `writes_and_directories_cannot_escape_the_workspace`, `toctou_swaps_cannot_redirect_writes_outside_the_workspace`, `guest_rejects_unsafe_file_requests_independently_of_manager`, `guest_commits_only_complete_checksummed_writes` |
+| Quota bypass | `fork_storm_remains_within_the_process_budget`, `oversized_output_is_bounded_deterministically`, `file_size_budget_is_enforced`, `disk_quota_exhaustion_fails_safely_and_leaves_targets_intact` |
+| External egress | `isolation_policy_denies_all_traffic_for_every_sandbox_pod`, `sandboxes_are_created_only_after_isolation_is_in_place`, `weakened_or_missing_isolation_blocks_create_and_ready`, `vetted_template_is_hardened_owned_and_pinned_to_kata` |
+| Credential exposure | `guest_bundle_contains_no_control_plane_credential`, `guest_refuses_to_start_privileged_or_with_ambient_credentials`, `bundle_file_must_be_owner_only`, `guest_binary_refuses_ambient_credentials_and_bad_arguments`, `environment_is_cleared_for_commands`, `file_audit_sink_is_owner_only_and_redacted`, `write_errors_do_not_disclose_paths` |
+
+Channel identity is covered by `manager_credential_for_other_sandbox_is_denied`,
+`stale_certificate_is_denied_and_rotation_restores_channel`,
+`mismatched_lease_is_denied`, and `unauthenticated_caller_is_denied`.
+
+## Network isolation
+
+Before creating any sandbox, the Kubernetes driver ensures one namespace
+NetworkPolicy, `tahiti-sandbox-isolation`. It selects every pod labeled
+`app.kubernetes.io/managed-by: tahiti` and declares both `Ingress` and `Egress`
+with no rules, so all traffic is denied in both directions (ADR-017).
+
+An existing policy is verified, never repaired. If the policy is missing,
+weakened, or unreadable, sandbox creation fails, and status never reports a
+sandbox at all. The driver needs `create` and `get` on `networkpolicies`.
+
+NetworkPolicy is additive, and only the cluster's CNI enforces it. The
+namespace must therefore be dedicated to Tahiti, with no other policy that
+selects its pods. Proving enforcement against UDP, DNS, IPv6, metadata, and
+direct-IP bypasses is #20. The manager-to-guest ingress rule arrives with guest
+delivery in #79.
+
+The pod contract also keeps credentials out of the sandbox: no service-account
+token, no service links, no host namespaces, and no secret or host-path volumes.
+
+## Outstanding live evidence
+
+The helper has not yet been delivered into a sandbox pod: there is no guest
+image and no bundle delivery yet. #79 adds both, plus an opt-in live suite that
+runs the exec and file conformance tests and in-guest egress probes on Kata
+and records a redacted report under `runtime/evidence/`. Until then, the
+evidence for "exec and file conformance suites pass in the accepted runtime"
+is the deterministic Linux suite above, together with the Kata provisioning
+evidence of `docs/runtime-feasibility.md`.
