@@ -36,6 +36,8 @@ cargo deny --offline --locked --all-features check advisories bans licenses sour
 ./tests/repository_policy_contract.sh
 ./tests/phase1_exit_gate_contract.sh
 ./scripts/verify-phase1-gate.sh
+./tests/phase2_exit_gate_contract.sh
+TAHITI_QUOTA_DIR=<small tmpfs> ./scripts/verify-phase2-gate.sh  # Linux only
 ./scripts/test-security-gates.sh unsafe
 ./scripts/test-security-gates.sh dependency
 cargo test -p tahiti-protocol --test protocol_contract
@@ -70,3 +72,5 @@ Runtime conformance and the fail-closed Kata default are documented in
 [`docs/adr/005-runtime-selection.md`](docs/adr/005-runtime-selection.md).
 The reproducible lifecycle and security-negative Phase 1 exit evidence is in
 [`docs/phase1-exit-gate.md`](docs/phase1-exit-gate.md).
+The Phase 2 exec, file, and isolation exit evidence is in
+[`docs/phase2-exit-gate.md`](docs/phase2-exit-gate.md).
