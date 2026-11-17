@@ -56,7 +56,8 @@ refused request must never fall back to a direct network path.
    before any upstream connection. A failed record refuses the request
    with 503.
 6. **Tunnel.** An allowed tunnel is re-checked every 100 ms and closed when
-   its grant is revoked or expires, or its lease ends.
+   its grant is revoked or expires, or its lease ends. Since ADR-021 a tunnel
+   carries intercepted HTTP/1.1, never opaque bytes.
 
 Refusals carry no detail: 403 for identity and policy, 400 or 405 for
 malformed requests.

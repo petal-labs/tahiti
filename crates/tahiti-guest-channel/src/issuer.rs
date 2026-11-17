@@ -166,12 +166,19 @@ impl<C: Clock> GuestCredentialIssuer<C> {
                 now_seconds,
                 not_after_seconds,
             )?;
-            guest.set_egress(certificate.pem(), key.serialize_pem());
+            let interception =
+                crate::egress::InterceptionAuthority::generate(now_seconds, not_after_seconds)?;
+            guest.set_egress(
+                certificate.pem(),
+                key.serialize_pem(),
+                interception.certificate_pem.clone(),
+            );
             Some(EgressGrant {
                 name,
                 authorization: authorization.clone(),
                 target: target.clone(),
                 not_after_unix_seconds: not_after_seconds,
+                interception: std::sync::Arc::new(interception),
             })
         } else {
             None

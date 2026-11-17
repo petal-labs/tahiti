@@ -4,11 +4,12 @@ use std::{
     future::Future,
     net::{IpAddr, SocketAddr},
     pin::Pin,
-    sync::{Arc, RwLock},
+    sync::{Arc, RwLock, atomic::AtomicUsize},
     time::Duration,
 };
 
-use rustls::{RootCertStore, ServerConfig, server::WebPkiClientVerifier};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use rustls::{ClientConfig, RootCertStore, ServerConfig, server::WebPkiClientVerifier};
 use rustls_pki_types::{CertificateDer, ServerName};
 use tahiti_auth::AuthorizationContext;
 use tahiti_guest_channel::{ClockTimeProvider, EgressGrant, GuestBinding, ProxyIdentity};
@@ -18,11 +19,13 @@ use tokio::{
     net::{TcpListener, TcpStream},
     sync::Semaphore,
 };
-use tokio_rustls::{TlsAcceptor, server::TlsStream};
+use tokio_rustls::{TlsAcceptor, TlsConnector, server::TlsStream};
 
 use crate::{
-    DenyReason, DestinationPolicy, EgressAuditEvent, EgressAuditSink, EgressDecision, EgressError,
-    EgressSubject, PolicyDecision, PolicyVerdict,
+    DenyReason, DestinationHost, DestinationPolicy, EgressAuditEvent, EgressAuditSink,
+    EgressDecision, EgressError, EgressSubject, PolicyDecision, PolicyVerdict, ProtocolDenial,
+    RedirectDenial,
+    relay::Relay,
     request::{HeadError, read_head},
 };
 
@@ -47,6 +50,7 @@ const BAD_GATEWAY: &[u8] =
 const UNAVAILABLE: &[u8] =
     b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 const ESTABLISHED: &[u8] = b"HTTP/1.1 200 Connection Established\r\n\r\n";
+const HTTP_1_1: &[u8] = b"http/1.1";
 
 type GuestStream = BufReader<TlsStream<TcpStream>>;
 
@@ -68,15 +72,57 @@ pub struct EgressProxy {
     inner: Arc<Inner>,
 }
 
-struct Inner {
+pub(crate) struct Inner {
     config: RwLock<Arc<ServerConfig>>,
     authority: CertificateDer<'static>,
     grants: RwLock<HashMap<String, EgressGrant>>,
     leases: Arc<dyn LeaseAuthority>,
-    policy: Arc<dyn DestinationPolicy>,
+    pub(crate) policy: Arc<dyn DestinationPolicy>,
     audit: Arc<dyn EgressAuditSink>,
     upstream: Arc<dyn UpstreamConnector>,
+    upstream_tls: Arc<ClientConfig>,
     clock: Arc<dyn Clock>,
+}
+
+/// How the proxy reaches allowlisted destinations.
+#[derive(Clone)]
+pub struct ProxyOptions {
+    upstream: Arc<dyn UpstreamConnector>,
+    upstream_roots: Arc<RootCertStore>,
+}
+
+impl ProxyOptions {
+    /// Connects directly to pinned addresses and verifies destinations
+    /// against the proxy host's trust store.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidConfiguration` when the host trust store has no usable
+    /// root. There is no fallback to unverified connections.
+    pub fn system() -> Result<Self, EgressError> {
+        let mut roots = RootCertStore::empty();
+        let (added, _ignored) =
+            roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+        if added == 0 {
+            return Err(EgressError::invalid_configuration());
+        }
+        Ok(Self::new(Arc::new(DirectConnector), roots))
+    }
+
+    /// A custom connector and explicit destination roots.
+    #[must_use]
+    pub fn new(upstream: Arc<dyn UpstreamConnector>, upstream_roots: RootCertStore) -> Self {
+        Self {
+            upstream,
+            upstream_roots: Arc::new(upstream_roots),
+        }
+    }
+}
+
+impl fmt::Debug for ProxyOptions {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("ProxyOptions")
+    }
 }
 
 pub type ConnectFuture<'a> = Pin<Box<dyn Future<Output = std::io::Result<TcpStream>> + Send + 'a>>;
@@ -97,12 +143,14 @@ impl UpstreamConnector for DirectConnector {
 }
 
 impl EgressProxy {
-    /// Creates a proxy serving `identity` and trusting only its authority for
-    /// guest certificates.
+    /// Creates a proxy serving `identity`, trusting only its authority for
+    /// guest certificates, and verifying destinations against the host trust
+    /// store ([`ProxyOptions::system`]).
     ///
     /// # Errors
     ///
-    /// Returns `InvalidIdentity` for unusable or expired proxy material.
+    /// Returns `InvalidIdentity` for unusable or expired proxy material and
+    /// `InvalidConfiguration` without host roots.
     pub fn new(
         identity: &ProxyIdentity,
         leases: Arc<dyn LeaseAuthority>,
@@ -110,32 +158,34 @@ impl EgressProxy {
         audit: Arc<dyn EgressAuditSink>,
         clock: impl Clock + 'static,
     ) -> Result<Self, EgressError> {
-        Self::with_upstream(
+        Self::with_options(
             identity,
             leases,
             policy,
             audit,
-            Arc::new(DirectConnector),
+            ProxyOptions::system()?,
             clock,
         )
     }
 
-    /// Like [`EgressProxy::new`], with a custom upstream connector. The
+    /// Like [`EgressProxy::new`], with explicit [`ProxyOptions`]. The
     /// connector receives only addresses the policy pinned.
     ///
     /// # Errors
     ///
-    /// The errors of [`EgressProxy::new`].
-    pub fn with_upstream(
+    /// Returns `InvalidIdentity` for unusable or expired proxy material.
+    pub fn with_options(
         identity: &ProxyIdentity,
         leases: Arc<dyn LeaseAuthority>,
         policy: Arc<dyn DestinationPolicy>,
         audit: Arc<dyn EgressAuditSink>,
-        upstream: Arc<dyn UpstreamConnector>,
+        options: ProxyOptions,
         clock: impl Clock + 'static,
     ) -> Result<Self, EgressError> {
         let clock: Arc<dyn Clock> = Arc::new(clock);
         let config = server_config(identity, &clock)?;
+        let upstream_tls = upstream_config(&options.upstream_roots, &clock)?;
+        let upstream = options.upstream;
         Ok(Self {
             inner: Arc::new(Inner {
                 config: RwLock::new(config),
@@ -145,6 +195,7 @@ impl EgressProxy {
                 policy,
                 audit,
                 upstream,
+                upstream_tls,
                 clock,
             }),
         })
@@ -277,7 +328,7 @@ impl Inner {
             && self.leases.is_active(grant.authorization(), grant.target())
     }
 
-    fn record(&self, record: Record) -> bool {
+    pub(crate) fn record(&self, record: Record) -> bool {
         let Some(at_unix_ms) = self.now_ms() else {
             return false;
         };
@@ -288,6 +339,8 @@ impl Inner {
                 destination: record.destination,
                 resolved: record.resolved,
                 pinned: record.pinned,
+                redirect_denial: record.redirect_denial,
+                protocol_denial: record.protocol_denial,
                 at_unix_ms,
             })
             .is_ok()
@@ -295,22 +348,26 @@ impl Inner {
 }
 
 /// One decision to audit, before the timestamp is added.
-struct Record {
-    decision: EgressDecision,
-    subject: Option<EgressSubject>,
-    destination: Option<String>,
-    resolved: Vec<IpAddr>,
-    pinned: Option<SocketAddr>,
+pub(crate) struct Record {
+    pub(crate) decision: EgressDecision,
+    pub(crate) subject: Option<EgressSubject>,
+    pub(crate) destination: Option<String>,
+    pub(crate) resolved: Vec<IpAddr>,
+    pub(crate) pinned: Option<SocketAddr>,
+    pub(crate) redirect_denial: Option<RedirectDenial>,
+    pub(crate) protocol_denial: Option<ProtocolDenial>,
 }
 
 impl Record {
-    const fn new(decision: EgressDecision, subject: Option<EgressSubject>) -> Self {
+    pub(crate) const fn new(decision: EgressDecision, subject: Option<EgressSubject>) -> Self {
         Self {
             decision,
             subject,
             destination: None,
             resolved: Vec::new(),
             pinned: None,
+            redirect_denial: None,
+            protocol_denial: None,
         }
     }
 }
@@ -349,7 +406,7 @@ fn server_config(
     Ok(Arc::new(config))
 }
 
-async fn handle(inner: &Inner, stream: TcpStream) -> Option<()> {
+async fn handle(inner: &Arc<Inner>, stream: TcpStream) -> Option<()> {
     let (mut guest, grant, head) = tokio::time::timeout(REQUEST_TIMEOUT, async {
         let config = Arc::clone(&*inner.config.read().ok()?);
         let tls = TlsAcceptor::from(config).accept(stream).await.ok()?;
@@ -421,12 +478,17 @@ async fn handle(inner: &Inner, stream: TcpStream) -> Option<()> {
                 PolicyVerdict::deny(DenyReason::ResolutionFailed, Vec::new())
             });
     let decision = verdict.decision();
-    let mut record = Record::new(EgressDecision::Allowed, Some(subject));
+    let mut record = Record::new(EgressDecision::Allowed, Some(subject.clone()));
     record.destination = Some(destination.to_string());
     record.resolved = verdict.into_resolved();
-    let address = match decision {
-        PolicyDecision::Allow(address) => address,
-        PolicyDecision::Deny(reason) => {
+    let address = match (decision, destination.host()) {
+        (PolicyDecision::Allow(address), DestinationHost::Name(_)) => address,
+        // Interception needs a name to present to the guest.
+        (PolicyDecision::Allow(_), DestinationHost::Ip(_)) => {
+            record.decision = EgressDecision::DeniedIpLiteral;
+            return refuse(inner, &mut guest, record).await;
+        }
+        (PolicyDecision::Deny(reason), _) => {
             record.decision = match reason {
                 DenyReason::NotAllowed => EgressDecision::DeniedByPolicy,
                 DenyReason::IpLiteral => EgressDecision::DeniedIpLiteral,
@@ -441,23 +503,85 @@ async fn handle(inner: &Inner, stream: TcpStream) -> Option<()> {
         return reply_and_close(&mut guest, UNAVAILABLE).await;
     }
 
-    tunnel(inner, &mut guest, &grant, address).await
+    let DestinationHost::Name(name) = destination.host() else {
+        return None;
+    };
+    let target = Target {
+        subject,
+        name: name.clone(),
+        port: destination.port(),
+        address,
+    };
+    intercept(inner, &mut guest, &grant, target).await
 }
 
-/// Connects upstream and relays bytes while the grant and lease stay valid.
-async fn tunnel(
-    inner: &Inner,
+/// An approved destination for one tunnel.
+struct Target {
+    subject: EgressSubject,
+    name: String,
+    port: u16,
+    address: SocketAddr,
+}
+
+/// Opens verified TLS to the pinned address, terminates the guest's TLS with
+/// a leaf minted for the destination, and relays HTTP/1.1 between them while
+/// the grant and lease stay valid. No opaque byte tunnel ever exists.
+async fn intercept(
+    inner: &Arc<Inner>,
     guest: &mut GuestStream,
     grant: &EgressGrant,
-    address: SocketAddr,
+    target: Target,
 ) -> Option<()> {
-    let Ok(Ok(mut upstream)) =
-        tokio::time::timeout(REQUEST_TIMEOUT, inner.upstream.connect(address)).await
-    else {
+    let destination = format!("{}:{}", target.name, target.port);
+    let Some(upstream) = connect_upstream(inner, &target).await else {
+        let mut record = Record::new(EgressDecision::UpstreamFailed, Some(target.subject));
+        record.destination = Some(destination);
+        let _recorded = inner.record(record);
         return reply_and_close(guest, BAD_GATEWAY).await;
     };
     guest.write_all(ESTABLISHED).await.ok()?;
     guest.flush().await.ok()?;
+
+    let protocol_denied = |denial: ProtocolDenial, subject: EgressSubject| {
+        let mut record = Record::new(EgressDecision::ProtocolDenied, Some(subject));
+        record.destination = Some(destination.clone());
+        record.protocol_denial = Some(denial);
+        let _recorded = inner.record(record);
+    };
+    let leaf = inner
+        .now_seconds()
+        .ok()
+        .and_then(|now| grant.mint_interception_leaf(&target.name, now).ok())?;
+    let config = interception_config(leaf, &inner.clock)?;
+    let Ok(Ok(guest_tls)) = tokio::time::timeout(
+        REQUEST_TIMEOUT,
+        TlsAcceptor::from(config).accept(&mut *guest),
+    )
+    .await
+    else {
+        protocol_denied(ProtocolDenial::TlsHandshake, target.subject);
+        return None;
+    };
+
+    let (sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(upstream))
+        .await
+        .ok()?;
+    let upstream_connection = tokio::spawn(connection);
+    let relay = Arc::new(Relay {
+        inner: Arc::clone(inner),
+        subject: target.subject.clone(),
+        name: target.name,
+        port: target.port,
+        upstream: tokio::sync::Mutex::new(sender),
+        redirects: AtomicUsize::new(0),
+    });
+    let service = hyper::service::service_fn(move |request| {
+        crate::relay::handle_request(Arc::clone(&relay), request)
+    });
+    let serving = hyper::server::conn::http1::Builder::new()
+        .timer(TokioTimer::new())
+        .header_read_timeout(REQUEST_TIMEOUT)
+        .serve_connection(TokioIo::new(guest_tls), service);
     let watch = async {
         let mut interval = tokio::time::interval(LEASE_WATCH_INTERVAL);
         loop {
@@ -468,11 +592,71 @@ async fn tunnel(
         }
     };
     tokio::select! {
-        _copied = tokio::io::copy_bidirectional(guest, &mut upstream) => {}
+        served = serving => {
+            if served.is_err_and(|error| error.is_parse() || error.is_parse_status()) {
+                protocol_denied(ProtocolDenial::NotHttp, target.subject);
+            }
+        }
         () = watch => {}
     }
-    let _closed = guest.shutdown().await;
+    upstream_connection.abort();
     Some(())
+}
+
+/// TCP to the pinned address through the connector, then TLS verified for
+/// the destination name against the configured roots.
+async fn connect_upstream(
+    inner: &Inner,
+    target: &Target,
+) -> Option<tokio_rustls::client::TlsStream<TcpStream>> {
+    let server_name = ServerName::try_from(target.name.clone()).ok()?;
+    tokio::time::timeout(REQUEST_TIMEOUT, async {
+        let stream = inner.upstream.connect(target.address).await.ok()?;
+        TlsConnector::from(Arc::clone(&inner.upstream_tls))
+            .connect(server_name, stream)
+            .await
+            .ok()
+    })
+    .await
+    .ok()?
+}
+
+fn upstream_config(
+    roots: &Arc<RootCertStore>,
+    clock: &Arc<dyn Clock>,
+) -> Result<Arc<ClientConfig>, EgressError> {
+    let mut config = ClientConfig::builder_with_details(
+        Arc::new(rustls::crypto::ring::default_provider()),
+        Arc::new(ClockTimeProvider::new(Arc::clone(clock))),
+    )
+    .with_safe_default_protocol_versions()
+    .map_err(|_error| EgressError::internal())?
+    .with_root_certificates(Arc::clone(roots))
+    .with_no_client_auth();
+    config.alpn_protocols = vec![HTTP_1_1.to_vec()];
+    Ok(Arc::new(config))
+}
+
+/// The guest-facing TLS server for one tunnel: the minted leaf, and ALPN
+/// `http/1.1` only, so HTTP/2 and other protocols fail the handshake.
+fn interception_config(
+    (certificate, key): (
+        CertificateDer<'static>,
+        rustls_pki_types::PrivateKeyDer<'static>,
+    ),
+    clock: &Arc<dyn Clock>,
+) -> Option<Arc<ServerConfig>> {
+    let mut config = ServerConfig::builder_with_details(
+        Arc::new(rustls::crypto::ring::default_provider()),
+        Arc::new(ClockTimeProvider::new(Arc::clone(clock))),
+    )
+    .with_safe_default_protocol_versions()
+    .ok()?
+    .with_no_client_auth()
+    .with_single_cert(vec![certificate], key)
+    .ok()?;
+    config.alpn_protocols = vec![HTTP_1_1.to_vec()];
+    Some(Arc::new(config))
 }
 
 /// Records a refusal and answers 403, or 503 when the record failed.

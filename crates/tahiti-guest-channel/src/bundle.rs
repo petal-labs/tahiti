@@ -28,6 +28,8 @@ pub struct GuestBundle {
     egress_certificate_pem: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     egress_private_key_pem: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    egress_interception_ca_pem: Option<String>,
 }
 
 pub(crate) struct ParsedBundle {
@@ -56,12 +58,19 @@ impl GuestBundle {
             ca_certificate_pem,
             egress_certificate_pem: None,
             egress_private_key_pem: None,
+            egress_interception_ca_pem: None,
         }
     }
 
-    pub(crate) fn set_egress(&mut self, certificate_pem: String, private_key_pem: String) {
+    pub(crate) fn set_egress(
+        &mut self,
+        certificate_pem: String,
+        private_key_pem: String,
+        interception_ca_pem: String,
+    ) {
         self.egress_certificate_pem = Some(certificate_pem);
         self.egress_private_key_pem = Some(private_key_pem);
+        self.egress_interception_ca_pem = Some(interception_ca_pem);
     }
 
     /// The guest's egress proxy client identity, when egress was granted.
@@ -153,9 +162,13 @@ impl GuestBundle {
                 .map_err(|_error| GuestChannelError::invalid_bundle())?,
         )
         .map_err(|_error| GuestChannelError::invalid_bundle())?;
-        let egress = match (&self.egress_certificate_pem, &self.egress_private_key_pem) {
-            (None, None) => None,
-            (Some(certificate_pem), Some(private_key_pem)) => {
+        let egress = match (
+            &self.egress_certificate_pem,
+            &self.egress_private_key_pem,
+            &self.egress_interception_ca_pem,
+        ) {
+            (None, None, None) => None,
+            (Some(certificate_pem), Some(private_key_pem), Some(interception_pem)) => {
                 let name = binding.egress_name();
                 let certificate = single_certificate(certificate_pem)?;
                 let server_name = ServerName::try_from(name.clone())
@@ -169,6 +182,7 @@ impl GuestBundle {
                     private_key: PrivateKeyDer::from_pem_slice(private_key_pem.as_bytes())
                         .map_err(|_error| GuestChannelError::invalid_bundle())?,
                     authority: ca_certificate.clone(),
+                    interception_authority: single_certificate(interception_pem)?,
                 })
             }
             _ => return Err(GuestChannelError::invalid_bundle()),

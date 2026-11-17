@@ -7,6 +7,8 @@ pub enum EgressErrorCode {
     InvalidIdentity,
     /// A grant is expired, misbound, or for a lease that is not live.
     InvalidGrant,
+    /// The host trust store has no usable root for verifying destinations.
+    InvalidConfiguration,
     Unavailable,
     Internal,
 }
@@ -36,6 +38,12 @@ impl EgressError {
         }
     }
 
+    pub(crate) const fn invalid_configuration() -> Self {
+        Self {
+            code: EgressErrorCode::InvalidConfiguration,
+        }
+    }
+
     pub(crate) const fn internal() -> Self {
         Self {
             code: EgressErrorCode::Internal,
@@ -53,6 +61,7 @@ impl fmt::Display for EgressError {
         formatter.write_str(match self.code {
             EgressErrorCode::InvalidIdentity => "egress proxy identity is invalid",
             EgressErrorCode::InvalidGrant => "egress grant is invalid",
+            EgressErrorCode::InvalidConfiguration => "egress proxy configuration is invalid",
             EgressErrorCode::Unavailable => "egress proxy is unavailable",
             EgressErrorCode::Internal => "egress proxy operation failed",
         })

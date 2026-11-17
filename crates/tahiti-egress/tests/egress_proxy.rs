@@ -1,238 +1,37 @@
-use std::{
-    net::{IpAddr, SocketAddr},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
-    },
-    time::Duration,
-};
+mod support;
 
-use tahiti_auth::{AuthorizationContext, IdentityBinding};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
+
+use support::{
+    FailingAudit, Fixture, Https, LEASE_MS, NOW_MS, PUBLIC_V4, PUBLIC_V6, ip, owner,
+    resolving_policy,
+};
 use tahiti_egress::{
-    AllowRule, ConnectFuture, DenyReason, Destination, DestinationHost, EgressAuditEvent,
-    EgressAuditSink, EgressClient, EgressClientErrorCode, EgressDecision, EgressProxy,
-    EgressSubject, MemoryEgressAuditSink, PolicyFuture, PolicyVerdict, ResolveFuture, Resolver,
-    ResolvingPolicy, UpstreamConnector,
+    Destination, EgressClient, EgressClientErrorCode, EgressDecision, EgressTunnel,
 };
 use tahiti_guest_channel::{EgressGrant, EgressIdentity, GuestCredentialIssuer, IssueOptions};
-use tahiti_manager::{FakeClock, LeaseManager, LeaseRequest, LeaseTarget, MemoryStateStore};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
-};
+use tahiti_manager::{LeaseRequest, LeaseTarget};
 
-const NOW_MS: u64 = 1_800_000_000_000;
-const LEASE_MS: u64 = 600_000;
+const MIRROR: &str = "mirror.example.com:443";
 
-/// Allows only loopback IP destinations; everything else is denied.
-struct AllowLoopback;
-
-impl tahiti_egress::DestinationPolicy for AllowLoopback {
-    fn decide<'a>(
-        &'a self,
-        _subject: &'a EgressSubject,
-        destination: &'a Destination,
-    ) -> PolicyFuture<'a> {
-        let verdict = match destination.host() {
-            DestinationHost::Ip(ip) if ip.is_loopback() => {
-                PolicyVerdict::allow(SocketAddr::new(*ip, destination.port()), Vec::new())
-            }
-            _ => PolicyVerdict::deny(DenyReason::NotAllowed, Vec::new()),
-        };
-        Box::pin(async move { verdict })
-    }
-}
-
-/// Resolves names from a fixed table.
-struct TableResolver(Vec<(&'static str, Vec<IpAddr>)>);
-
-impl Resolver for TableResolver {
-    fn resolve<'a>(&'a self, name: &'a str) -> ResolveFuture<'a> {
-        let answer = self
-            .0
-            .iter()
-            .find(|(entry, _)| *entry == name)
-            .map(|(_, addresses)| addresses.clone())
-            .ok_or(tahiti_egress::ResolveError);
-        Box::pin(async move { answer })
-    }
-}
-
-/// Records the pinned address the proxy dials, then reaches a local server
-/// in its place, since tests cannot connect to real public addresses.
-struct RecordingConnector {
-    local: SocketAddr,
-    dialed: Mutex<Vec<SocketAddr>>,
-}
-
-impl UpstreamConnector for RecordingConnector {
-    fn connect(&self, address: SocketAddr) -> ConnectFuture<'_> {
-        self.dialed.lock().expect("lock").push(address);
-        Box::pin(tokio::net::TcpStream::connect(self.local))
-    }
-}
-
-struct FailingAudit;
-
-impl EgressAuditSink for FailingAudit {
-    fn record(&self, _event: &EgressAuditEvent) -> Result<(), tahiti_egress::EgressAuditError> {
-        Err(tahiti_egress::EgressAuditError)
-    }
-}
-
-struct Fixture {
-    clock: FakeClock,
-    manager: Arc<LeaseManager<MemoryStateStore, FakeClock>>,
-    issuer: GuestCredentialIssuer<FakeClock>,
-    owner: AuthorizationContext,
-    audit: Arc<MemoryEgressAuditSink>,
-    proxy: EgressProxy,
-    address: SocketAddr,
-}
-
-impl Fixture {
-    async fn new(policy: Arc<dyn tahiti_egress::DestinationPolicy>) -> Self {
-        Self::with_audit(policy, None).await
-    }
-
-    async fn with_audit(
-        policy: Arc<dyn tahiti_egress::DestinationPolicy>,
-        audit_override: Option<Arc<dyn EgressAuditSink>>,
-    ) -> Self {
-        Self::build(policy, audit_override, None).await
-    }
-
-    async fn build(
-        policy: Arc<dyn tahiti_egress::DestinationPolicy>,
-        audit_override: Option<Arc<dyn EgressAuditSink>>,
-        upstream: Option<Arc<dyn UpstreamConnector>>,
-    ) -> Self {
-        let clock = FakeClock::new(NOW_MS);
-        let manager =
-            Arc::new(LeaseManager::open(MemoryStateStore::new(), clock.clone()).expect("manager"));
-        let issuer = GuestCredentialIssuer::new(clock.clone()).expect("issuer");
-        let owner = owner("workspace-a");
-        let audit = Arc::new(MemoryEgressAuditSink::new());
-        let sink: Arc<dyn EgressAuditSink> = audit_override.unwrap_or_else(|| audit.clone());
-        let identity = issuer.issue_proxy_identity().expect("proxy identity");
-        let proxy = match upstream {
-            Some(upstream) => EgressProxy::with_upstream(
-                &identity,
-                manager.clone(),
-                policy,
-                sink,
-                upstream,
-                clock.clone(),
-            ),
-            None => EgressProxy::new(&identity, manager.clone(), policy, sink, clock.clone()),
-        }
-        .expect("proxy");
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let address = listener.local_addr().expect("address");
-        let serving = proxy.clone();
-        tokio::spawn(async move { serving.serve(listener).await });
-        Self {
-            clock,
-            manager,
-            issuer,
-            owner,
-            audit,
-            proxy,
-            address,
-        }
-    }
-
-    fn lease(&self, owner: &AuthorizationContext, lease: &str, sandbox: &str) -> LeaseTarget {
-        self.manager
-            .acquire(
-                owner,
-                &LeaseRequest::new(lease, sandbox, LEASE_MS).expect("request"),
-            )
-            .expect("acquire");
-        LeaseTarget::new(lease, sandbox).expect("target")
-    }
-
-    /// Issues egress credentials and registers the grant, as the manager does.
-    fn guest(&self, owner: &AuthorizationContext, target: &LeaseTarget) -> EgressIdentity {
-        let issued = self
-            .issuer
-            .issue_with(&self.manager, owner, target, IssueOptions { egress: true })
-            .expect("issue");
-        self.proxy
-            .register(issued.egress_grant().expect("grant").clone())
-            .expect("register");
-        let (bundle, _credential) = issued.into_parts();
-        bundle.egress_identity().expect("identity")
-    }
-
-    fn client(&self, identity: &EgressIdentity) -> EgressClient {
-        EgressClient::new(identity, self.clock.clone()).expect("client")
-    }
-}
-
-fn owner(workspace: &str) -> AuthorizationContext {
-    IdentityBinding::new(
-        "spiffe://tahiti.test/workload/manager",
-        "tenant-a",
-        workspace,
-        "run-a",
-    )
-    .expect("binding")
-    .bind_verified_credential(u64::MAX)
-    .expect("authorization")
-}
-
-/// A loopback echo server that counts accepted connections.
-async fn echo_server() -> (SocketAddr, Arc<AtomicUsize>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let address = listener.local_addr().expect("address");
-    let accepted = Arc::new(AtomicUsize::new(0));
-    let counter = accepted.clone();
-    tokio::spawn(async move {
-        while let Ok((mut stream, _peer)) = listener.accept().await {
-            counter.fetch_add(1, Ordering::SeqCst);
-            tokio::spawn(async move {
-                let mut buffer = [0_u8; 1_024];
-                while let Ok(read) = stream.read(&mut buffer).await {
-                    if read == 0 || stream.write_all(&buffer[..read]).await.is_err() {
-                        break;
-                    }
-                }
-            });
-        }
-    });
-    (address, accepted)
-}
-
-async fn assert_echo(tunnel: &mut (impl AsyncReadExt + AsyncWriteExt + Unpin)) {
-    tunnel.write_all(b"through the proxy").await.expect("write");
-    let mut buffer = [0_u8; 17];
-    tunnel.read_exact(&mut buffer).await.expect("read echo");
-    assert_eq!(&buffer, b"through the proxy");
-}
-
-fn decisions(audit: &MemoryEgressAuditSink) -> Vec<EgressDecision> {
-    audit
-        .events()
-        .iter()
-        .map(EgressAuditEvent::decision)
-        .collect()
+/// Proves a tunnel reaches the destination: an HTTPS request inside it
+/// succeeds against the destination's minted certificate.
+async fn assert_reaches(fixture: &Fixture, identity: &EgressIdentity, tunnel: EgressTunnel) {
+    let mut session = Https::open(tunnel, identity, "mirror.example.com", &fixture.clock).await;
+    assert_eq!(session.get("/ok").await.expect("request").body, "ok");
 }
 
 #[tokio::test]
 async fn valid_scoped_guest_reaches_an_allowed_destination_and_is_recorded() {
-    let fixture = Fixture::new(Arc::new(AllowLoopback)).await;
-    let target = fixture.lease(&fixture.owner, "lease-1", "sandbox-1");
-    let identity = fixture.guest(&fixture.owner, &target);
-    let (echo, accepted) = echo_server().await;
-
-    let mut tunnel = fixture
+    let fixture = Fixture::new().await;
+    let identity = fixture.scoped_guest();
+    let tunnel = fixture
         .client(&identity)
-        .connect(fixture.address, &echo.to_string())
+        .connect(fixture.address, MIRROR)
         .await
         .expect("tunnel");
-    assert_echo(&mut tunnel).await;
-    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+    assert_reaches(&fixture, &identity, tunnel).await;
+    assert_eq!(fixture.connector.dialed().len(), 1);
 
     let events = fixture.audit.events();
     assert_eq!(events.len(), 1);
@@ -249,29 +48,22 @@ async fn valid_scoped_guest_reaches_an_allowed_destination_and_is_recorded() {
         ),
         ("tenant-a", "workspace-a", "run-a", "sandbox-1", "lease-1")
     );
-    assert_eq!(event.destination(), Some(echo.to_string().as_str()));
+    assert_eq!(event.destination(), Some(MIRROR));
     assert_eq!(event.at_unix_ms(), NOW_MS);
 }
 
 #[tokio::test]
 async fn default_policy_denies_after_binding_identity() {
-    let fixture = Fixture::new(Arc::new(tahiti_egress::DenyAll)).await;
-    let target = fixture.lease(&fixture.owner, "lease-1", "sandbox-1");
-    let identity = fixture.guest(&fixture.owner, &target);
-    let (echo, accepted) = echo_server().await;
-
+    let fixture = Fixture::build(Arc::new(tahiti_egress::DenyAll), None).await;
+    let identity = fixture.scoped_guest();
     let error = fixture
         .client(&identity)
-        .connect(fixture.address, &echo.to_string())
+        .connect(fixture.address, MIRROR)
         .await
         .expect_err("deny-all policy");
     assert_eq!(error.code(), EgressClientErrorCode::Denied);
-    assert_eq!(
-        accepted.load(Ordering::SeqCst),
-        0,
-        "no direct or proxied path"
-    );
-    assert_eq!(decisions(&fixture.audit), [EgressDecision::DeniedByPolicy]);
+    fixture.assert_nothing_dialed();
+    assert_eq!(fixture.decisions(), [EgressDecision::DeniedByPolicy]);
     assert_eq!(
         fixture.audit.events()[0]
             .subject()
@@ -283,25 +75,24 @@ async fn default_policy_denies_after_binding_identity() {
 
 #[tokio::test]
 async fn forged_identity_headers_are_ignored() {
-    let fixture = Fixture::new(Arc::new(AllowLoopback)).await;
-    let target = fixture.lease(&fixture.owner, "lease-1", "sandbox-1");
-    let identity = fixture.guest(&fixture.owner, &target);
-    let (echo, _accepted) = echo_server().await;
-
+    let fixture = Fixture::new().await;
+    let identity = fixture.scoped_guest();
     let request = format!(
-        "CONNECT {echo} HTTP/1.1\r\nHost: {echo}\r\n\
+        "CONNECT {MIRROR} HTTP/1.1\r\nHost: {MIRROR}\r\n\
          Proxy-Authorization: Basic dGVuYW50LWI6c2VjcmV0\r\n\
          X-Tahiti-Tenant: tenant-b\r\nX-Tahiti-Workspace: workspace-b\r\n\
          X-Tahiti-Lease: lease-9\r\nX-Forwarded-For: 10.0.0.9\r\n\r\n"
     );
-    let mut tunnel = fixture
+    let tunnel = fixture
         .client(&identity)
         .send_request(fixture.address, request.as_bytes())
         .await
         .expect("tunnel");
-    assert_echo(&mut tunnel).await;
-    let event = &fixture.audit.events()[0];
-    let subject = event.subject().expect("subject");
+    assert_reaches(&fixture, &identity, tunnel).await;
+    let subject = fixture.audit.events()[0]
+        .subject()
+        .cloned()
+        .expect("subject");
     assert_eq!(
         (subject.tenant(), subject.workspace(), subject.lease_id()),
         ("tenant-a", "workspace-a", "lease-1"),
@@ -311,21 +102,20 @@ async fn forged_identity_headers_are_ignored() {
 
 #[tokio::test]
 async fn missing_unscoped_and_foreign_identities_are_rejected() {
-    let fixture = Fixture::new(Arc::new(AllowLoopback)).await;
+    let fixture = Fixture::new().await;
     let target = fixture.lease(&fixture.owner, "lease-1", "sandbox-1");
-    let (echo, accepted) = echo_server().await;
-
-    // No client certificate at all.
     let authority = fixture
         .issuer
         .issue_proxy_identity()
         .expect("proxy")
         .authority()
         .clone();
+
+    // No client certificate at all.
     let anonymous = EgressClient::from_parts(None, &authority, fixture.clock.clone())
         .expect("anonymous client");
     let error = anonymous
-        .connect(fixture.address, &echo.to_string())
+        .connect(fixture.address, MIRROR)
         .await
         .expect_err("missing identity");
     assert_eq!(error.code(), EgressClientErrorCode::Unauthenticated);
@@ -344,14 +134,14 @@ async fn missing_unscoped_and_foreign_identities_are_rejected() {
     )
     .expect("client");
     let error = unscoped
-        .connect(fixture.address, &echo.to_string())
+        .connect(fixture.address, MIRROR)
         .await
         .expect_err("unscoped");
     assert_eq!(error.code(), EgressClientErrorCode::Denied);
 
     // A certificate from a foreign authority.
-    let foreign_issuer = GuestCredentialIssuer::new(fixture.clock.clone()).expect("issuer");
-    let foreign = foreign_issuer
+    let foreign = GuestCredentialIssuer::new(fixture.clock.clone())
+        .expect("issuer")
         .issue_with(
             &fixture.manager,
             &fixture.owner,
@@ -373,7 +163,7 @@ async fn missing_unscoped_and_foreign_identities_are_rejected() {
     )
     .expect("client");
     let error = foreign_client
-        .connect(fixture.address, &echo.to_string())
+        .connect(fixture.address, MIRROR)
         .await
         .expect_err("foreign authority");
     assert_eq!(error.code(), EgressClientErrorCode::Unauthenticated);
@@ -394,14 +184,14 @@ async fn missing_unscoped_and_foreign_identities_are_rejected() {
         .expect("identity");
     let error = fixture
         .client(&unregistered)
-        .connect(fixture.address, &echo.to_string())
+        .connect(fixture.address, MIRROR)
         .await
         .expect_err("unregistered");
     assert_eq!(error.code(), EgressClientErrorCode::Denied);
 
-    assert_eq!(accepted.load(Ordering::SeqCst), 0);
+    fixture.assert_nothing_dialed();
     assert_eq!(
-        decisions(&fixture.audit),
+        fixture.decisions(),
         [
             EgressDecision::UnknownIdentity,
             EgressDecision::UnknownIdentity
@@ -418,8 +208,7 @@ async fn missing_unscoped_and_foreign_identities_are_rejected() {
 
 #[tokio::test]
 async fn cross_workspace_and_stale_leases_are_rejected() {
-    let fixture = Fixture::new(Arc::new(AllowLoopback)).await;
-    let (echo, accepted) = echo_server().await;
+    let fixture = Fixture::new().await;
     let target_a = fixture.lease(&fixture.owner, "lease-1", "sandbox-1");
     let identity_a = fixture.guest(&fixture.owner, &target_a);
 
@@ -432,15 +221,16 @@ async fn cross_workspace_and_stale_leases_are_rejected() {
     fixture.proxy.revoke(identity_a.name());
     let error = fixture
         .client(&identity_a)
-        .connect(fixture.address, &echo.to_string())
+        .connect(fixture.address, MIRROR)
         .await
         .expect_err("revoked grant");
     assert_eq!(error.code(), EgressClientErrorCode::Denied);
-    fixture
+    let tunnel = fixture
         .client(&identity_b)
-        .connect(fixture.address, &echo.to_string())
+        .connect(fixture.address, MIRROR)
         .await
         .expect("workspace b still works");
+    assert_reaches(&fixture, &identity_b, tunnel).await;
 
     // A released lease makes its still-unexpired certificate stale.
     fixture
@@ -449,14 +239,14 @@ async fn cross_workspace_and_stale_leases_are_rejected() {
         .expect("release");
     let error = fixture
         .client(&identity_b)
-        .connect(fixture.address, &echo.to_string())
+        .connect(fixture.address, MIRROR)
         .await
         .expect_err("stale lease");
     assert_eq!(error.code(), EgressClientErrorCode::Denied);
 
-    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.connector.dialed().len(), 1);
     assert_eq!(
-        decisions(&fixture.audit),
+        fixture.decisions(),
         [
             EgressDecision::UnknownIdentity,
             EgressDecision::Allowed,
@@ -474,13 +264,12 @@ async fn cross_workspace_and_stale_leases_are_rejected() {
 
 #[tokio::test]
 async fn identity_expiry_and_rotation_are_enforced() {
-    let fixture = Fixture::new(Arc::new(AllowLoopback)).await;
-    let (echo, _accepted) = echo_server().await;
+    let fixture = Fixture::new().await;
     let target = fixture.lease(&fixture.owner, "lease-1", "sandbox-1");
     let old = fixture.guest(&fixture.owner, &target);
     fixture
         .client(&old)
-        .connect(fixture.address, &echo.to_string())
+        .connect(fixture.address, MIRROR)
         .await
         .expect("fresh identity");
 
@@ -496,23 +285,24 @@ async fn identity_expiry_and_rotation_are_enforced() {
         .rotate(&fixture.issuer.issue_proxy_identity().expect("proxy"))
         .expect("rotate proxy");
     let rotated = fixture.guest(&fixture.owner, &target);
-    fixture
+    let tunnel = fixture
         .client(&rotated)
-        .connect(fixture.address, &echo.to_string())
+        .connect(fixture.address, MIRROR)
         .await
         .expect("rotated identity");
+    assert_reaches(&fixture, &rotated, tunnel).await;
 
     // Past the old certificate's expiry only the rotated one works.
     fixture.clock.set(NOW_MS + 650_000);
     let error = fixture
         .client(&old)
-        .connect(fixture.address, &echo.to_string())
+        .connect(fixture.address, MIRROR)
         .await
         .expect_err("expired certificate");
     assert_eq!(error.code(), EgressClientErrorCode::Unauthenticated);
     fixture
         .client(&rotated)
-        .connect(fixture.address, &echo.to_string())
+        .connect(fixture.address, MIRROR)
         .await
         .expect("rotated identity still valid");
 
@@ -520,7 +310,7 @@ async fn identity_expiry_and_rotation_are_enforced() {
     fixture.clock.set(NOW_MS + 1_250_000);
     let error = fixture
         .client(&rotated)
-        .connect(fixture.address, &echo.to_string())
+        .connect(fixture.address, MIRROR)
         .await
         .expect_err("expired");
     assert!(matches!(
@@ -531,47 +321,40 @@ async fn identity_expiry_and_rotation_are_enforced() {
 
 #[tokio::test]
 async fn an_open_tunnel_closes_when_the_lease_ends() {
-    let fixture = Fixture::new(Arc::new(AllowLoopback)).await;
-    let (echo, _accepted) = echo_server().await;
+    let fixture = Fixture::new().await;
     let target = fixture.lease(&fixture.owner, "lease-1", "sandbox-1");
     let identity = fixture.guest(&fixture.owner, &target);
-    let mut tunnel = fixture
-        .client(&identity)
-        .connect(fixture.address, &echo.to_string())
-        .await
-        .expect("tunnel");
-    assert_echo(&mut tunnel).await;
+    let mut session = fixture.https(&identity, "mirror.example.com").await;
+    assert_eq!(session.get("/ok").await.expect("get").body, "ok");
 
     fixture
         .manager
         .release(&fixture.owner, &target)
         .expect("release");
-    let mut buffer = [0_u8; 1];
-    let closed = tokio::time::timeout(Duration::from_secs(2), tunnel.read(&mut buffer))
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let after = tokio::time::timeout(Duration::from_secs(2), session.get("/ok"))
         .await
-        .expect("tunnel must close promptly");
-    assert!(matches!(closed, Ok(0) | Err(_)), "{closed:?}");
+        .expect("the closed tunnel answers promptly");
+    assert!(after.is_err(), "no request completes after the lease ends");
 }
 
 #[tokio::test]
 async fn malformed_requests_are_bounded_and_never_connect() {
-    let fixture = Fixture::new(Arc::new(AllowLoopback)).await;
-    let target = fixture.lease(&fixture.owner, "lease-1", "sandbox-1");
-    let identity = fixture.guest(&fixture.owner, &target);
-    let (echo, accepted) = echo_server().await;
+    let fixture = Fixture::new().await;
+    let identity = fixture.scoped_guest();
     let oversized = format!(
-        "CONNECT {echo} HTTP/1.1\r\nX-Padding: {}\r\n\r\n",
+        "CONNECT {MIRROR} HTTP/1.1\r\nX-Padding: {}\r\n\r\n",
         "a".repeat(9_000)
     );
-    let many_headers = format!("CONNECT {echo} HTTP/1.1\r\n{}\r\n", "X: y\r\n".repeat(65));
+    let many_headers = format!("CONNECT {MIRROR} HTTP/1.1\r\n{}\r\n", "X: y\r\n".repeat(65));
     for request in [
-        format!("GET http://{echo}/ HTTP/1.1\r\nHost: {echo}\r\n\r\n"),
+        format!("GET https://{MIRROR}/ HTTP/1.1\r\nHost: {MIRROR}\r\n\r\n"),
         "CONNECT example.com HTTP/1.1\r\n\r\n".to_owned(),
         "CONNECT example.com:0 HTTP/1.1\r\n\r\n".to_owned(),
         "CONNECT exa mple.com:443 HTTP/1.1\r\n\r\n".to_owned(),
         "CONNECT [::1:443 HTTP/1.1\r\n\r\n".to_owned(),
-        format!("CONNECT {echo} HTTP/1.0\r\n\r\n"),
-        format!("CONNECT {echo} HTTP/1.1\n\n"),
+        format!("CONNECT {MIRROR} HTTP/1.0\r\n\r\n"),
+        format!("CONNECT {MIRROR} HTTP/1.1\n\n"),
         oversized,
         many_headers,
     ] {
@@ -589,9 +372,10 @@ async fn malformed_requests_are_bounded_and_never_connect() {
             error.code()
         );
     }
-    assert_eq!(accepted.load(Ordering::SeqCst), 0);
+    fixture.assert_nothing_dialed();
     assert!(
-        decisions(&fixture.audit)
+        fixture
+            .decisions()
             .iter()
             .all(|decision| *decision == EgressDecision::MalformedRequest)
     );
@@ -599,25 +383,23 @@ async fn malformed_requests_are_bounded_and_never_connect() {
 
 #[tokio::test]
 async fn audit_failure_fails_closed() {
-    let fixture = Fixture::with_audit(Arc::new(AllowLoopback), Some(Arc::new(FailingAudit))).await;
-    let target = fixture.lease(&fixture.owner, "lease-1", "sandbox-1");
-    let identity = fixture.guest(&fixture.owner, &target);
-    let (echo, accepted) = echo_server().await;
+    let fixture = Fixture::build(Arc::new(resolving_policy()), Some(Arc::new(FailingAudit))).await;
+    let identity = fixture.scoped_guest();
     let error = fixture
         .client(&identity)
-        .connect(fixture.address, &echo.to_string())
+        .connect(fixture.address, MIRROR)
         .await
         .expect_err("unaudited egress");
     assert!(matches!(
         error.code(),
         EgressClientErrorCode::Unavailable | EgressClientErrorCode::Denied
     ));
-    assert_eq!(accepted.load(Ordering::SeqCst), 0);
+    fixture.assert_nothing_dialed();
 }
 
 #[tokio::test]
 async fn grants_must_match_their_lease_binding_and_be_unexpired() {
-    let fixture = Fixture::new(Arc::new(AllowLoopback)).await;
+    let fixture = Fixture::new().await;
     // A lease longer than the 15-minute credential cap, so the grant expires
     // while its lease is still live.
     fixture
@@ -670,60 +452,25 @@ fn destinations_render_ipv6_with_brackets() {
     }
 }
 
-const PUBLIC_V4: &str = "93.184.215.14";
-const PUBLIC_V6: &str = "2606:2800:21f:cb07:6820:80da:af6b:8b2c";
-
-async fn resolving_fixture(local: SocketAddr) -> (Fixture, Arc<RecordingConnector>) {
-    let resolver = TableResolver(vec![
-        ("mirror.example.com", vec![PUBLIC_V4.parse().expect("ip")]),
-        ("v6.example.com", vec![PUBLIC_V6.parse().expect("ip")]),
-        (
-            "rebound.example.com",
-            vec![
-                PUBLIC_V4.parse().expect("ip"),
-                "127.0.0.1".parse().expect("ip"),
-            ],
-        ),
-    ]);
-    let policy = ResolvingPolicy::new(
-        vec![
-            AllowRule::new("mirror.example.com", &[443]).expect("rule"),
-            AllowRule::new("v6.example.com", &[443]).expect("rule"),
-            AllowRule::new("rebound.example.com", &[443]).expect("rule"),
-        ],
-        Arc::new(resolver),
-    )
-    .expect("policy");
-    let connector = Arc::new(RecordingConnector {
-        local,
-        dialed: Mutex::new(Vec::new()),
-    });
-    let fixture = Fixture::build(Arc::new(policy), None, Some(connector.clone())).await;
-    (fixture, connector)
-}
-
 #[tokio::test]
 async fn allowed_public_hostnames_tunnel_to_exactly_the_pinned_address() {
-    let (echo, _accepted) = echo_server().await;
-    let (fixture, connector) = resolving_fixture(echo).await;
-    let target = fixture.lease(&fixture.owner, "lease-1", "sandbox-1");
-    let identity = fixture.guest(&fixture.owner, &target);
-
-    for (name, pinned) in [
-        ("mirror.example.com:443", format!("{PUBLIC_V4}:443")),
-        ("v6.example.com:443", format!("[{PUBLIC_V6}]:443")),
+    let fixture = Fixture::new().await;
+    let identity = fixture.scoped_guest();
+    for (host, pinned) in [
+        ("mirror.example.com", format!("{PUBLIC_V4}:443")),
+        ("v6.example.com", format!("[{PUBLIC_V6}]:443")),
     ] {
-        let mut tunnel = fixture
-            .client(&identity)
-            .connect(fixture.address, name)
-            .await
-            .expect("tunnel");
-        assert_echo(&mut tunnel).await;
+        let mut session = fixture.https(&identity, host).await;
+        assert_eq!(session.get("/ok").await.expect("get").body, "ok");
         let pinned: SocketAddr = pinned.parse().expect("addr");
-        assert_eq!(connector.dialed.lock().expect("lock").last(), Some(&pinned));
-        let event = fixture.audit.events().last().cloned().expect("event");
-        assert_eq!(event.decision(), EgressDecision::Allowed);
-        assert_eq!(event.destination(), Some(name));
+        assert_eq!(fixture.connector.dialed().last(), Some(&pinned));
+        let event = fixture
+            .audit
+            .events()
+            .into_iter()
+            .rfind(|event| event.decision() == EgressDecision::Allowed)
+            .expect("event");
+        assert_eq!(event.destination(), Some(format!("{host}:443").as_str()));
         assert_eq!(event.pinned(), Some(pinned));
         assert_eq!(event.resolved(), [pinned.ip()]);
     }
@@ -731,11 +478,8 @@ async fn allowed_public_hostnames_tunnel_to_exactly_the_pinned_address() {
 
 #[tokio::test]
 async fn unsafe_and_literal_destinations_are_blocked_before_connecting() {
-    let (echo, _accepted) = echo_server().await;
-    let (fixture, connector) = resolving_fixture(echo).await;
-    let target = fixture.lease(&fixture.owner, "lease-1", "sandbox-1");
-    let identity = fixture.guest(&fixture.owner, &target);
-
+    let fixture = Fixture::new().await;
+    let identity = fixture.scoped_guest();
     for destination in [
         "rebound.example.com:443",
         "93.184.215.14:443",
@@ -763,12 +507,9 @@ async fn unsafe_and_literal_destinations_are_blocked_before_connecting() {
             "{destination}"
         );
     }
-    assert!(
-        connector.dialed.lock().expect("lock").is_empty(),
-        "nothing was dialed"
-    );
+    fixture.assert_nothing_dialed();
     assert_eq!(
-        decisions(&fixture.audit),
+        fixture.decisions(),
         [
             EgressDecision::DeniedUnsafeAddress,
             EgressDecision::DeniedIpLiteral,
@@ -782,10 +523,7 @@ async fn unsafe_and_literal_destinations_are_blocked_before_connecting() {
     );
     assert_eq!(
         fixture.audit.events()[0].resolved(),
-        [
-            PUBLIC_V4.parse::<IpAddr>().expect("ip"),
-            "127.0.0.1".parse::<IpAddr>().expect("ip")
-        ],
+        [ip(PUBLIC_V4), ip("127.0.0.1")],
         "the rebinding answer is audited"
     );
 }

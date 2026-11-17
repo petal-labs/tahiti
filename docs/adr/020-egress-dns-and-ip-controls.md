@@ -106,5 +106,5 @@ Mutations that loosened any of these were each caught.
 
 Names whose records mix public and private addresses are refused, and must
 be fixed at the DNS level or not allowlisted. Mirrors without a DNS name
-cannot be allowlisted. TLS to the destination is end to end, and the proxy
-does not inspect it: redirect and protocol revalidation are #23.
+cannot be allowlisted. ADR-021 terminates the guest's TLS inside each tunnel
+and applies this same policy to every redirect target.
