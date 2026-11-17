@@ -100,3 +100,6 @@ recorded in
 Exact identity, lease, connection, connector, action, resource, and destination
 authorization for trusted brokers is recorded in
 [`docs/adr/024-broker-action-authorization.md`](docs/adr/024-broker-action-authorization.md).
+Short-lived OAuth token resolution, trusted connector execution, bounded response
+projection, and retry-safe failure classification are recorded in
+[`docs/adr/025-broker-internal-oauth-execution.md`](docs/adr/025-broker-internal-oauth-execution.md).
