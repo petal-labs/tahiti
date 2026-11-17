@@ -50,6 +50,10 @@ impl Fixture {
     }
 
     pub async fn start(limits: Option<ExecLimits>) -> Self {
+        Self::start_in(limits, Workspace::new()).await
+    }
+
+    pub async fn start_in(limits: Option<ExecLimits>, workspace: Workspace) -> Self {
         let manager = LeaseManager::open(MemoryStateStore::new(), SystemClock).expect("manager");
         let issuer = GuestCredentialIssuer::new(SystemClock).expect("issuer");
         let owner = IdentityBinding::new(
@@ -72,7 +76,6 @@ impl Fixture {
             .issue(&manager, &owner, &target)
             .expect("issue")
             .into_parts();
-        let workspace = Workspace::new();
         let server = match limits {
             Some(limits) => {
                 let config = ExecConfig::new(&workspace.path, Path::new(SHIM))
@@ -204,7 +207,11 @@ pub struct Workspace {
 
 impl Workspace {
     pub fn new() -> Self {
-        let path = std::env::temp_dir().join(format!(
+        Self::new_in(&std::env::temp_dir())
+    }
+
+    pub fn new_in(base: &Path) -> Self {
+        let path = base.join(format!(
             "tahiti-exec-{}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()

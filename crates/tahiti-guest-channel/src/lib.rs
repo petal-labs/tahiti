@@ -30,12 +30,12 @@ pub use error::{GuestChannelError, GuestChannelErrorCode};
 pub use exec::{
     EXEC_SCOPE, ExecConfig, ExecLimits, ExecTermination, MAX_OUTPUT_BYTES, OutputStream,
 };
-pub use files::FS_READ_SCOPE;
+pub use files::{FS_READ_SCOPE, FS_WRITE_SCOPE};
 pub use issuer::{
     GuestCredentialIssuer, IssuedCredentials, MAX_AUTHORITY_LIFETIME_MS,
     MAX_CREDENTIAL_LIFETIME_MS, ManagerCredential,
 };
-pub use server::{CONNECTION_TIMEOUT, GuestServer, MAX_CONCURRENT_CONNECTIONS};
+pub use server::{CONNECTION_TIMEOUT, GuestServer, MAX_CONCURRENT_CONNECTIONS, WRITE_TIMEOUT};
 pub use shim::{SHIM_FLAG, exec_shim_main};
 pub use startup::StartupEnvironment;
 pub use wire::{GuestHealth, MAX_FRAME_BYTES, MAX_REQUEST_FRAME_BYTES};

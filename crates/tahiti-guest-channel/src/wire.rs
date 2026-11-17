@@ -1,7 +1,8 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use tahiti_protocol::{
-    ExecRequest, FileEntry, FileListRequest, FileReadRequest, ProtocolVersion, Validate, negotiate,
+    DirectoryCreateRequest, ExecRequest, FileEntry, FileListRequest, FileReadRequest,
+    FileWriteRequest, ProtocolVersion, Validate, negotiate,
 };
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt};
 
@@ -21,6 +22,9 @@ pub(crate) enum GuestOperation {
     Cancel,
     Read,
     List,
+    /// Followed by [`WriteChunk`] frames once the guest answers `ready`.
+    Write,
+    Mkdir,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -34,6 +38,10 @@ pub(crate) struct GuestRequest {
     pub read: Option<FileReadRequest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub list: Option<FileListRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write: Option<FileWriteRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mkdir: Option<DirectoryCreateRequest>,
 }
 
 impl GuestRequest {
@@ -44,6 +52,8 @@ impl GuestRequest {
             exec: None,
             read: None,
             list: None,
+            write: None,
+            mkdir: None,
         }
     }
 
@@ -75,6 +85,50 @@ impl GuestRequest {
             ..Self::bare(GuestOperation::List)
         }
     }
+
+    pub(crate) fn write(request: FileWriteRequest) -> Self {
+        Self {
+            write: Some(request),
+            ..Self::bare(GuestOperation::Write)
+        }
+    }
+
+    pub(crate) fn mkdir(request: DirectoryCreateRequest) -> Self {
+        Self {
+            mkdir: Some(request),
+            ..Self::bare(GuestOperation::Mkdir)
+        }
+    }
+}
+
+/// Largest content chunk in one [`WriteChunk`] frame; its base64 form fits
+/// within [`MAX_REQUEST_FRAME_BYTES`].
+pub(crate) const MAX_WRITE_CHUNK_BYTES: usize = 32_768;
+
+/// One manager-to-guest frame of write content.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WriteChunk {
+    version: ProtocolVersion,
+    data: String,
+}
+
+impl WriteChunk {
+    pub(crate) fn new(version: ProtocolVersion, data: &[u8]) -> Self {
+        Self {
+            version,
+            data: STANDARD.encode(data),
+        }
+    }
+}
+
+/// Strictly decodes one content chunk. An empty or oversized chunk decodes,
+/// so the guest can answer it with an error instead of dropping the stream.
+pub(crate) fn decode_write_chunk(frame: &[u8]) -> Option<Vec<u8>> {
+    let body = complete_frame(frame, MAX_REQUEST_FRAME_BYTES)?;
+    let chunk: WriteChunk = serde_json::from_slice(body).ok()?;
+    chunk.version.validate().ok()?;
+    STANDARD.decode(chunk.data).ok()
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -251,16 +305,26 @@ pub(crate) fn decode_request(frame: &[u8]) -> Option<(GuestRequest, ProtocolVers
     let body = complete_frame(frame, MAX_REQUEST_FRAME_BYTES)?;
     let request: GuestRequest = serde_json::from_slice(body).ok()?;
     // Exactly the body belonging to the operation, and no other.
-    let bodies = (
+    let bodies = [
         request.exec.is_some(),
         request.read.is_some(),
         request.list.is_some(),
-    );
+        request.write.is_some(),
+        request.mkdir.is_some(),
+    ];
+    let only = |index: Option<usize>| {
+        bodies
+            .iter()
+            .enumerate()
+            .all(|(position, present)| *present == (Some(position) == index))
+    };
     let well_formed = match request.operation {
-        GuestOperation::Health => bodies == (false, false, false),
-        GuestOperation::Exec => bodies == (true, false, false),
-        GuestOperation::Read => bodies == (false, true, false),
-        GuestOperation::List => bodies == (false, false, true),
+        GuestOperation::Health => only(None),
+        GuestOperation::Exec => only(Some(0)),
+        GuestOperation::Read => only(Some(1)),
+        GuestOperation::List => only(Some(2)),
+        GuestOperation::Write => only(Some(3)),
+        GuestOperation::Mkdir => only(Some(4)),
         GuestOperation::Cancel => false,
     };
     if !well_formed {
@@ -322,6 +386,10 @@ pub(crate) enum FileFrameKind {
     Entry,
     End,
     Error,
+    /// The guest accepted a write request and awaits its content.
+    Ready,
+    Written,
+    Created,
 }
 
 /// One guest-to-manager frame of a read or list reply.
@@ -342,15 +410,33 @@ pub(crate) struct FileFrame {
     omitted: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     error: Option<FileError>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    created: Option<bool>,
 }
 
 /// A validated file reply event decoded by the manager.
 pub(crate) enum FileEvent {
     Data(Vec<u8>),
     Entry(FileEntry),
-    ReadEnd { size: u64, modified_unix_ms: u64 },
-    ListEnd { omitted: u32 },
+    ReadEnd {
+        size: u64,
+        modified_unix_ms: u64,
+    },
+    ListEnd {
+        omitted: u32,
+    },
     Error(FileError),
+    Ready,
+    Written {
+        size: u64,
+        sha256: String,
+        modified_unix_ms: u64,
+    },
+    Created {
+        created: bool,
+    },
 }
 
 impl FileFrame {
@@ -364,6 +450,8 @@ impl FileFrame {
             modified_unix_ms: None,
             omitted: None,
             error: None,
+            sha256: None,
+            created: None,
         }
     }
 
@@ -403,38 +491,86 @@ impl FileFrame {
         }
     }
 
+    pub(crate) const fn ready(version: ProtocolVersion) -> Self {
+        Self::empty(version, FileFrameKind::Ready)
+    }
+
+    pub(crate) fn written(
+        version: ProtocolVersion,
+        size: u64,
+        sha256: String,
+        modified_unix_ms: u64,
+    ) -> Self {
+        Self {
+            size: Some(size),
+            sha256: Some(sha256),
+            modified_unix_ms: Some(modified_unix_ms),
+            ..Self::empty(version, FileFrameKind::Written)
+        }
+    }
+
+    pub(crate) fn created(version: ProtocolVersion, created: bool) -> Self {
+        Self {
+            created: Some(created),
+            ..Self::empty(version, FileFrameKind::Created)
+        }
+    }
+
     fn into_event(self) -> Option<FileEvent> {
+        const DATA: usize = 0;
+        const ENTRY: usize = 1;
+        const SIZE: usize = 2;
+        const MODIFIED: usize = 3;
+        const OMITTED: usize = 4;
+        const ERROR: usize = 5;
+        const SHA256: usize = 6;
+        const CREATED: usize = 7;
         self.version.validate().ok()?;
-        let Self {
-            kind,
-            data,
-            entry,
-            size,
-            modified_unix_ms,
-            omitted,
-            error,
-            ..
-        } = self;
-        match (kind, data, entry, size, modified_unix_ms, omitted, error) {
-            (FileFrameKind::Data, Some(data), None, None, None, None, None) => {
-                Some(FileEvent::Data(STANDARD.decode(data).ok()?))
+        let present = [
+            self.data.is_some(),
+            self.entry.is_some(),
+            self.size.is_some(),
+            self.modified_unix_ms.is_some(),
+            self.omitted.is_some(),
+            self.error.is_some(),
+            self.sha256.is_some(),
+            self.created.is_some(),
+        ];
+        // Each kind carries exactly its own fields and no others.
+        let exactly = |fields: &[usize]| {
+            present
+                .iter()
+                .enumerate()
+                .all(|(field, set)| *set == fields.contains(&field))
+        };
+        match self.kind {
+            FileFrameKind::Data if exactly(&[DATA]) => {
+                Some(FileEvent::Data(STANDARD.decode(self.data?).ok()?))
             }
-            (FileFrameKind::Entry, None, Some(entry), None, None, None, None) => {
+            FileFrameKind::Entry if exactly(&[ENTRY]) => {
+                let entry = self.entry?;
                 entry.validate().ok()?;
                 Some(FileEvent::Entry(entry))
             }
-            (FileFrameKind::End, None, None, Some(size), Some(modified_unix_ms), None, None) => {
-                Some(FileEvent::ReadEnd {
-                    size,
-                    modified_unix_ms,
+            FileFrameKind::End if exactly(&[SIZE, MODIFIED]) => Some(FileEvent::ReadEnd {
+                size: self.size?,
+                modified_unix_ms: self.modified_unix_ms?,
+            }),
+            FileFrameKind::End if exactly(&[OMITTED]) => Some(FileEvent::ListEnd {
+                omitted: self.omitted?,
+            }),
+            FileFrameKind::Error if exactly(&[ERROR]) => Some(FileEvent::Error(self.error?)),
+            FileFrameKind::Ready if exactly(&[]) => Some(FileEvent::Ready),
+            FileFrameKind::Written if exactly(&[SIZE, SHA256, MODIFIED]) => {
+                Some(FileEvent::Written {
+                    size: self.size?,
+                    sha256: self.sha256?,
+                    modified_unix_ms: self.modified_unix_ms?,
                 })
             }
-            (FileFrameKind::End, None, None, None, None, Some(omitted), None) => {
-                Some(FileEvent::ListEnd { omitted })
-            }
-            (FileFrameKind::Error, None, None, None, None, None, Some(error)) => {
-                Some(FileEvent::Error(error))
-            }
+            FileFrameKind::Created if exactly(&[CREATED]) => Some(FileEvent::Created {
+                created: self.created?,
+            }),
             _ => None,
         }
     }

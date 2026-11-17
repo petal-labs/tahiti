@@ -18,6 +18,9 @@ pub enum GuestChannelErrorCode {
     NotADirectory,
     IsADirectory,
     UnsupportedFileType,
+    AlreadyExists,
+    QuotaExceeded,
+    ChecksumMismatch,
     Privileged,
     Internal,
 }
@@ -138,6 +141,30 @@ impl GuestChannelError {
             GuestChannelErrorCode::UnsupportedFileType,
             ErrorCode::InvalidRequest,
             "workspace path has an unsupported file type",
+        )
+    }
+
+    pub(crate) fn already_exists() -> Self {
+        Self::new(
+            GuestChannelErrorCode::AlreadyExists,
+            ErrorCode::InvalidRequest,
+            "workspace path already exists",
+        )
+    }
+
+    pub(crate) fn quota_exceeded() -> Self {
+        Self::new(
+            GuestChannelErrorCode::QuotaExceeded,
+            ErrorCode::Internal,
+            "workspace disk quota is exhausted",
+        )
+    }
+
+    pub(crate) fn checksum_mismatch() -> Self {
+        Self::new(
+            GuestChannelErrorCode::ChecksumMismatch,
+            ErrorCode::InvalidRequest,
+            "written content does not match its checksum",
         )
     }
 

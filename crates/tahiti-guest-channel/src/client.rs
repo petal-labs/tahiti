@@ -7,7 +7,8 @@ use rustls_pki_types::ServerName;
 use tahiti_auth::AuthorizationContext;
 use tahiti_manager::{Clock, LeaseManager, LeaseTarget, ManagerErrorCode, StateStore};
 use tahiti_protocol::{
-    ExecRequest, FileListRequest, FileListing, FileReadRequest, FileReadResult, MAX_LIST_ENTRIES,
+    DirectoryCreateRequest, DirectoryCreateResult, ExecRequest, FileListRequest, FileListing,
+    FileReadRequest, FileReadResult, FileWriteRequest, FileWriteResult, MAX_LIST_ENTRIES,
     ProtocolVersion, Validate,
 };
 use tokio::{
@@ -19,14 +20,15 @@ use tokio_rustls::{TlsConnector, client::TlsStream};
 use crate::{
     CONNECTION_TIMEOUT, CancelReason, ExecAuditEvent, ExecAuditOutcome, ExecAuditSink,
     ExecTermination, GuestBinding, GuestChannelError, GuestChannelErrorCode, GuestHealth,
-    MAX_OUTPUT_BYTES, ManagerCredential, OutputStream,
+    MAX_OUTPUT_BYTES, ManagerCredential, OutputStream, WRITE_TIMEOUT,
     clock::ClockTimeProvider,
     crypto_provider,
     exec::{has_exec_scope, validate_exec_request},
-    files::has_read_scope,
+    files::{has_read_scope, has_write_scope, sha256_hex},
     wire::{
         ExecEvent, FileEvent, GuestRequest, MAX_FRAME_BYTES, MAX_REQUEST_FRAME_BYTES,
-        decode_exec_event, decode_file_event, decode_health, encode_frame, read_frame,
+        MAX_WRITE_CHUNK_BYTES, WriteChunk, decode_exec_event, decode_file_event, decode_health,
+        encode_frame, read_frame,
     },
 };
 
@@ -35,7 +37,7 @@ type GuestStream = BufReader<TlsStream<TcpStream>>;
 /// How often a running exec re-checks the lease and credential.
 const LEASE_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
-/// Everything needed to reach one guest for file reads and listings.
+/// Everything needed to reach one guest for file operations.
 pub struct FileSession<'a, S, M> {
     pub manager: &'a LeaseManager<S, M>,
     pub authorization: &'a AuthorizationContext,
@@ -320,7 +322,11 @@ impl<C: Clock + 'static> GuestChannelClient<C> {
         request
             .validate()
             .map_err(|_error| GuestChannelError::invalid_request())?;
-        self.authorize_files(session, &request.sandbox_id, &request.scopes)?;
+        self.authorize_files(
+            session,
+            &request.sandbox_id,
+            has_read_scope(&request.scopes),
+        )?;
         let frame = encode_frame(
             &GuestRequest::read(request.clone()),
             MAX_REQUEST_FRAME_BYTES,
@@ -357,9 +363,7 @@ impl<C: Clock + 'static> GuestChannelClient<C> {
                         return Ok(result);
                     }
                     FileEvent::Error(error) if first => return Err(error.into_channel_error()),
-                    FileEvent::Error(_) | FileEvent::Entry(_) | FileEvent::ListEnd { .. } => {
-                        return Err(GuestChannelError::invalid_response());
-                    }
+                    _ => return Err(GuestChannelError::invalid_response()),
                 }
                 first = false;
             }
@@ -382,7 +386,11 @@ impl<C: Clock + 'static> GuestChannelClient<C> {
         request
             .validate()
             .map_err(|_error| GuestChannelError::invalid_request())?;
-        self.authorize_files(session, &request.sandbox_id, &request.scopes)?;
+        self.authorize_files(
+            session,
+            &request.sandbox_id,
+            has_read_scope(&request.scopes),
+        )?;
         let frame = encode_frame(
             &GuestRequest::list(request.clone()),
             MAX_REQUEST_FRAME_BYTES,
@@ -413,11 +421,134 @@ impl<C: Clock + 'static> GuestChannelClient<C> {
                         return Ok(listing);
                     }
                     FileEvent::Error(error) if first => return Err(error.into_channel_error()),
-                    FileEvent::Error(_) | FileEvent::Data(_) | FileEvent::ReadEnd { .. } => {
-                        return Err(GuestChannelError::invalid_response());
-                    }
+                    _ => return Err(GuestChannelError::invalid_response()),
                 }
                 first = false;
+            }
+        })
+        .await
+        .map_err(|_elapsed| GuestChannelError::unavailable())?
+    }
+
+    /// Atomically creates, or with `overwrite` replaces, one workspace file on
+    /// the guest bound to an active owner lease. `content` must match the
+    /// request's declared size and SHA-256. Success means the content is
+    /// durable under the path; any error before that leaves the target as it
+    /// was.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidRequest` for an invalid request or mismatched content,
+    /// `Forbidden` without the `fs.write` scope or for another sandbox,
+    /// `AlreadyExists`, `QuotaExceeded`, `ChecksumMismatch`, the path errors of
+    /// [`GuestChannelClient::read_file`], and the channel errors of
+    /// [`GuestChannelClient::health_check`].
+    pub async fn write_file<S: StateStore, M: Clock>(
+        &self,
+        session: &FileSession<'_, S, M>,
+        request: &FileWriteRequest,
+        content: &[u8],
+    ) -> Result<FileWriteResult, GuestChannelError> {
+        request
+            .validate()
+            .map_err(|_error| GuestChannelError::invalid_request())?;
+        if content.len() as u64 != request.size || sha256_hex(content) != request.sha256 {
+            return Err(GuestChannelError::invalid_request());
+        }
+        self.authorize_files(
+            session,
+            &request.sandbox_id,
+            has_write_scope(&request.scopes),
+        )?;
+        let frame = encode_frame(
+            &GuestRequest::write(request.clone()),
+            MAX_REQUEST_FRAME_BYTES,
+        )?;
+        let mut stream = self.open_files(session, &frame).await?;
+        tokio::time::timeout(WRITE_TIMEOUT, async {
+            match next_file_event(&mut stream, true).await? {
+                FileEvent::Ready => {}
+                FileEvent::Error(error) => return Err(error.into_channel_error()),
+                _ => return Err(GuestChannelError::invalid_response()),
+            }
+            let version = ProtocolVersion::current();
+            for chunk in content.chunks(MAX_WRITE_CHUNK_BYTES) {
+                let frame =
+                    encode_frame(&WriteChunk::new(version, chunk), MAX_REQUEST_FRAME_BYTES)?;
+                stream
+                    .write_all(&frame)
+                    .await
+                    .map_err(|_error| GuestChannelError::unavailable())?;
+            }
+            stream
+                .flush()
+                .await
+                .map_err(|_error| GuestChannelError::unavailable())?;
+            match next_file_event(&mut stream, false).await? {
+                FileEvent::Written {
+                    size,
+                    sha256,
+                    modified_unix_ms,
+                } => {
+                    expect_end_of_stream(&mut stream).await?;
+                    if size != request.size || sha256 != request.sha256 {
+                        return Err(GuestChannelError::invalid_response());
+                    }
+                    let result = FileWriteResult {
+                        version,
+                        size,
+                        sha256,
+                        modified_unix_ms,
+                    };
+                    result
+                        .validate()
+                        .map_err(|_error| GuestChannelError::invalid_response())?;
+                    Ok(result)
+                }
+                FileEvent::Error(error) => Err(error.into_channel_error()),
+                _ => Err(GuestChannelError::invalid_response()),
+            }
+        })
+        .await
+        .map_err(|_elapsed| GuestChannelError::unavailable())?
+    }
+
+    /// Creates one workspace directory, and with `parents` its missing
+    /// parents, on the guest bound to an active owner lease.
+    ///
+    /// # Errors
+    ///
+    /// `AlreadyExists` when the path exists and `parents` is false, and the
+    /// scope and path errors of [`GuestChannelClient::write_file`].
+    pub async fn create_directory<S: StateStore, M: Clock>(
+        &self,
+        session: &FileSession<'_, S, M>,
+        request: &DirectoryCreateRequest,
+    ) -> Result<DirectoryCreateResult, GuestChannelError> {
+        request
+            .validate()
+            .map_err(|_error| GuestChannelError::invalid_request())?;
+        self.authorize_files(
+            session,
+            &request.sandbox_id,
+            has_write_scope(&request.scopes),
+        )?;
+        let frame = encode_frame(
+            &GuestRequest::mkdir(request.clone()),
+            MAX_REQUEST_FRAME_BYTES,
+        )?;
+        let mut stream = self.open_files(session, &frame).await?;
+        tokio::time::timeout(CONNECTION_TIMEOUT, async {
+            match next_file_event(&mut stream, true).await? {
+                FileEvent::Created { created } => {
+                    expect_end_of_stream(&mut stream).await?;
+                    Ok(DirectoryCreateResult {
+                        version: ProtocolVersion::current(),
+                        created,
+                    })
+                }
+                FileEvent::Error(error) => Err(error.into_channel_error()),
+                _ => Err(GuestChannelError::invalid_response()),
             }
         })
         .await
@@ -428,7 +559,7 @@ impl<C: Clock + 'static> GuestChannelClient<C> {
         &self,
         session: &FileSession<'_, S, M>,
         sandbox_id: &str,
-        scopes: &[String],
+        scoped: bool,
     ) -> Result<(), GuestChannelError> {
         self.authorize(
             session.manager,
@@ -436,7 +567,7 @@ impl<C: Clock + 'static> GuestChannelClient<C> {
             session.target,
             session.credential,
         )?;
-        if sandbox_id != session.target.sandbox_id() || !has_read_scope(scopes) {
+        if sandbox_id != session.target.sandbox_id() || !scoped {
             return Err(GuestChannelError::forbidden());
         }
         Ok(())
