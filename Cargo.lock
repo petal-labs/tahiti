@@ -1554,6 +1554,7 @@ dependencies = [
  "tahiti-auth",
  "tahiti-credentials",
  "tahiti-manager",
+ "zeroize",
 ]
 
 [[package]]
