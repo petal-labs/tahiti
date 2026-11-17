@@ -357,6 +357,33 @@ jobs:
           TAHITI_QUOTA_DIR: /mnt/tahiti-quota
         run: ./scripts/verify-phase2-gate.sh
 
+  network-baseline:
+    name: Network deny-all baseline
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Restore locked Cargo downloads
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+          key: ${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - name: Verify network baseline contract
+        run: ./tests/network_baseline_contract.sh
+      - name: Test the egress probe
+        run: cargo test -p tahiti-egress-probe --all-targets
+      - name: Install nftables
+        run: sudo apt-get install -y --no-install-recommends nftables
+      - name: Prove deny-all against a guest fixture
+        run: |
+          cargo build -p tahiti-egress-probe
+          sudo tests/network_baseline_fixture.sh target/debug/tahiti-egress-probe
+
   threat-probes:
     name: Threat probes (container-vm)
     runs-on: ubuntu-24.04
