@@ -87,6 +87,50 @@ pub enum EgressDecision {
     /// The grant's lease was released, expired, or replaced.
     InactiveLease,
     MalformedRequest,
+    /// The allowlisted destination's certificate did not verify, or it could
+    /// not be reached.
+    UpstreamFailed,
+    /// A redirect inside the tunnel passed the full destination policy.
+    RedirectAllowed,
+    /// A redirect was replaced by a 403 before reaching the guest.
+    RedirectDenied,
+    /// Traffic inside the tunnel was not plain HTTP/1.1 to the destination.
+    ProtocolDenied,
+}
+
+/// Why a redirect was withheld from the guest.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RedirectDenial {
+    /// `https` to `http`.
+    Downgrade,
+    /// Userinfo in the target URL.
+    Credentials,
+    /// Any scheme other than `https` and `http`.
+    UnsupportedScheme,
+    IpLiteral,
+    /// Not a valid reference, a numeric host, a backslash, or over 2 KiB.
+    Malformed,
+    NotAllowed,
+    UnsafeAddress,
+    ResolutionFailed,
+    /// More than [`crate::MAX_REDIRECTS`] redirects in one tunnel.
+    LimitExceeded,
+}
+
+/// Why traffic inside a tunnel was refused.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProtocolDenial {
+    /// The guest did not complete TLS 1.2+ with ALPN `http/1.1` (or none).
+    TlsHandshake,
+    /// Bytes that do not parse as HTTP/1.x.
+    NotHttp,
+    /// `CONNECT` inside the tunnel.
+    NestedConnect,
+    /// WebSocket, `h2c`, or any other protocol upgrade.
+    Upgrade,
+    /// The request named a host, port, or scheme other than the tunnel's.
+    HostMismatch,
+    MissingHost,
 }
 
 /// One authorization decision. It is recorded before any upstream
@@ -98,6 +142,8 @@ pub struct EgressAuditEvent {
     pub(crate) destination: Option<String>,
     pub(crate) resolved: Vec<IpAddr>,
     pub(crate) pinned: Option<SocketAddr>,
+    pub(crate) redirect_denial: Option<RedirectDenial>,
+    pub(crate) protocol_denial: Option<ProtocolDenial>,
     pub(crate) at_unix_ms: u64,
 }
 
@@ -129,6 +175,18 @@ impl EgressAuditEvent {
     #[must_use]
     pub const fn pinned(&self) -> Option<SocketAddr> {
         self.pinned
+    }
+
+    /// Why a redirect was withheld, for [`EgressDecision::RedirectDenied`].
+    #[must_use]
+    pub const fn redirect_denial(&self) -> Option<RedirectDenial> {
+        self.redirect_denial
+    }
+
+    /// Why tunnel traffic was refused, for [`EgressDecision::ProtocolDenied`].
+    #[must_use]
+    pub const fn protocol_denial(&self) -> Option<ProtocolDenial> {
+        self.protocol_denial
     }
 
     #[must_use]
