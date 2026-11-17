@@ -17,8 +17,8 @@ use tahiti_protocol::{ProtocolVersion, SandboxSpec, SandboxState};
 
 use crate::{
     KubernetesDriverConfig, KubernetesSandboxDriver,
-    api::{ApiError, ApiFuture, SandboxApi},
-    map_state, render_sandbox,
+    api::{ApiError, ApiFuture, ResourceApi},
+    map_state, render_isolation_policy, render_sandbox,
 };
 
 const TENANT_LABEL: &str = "tahiti.dev/tenant";
@@ -115,7 +115,7 @@ fn conditions_map_to_stable_protocol_states() {
 #[tokio::test]
 async fn valid_request_creates_owned_sandbox_and_reaches_ready() {
     let api = Arc::new(FakeApi::default());
-    let driver = KubernetesSandboxDriver::with_api(api.clone());
+    let driver = driver_for(api.clone());
     let authorization = authorization();
     let request = spec("registry.test/workload@sha256:111");
     let cancellation = CancellationToken::new();
@@ -138,7 +138,7 @@ async fn valid_request_creates_owned_sandbox_and_reaches_ready() {
 #[tokio::test]
 async fn phase_one_gate_releases_and_reaps_after_manager_restart() {
     let api = Arc::new(FakeApi::default());
-    let driver = KubernetesSandboxDriver::with_api(api.clone());
+    let driver = driver_for(api.clone());
     let authorization = authorization();
     let cancellation = CancellationToken::new();
     let store = MemoryStateStore::new();
@@ -192,7 +192,7 @@ async fn phase_one_gate_releases_and_reaps_after_manager_restart() {
 #[tokio::test]
 async fn retries_are_idempotent_but_conflicting_specs_fail() {
     let api = Arc::new(FakeApi::default());
-    let driver = KubernetesSandboxDriver::with_api(api.clone());
+    let driver = driver_for(api.clone());
     let authorization = authorization();
     let cancellation = CancellationToken::new();
     let original = spec("registry.test/workload@sha256:111");
@@ -221,7 +221,7 @@ async fn retries_are_idempotent_but_conflicting_specs_fail() {
 #[tokio::test]
 async fn destroy_checks_ownership_and_deletes_only_the_exact_resource() {
     let api = Arc::new(FakeApi::default());
-    let driver = KubernetesSandboxDriver::with_api(api.clone());
+    let driver = driver_for(api.clone());
     let authorization = authorization();
     let cancellation = CancellationToken::new();
 
@@ -255,7 +255,7 @@ async fn destroy_checks_ownership_and_deletes_only_the_exact_resource() {
 #[tokio::test]
 async fn tampered_ownership_fails_closed_without_deleting() {
     let api = Arc::new(FakeApi::default());
-    let driver = KubernetesSandboxDriver::with_api(api.clone());
+    let driver = driver_for(api.clone());
     let authorization = authorization();
     let cancellation = CancellationToken::new();
 
@@ -289,7 +289,7 @@ async fn tampered_ownership_fails_closed_without_deleting() {
 #[tokio::test]
 async fn status_never_reports_ready_after_runtime_is_weakened() {
     let api = Arc::new(FakeApi::default());
-    let driver = KubernetesSandboxDriver::with_api(api.clone());
+    let driver = driver_for(api.clone());
     let authorization = authorization();
     let cancellation = CancellationToken::new();
 
@@ -316,7 +316,7 @@ async fn status_never_reports_ready_after_runtime_is_weakened() {
 #[tokio::test]
 async fn cancellation_prevents_create_and_destroy_mutations() {
     let api = Arc::new(FakeApi::default());
-    let driver = KubernetesSandboxDriver::with_api(api.clone());
+    let driver = driver_for(api.clone());
     let authorization = authorization();
     let cancelled = CancellationToken::new();
     cancelled.cancel();
@@ -343,7 +343,7 @@ async fn cancellation_prevents_create_and_destroy_mutations() {
 #[tokio::test]
 async fn leased_resource_is_observed_and_reaped_with_uid_precondition() {
     let api = Arc::new(FakeApi::default());
-    let driver = KubernetesSandboxDriver::with_api(api.clone());
+    let driver = driver_for(api.clone());
     let cancellation = CancellationToken::new();
     driver
         .create_leased(
@@ -372,7 +372,7 @@ async fn leased_resource_is_observed_and_reaped_with_uid_precondition() {
 #[tokio::test]
 async fn altered_labels_cannot_be_reaped() {
     let api = Arc::new(FakeApi::default());
-    let driver = KubernetesSandboxDriver::with_api(api.clone());
+    let driver = driver_for(api.clone());
     let cancellation = CancellationToken::new();
     driver
         .create_leased(
@@ -404,7 +404,7 @@ async fn altered_labels_cannot_be_reaped() {
 #[tokio::test]
 async fn cross_workspace_and_stale_observations_cannot_delete() {
     let api = Arc::new(FakeApi::default());
-    let driver = KubernetesSandboxDriver::with_api(api.clone());
+    let driver = driver_for(api.clone());
     let cancellation = CancellationToken::new();
     driver
         .create_leased(
@@ -502,6 +502,7 @@ struct FakeState {
     deleted: Vec<String>,
     deleted_uids: Vec<String>,
     create_attempts: usize,
+    fail_creates: bool,
 }
 
 impl FakeApi {
@@ -567,12 +568,20 @@ impl FakeApi {
         self.state.lock().expect("fake lock").deleted_uids.clone()
     }
 
+    fn fail_creates(&self) {
+        self.state.lock().expect("fake lock").fail_creates = true;
+    }
+
+    fn remove(&self, name: &str) {
+        self.state.lock().expect("fake lock").resources.remove(name);
+    }
+
     fn create_attempts(&self) -> usize {
         self.state.lock().expect("fake lock").create_attempts
     }
 }
 
-impl SandboxApi for FakeApi {
+impl ResourceApi for FakeApi {
     fn create(&self, manifest: Value) -> ApiFuture<'_, Value> {
         Box::pin(async move {
             let name = manifest["metadata"]["name"]
@@ -581,6 +590,9 @@ impl SandboxApi for FakeApi {
                 .to_owned();
             let mut state = self.state.lock().expect("fake lock");
             state.create_attempts += 1;
+            if state.fail_creates {
+                return Err(ApiError::Failed);
+            }
             if state.resources.contains_key(&name) {
                 return Err(ApiError::AlreadyExists);
             }
@@ -618,4 +630,138 @@ impl SandboxApi for FakeApi {
             Ok(())
         })
     }
+}
+
+fn driver_for(api: Arc<FakeApi>) -> KubernetesSandboxDriver {
+    KubernetesSandboxDriver::with_apis(api, Arc::new(FakeApi::default()))
+}
+
+const ISOLATION_POLICY: &str = "tahiti-sandbox-isolation";
+
+#[test]
+fn isolation_policy_denies_all_traffic_for_every_sandbox_pod() {
+    let policy = render_isolation_policy();
+    assert_eq!(policy["apiVersion"], "networking.k8s.io/v1");
+    assert_eq!(policy["kind"], "NetworkPolicy");
+    assert_eq!(policy["metadata"]["name"], ISOLATION_POLICY);
+    assert_eq!(
+        policy["spec"]["podSelector"],
+        json!({"matchLabels": {"app.kubernetes.io/managed-by": "tahiti"}})
+    );
+    assert_eq!(policy["spec"]["policyTypes"], json!(["Ingress", "Egress"]));
+    assert!(
+        policy["spec"].get("ingress").is_none(),
+        "no ingress is allowed"
+    );
+    assert!(
+        policy["spec"].get("egress").is_none(),
+        "no egress is allowed"
+    );
+
+    let sandbox = render_sandbox(&authorization(), &spec("registry.test/workload@sha256:111"))
+        .expect("render");
+    assert_eq!(
+        sandbox["spec"]["podTemplate"]["metadata"]["labels"]["app.kubernetes.io/managed-by"],
+        "tahiti",
+        "every sandbox pod is selected by the isolation policy"
+    );
+}
+
+#[tokio::test]
+async fn sandboxes_are_created_only_after_isolation_is_in_place() {
+    let sandboxes = Arc::new(FakeApi::default());
+    let policies = Arc::new(FakeApi::default());
+    policies.fail_creates();
+    let driver = KubernetesSandboxDriver::with_apis(sandboxes.clone(), policies.clone());
+    let cancellation = CancellationToken::new();
+    let request = spec("registry.test/workload@sha256:111");
+
+    let error = driver
+        .create(&authorization(), &request, &cancellation)
+        .await
+        .expect_err("no isolation, no sandbox");
+    assert_eq!(error.code(), DriverErrorCode::Internal);
+    let error = driver
+        .create_leased(&authorization(), &request, "lease-1", &cancellation)
+        .await
+        .expect_err("no isolation, no leased sandbox");
+    assert_eq!(error.code(), DriverErrorCode::Internal);
+    assert_eq!(sandboxes.create_attempts(), 0);
+
+    let policies = Arc::new(FakeApi::default());
+    let driver = KubernetesSandboxDriver::with_apis(sandboxes.clone(), policies.clone());
+    driver
+        .create(&authorization(), &request, &cancellation)
+        .await
+        .expect("isolated create");
+    assert!(policies.contains(ISOLATION_POLICY));
+    let mut other = spec("registry.test/workload@sha256:111");
+    other.sandbox_id = "sandbox-2".to_owned();
+    driver
+        .create(&authorization(), &other, &cancellation)
+        .await
+        .expect("an existing intact policy is reused");
+    assert_eq!(policies.create_attempts(), 2);
+}
+
+#[tokio::test]
+async fn weakened_or_missing_isolation_blocks_create_and_ready() {
+    let request = spec("registry.test/workload@sha256:111");
+    let cancellation = CancellationToken::new();
+    let weakened = [
+        ("egress", json!([{}])),
+        (
+            "ingress",
+            json!([{"from": [{"ipBlock": {"cidr": "0.0.0.0/0"}}]}]),
+        ),
+        ("policyTypes", json!(["Ingress"])),
+        (
+            "podSelector",
+            json!({"matchLabels": {"app.kubernetes.io/managed-by": "other"}}),
+        ),
+        ("podSelector", json!({})),
+    ];
+    for (field, value) in &weakened {
+        let sandboxes = Arc::new(FakeApi::default());
+        let policies = Arc::new(FakeApi::default());
+        let mut policy = render_isolation_policy();
+        policy["spec"][*field] = value.clone();
+        policies.insert(ISOLATION_POLICY, policy);
+        let driver = KubernetesSandboxDriver::with_apis(sandboxes.clone(), policies);
+        let error = driver
+            .create(&authorization(), &request, &cancellation)
+            .await
+            .expect_err("weakened isolation");
+        assert_eq!(error.code(), DriverErrorCode::Internal, "{field}");
+        assert_eq!(sandboxes.create_attempts(), 0, "{field}");
+    }
+
+    let sandboxes = Arc::new(FakeApi::default());
+    let policies = Arc::new(FakeApi::default());
+    let driver = KubernetesSandboxDriver::with_apis(sandboxes.clone(), policies.clone());
+    driver
+        .create(&authorization(), &request, &cancellation)
+        .await
+        .expect("create");
+    sandboxes.mark_ready(&sandboxes.only_name());
+    let ready = driver
+        .status(&authorization(), &target(), &cancellation)
+        .await
+        .expect("status");
+    assert_eq!(ready.state, SandboxState::Ready);
+
+    let mut tampered = render_isolation_policy();
+    tampered["spec"]["egress"] = json!([{}]);
+    policies.insert(ISOLATION_POLICY, tampered);
+    let error = driver
+        .status(&authorization(), &target(), &cancellation)
+        .await
+        .expect_err("never Ready with open egress");
+    assert_eq!(error.code(), DriverErrorCode::Internal);
+    policies.remove(ISOLATION_POLICY);
+    let error = driver
+        .status(&authorization(), &target(), &cancellation)
+        .await
+        .expect_err("never Ready without isolation");
+    assert_eq!(error.code(), DriverErrorCode::Internal);
 }

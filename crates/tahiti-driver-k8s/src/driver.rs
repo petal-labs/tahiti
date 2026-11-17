@@ -9,25 +9,37 @@ use tahiti_driver::{
 use tahiti_protocol::{SandboxSpec, SandboxState, SandboxStatus, negotiate};
 
 use crate::{
-    api::{ApiError, KubeSandboxApi, SandboxApi},
+    api::{ApiError, KubeResourceApi, ResourceApi},
     config::KubernetesDriverConfig,
     manifest::{
-        is_hardened, owns, owns_reconciliation, reconciliation_name, render_leased_sandbox,
-        render_sandbox, resource_name, spec_matches,
+        ISOLATION_POLICY_NAME, is_hardened, is_isolating, owns, owns_reconciliation,
+        reconciliation_name, render_isolation_policy, render_leased_sandbox, render_sandbox,
+        resource_name, spec_matches,
     },
     state::map_state,
 };
 
 pub struct KubernetesSandboxDriver {
-    api: Arc<dyn SandboxApi>,
+    api: Arc<dyn ResourceApi>,
+    policies: Arc<dyn ResourceApi>,
 }
 
 impl KubernetesSandboxDriver {
     /// Creates a driver from an existing Kubernetes client.
+    ///
+    /// The client needs `create` and `get` on `networkpolicies` in the
+    /// namespace in addition to the Sandbox resource permissions.
     #[must_use]
     pub fn new(client: Client, config: &KubernetesDriverConfig) -> Self {
         Self {
-            api: Arc::new(KubeSandboxApi::new(client, config.namespace())),
+            api: Arc::new(KubeResourceApi::sandboxes(
+                client.clone(),
+                config.namespace(),
+            )),
+            policies: Arc::new(KubeResourceApi::network_policies(
+                client,
+                config.namespace(),
+            )),
         }
     }
 
@@ -44,8 +56,32 @@ impl KubernetesSandboxDriver {
     }
 
     #[cfg(test)]
-    pub(crate) fn with_api(api: Arc<dyn SandboxApi>) -> Self {
-        Self { api }
+    pub(crate) fn with_apis(api: Arc<dyn ResourceApi>, policies: Arc<dyn ResourceApi>) -> Self {
+        Self { api, policies }
+    }
+
+    /// Ensures the namespace isolation policy exists and still denies all
+    /// traffic before any sandbox can be created. An existing policy is
+    /// verified, never repaired: a weakened one fails closed.
+    async fn ensure_isolation(&self) -> Result<(), DriverError> {
+        match self.policies.create(render_isolation_policy()).await {
+            Ok(_created) => Ok(()),
+            Err(ApiError::AlreadyExists) => self.verify_isolation().await,
+            Err(error) => Err(map_isolation_error(error)),
+        }
+    }
+
+    async fn verify_isolation(&self) -> Result<(), DriverError> {
+        let policy = self
+            .policies
+            .get(ISOLATION_POLICY_NAME)
+            .await
+            .map_err(map_isolation_error)?;
+        if is_isolating(&policy) {
+            Ok(())
+        } else {
+            Err(DriverError::internal())
+        }
     }
 
     async fn create_inner(
@@ -57,6 +93,8 @@ impl KubernetesSandboxDriver {
         check_cancelled(cancellation)?;
         let version = negotiate(spec.version).map_err(|_error| DriverError::invalid_request())?;
         let manifest = render_sandbox(authorization, spec)?;
+        self.ensure_isolation().await?;
+        check_cancelled(cancellation)?;
         let result = self.api.create(manifest).await;
         check_cancelled(cancellation)?;
         let resource = match result {
@@ -109,10 +147,10 @@ impl KubernetesSandboxDriver {
             lease_id,
             &spec.sandbox_id,
         )?;
-        let result = self
-            .api
-            .create(render_leased_sandbox(authorization, spec, lease_id)?)
-            .await;
+        let manifest = render_leased_sandbox(authorization, spec, lease_id)?;
+        self.ensure_isolation().await?;
+        check_cancelled(cancellation)?;
+        let result = self.api.create(manifest).await;
         check_cancelled(cancellation)?;
         let resource = match result {
             Ok(resource) => resource,
@@ -196,6 +234,9 @@ impl KubernetesSandboxDriver {
         if !is_hardened(&resource) {
             return Err(DriverError::internal());
         }
+        // A sandbox whose network isolation is missing or weakened is never
+        // reported, so it can never be handed out as Ready.
+        self.verify_isolation().await?;
         Ok(status(
             target.version(),
             target.sandbox_id(),
@@ -323,6 +364,11 @@ fn map_api_error(error: ApiError) -> DriverError {
         ApiError::AlreadyExists => DriverError::conflict(),
         ApiError::Failed => DriverError::internal(),
     }
+}
+
+/// A missing policy or an API failure both mean isolation is not proven.
+fn map_isolation_error(_error: ApiError) -> DriverError {
+    DriverError::internal()
 }
 
 fn status(
