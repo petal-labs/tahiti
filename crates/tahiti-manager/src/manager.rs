@@ -44,6 +44,15 @@ impl<S: StateStore, C: Clock> LeaseManager<S, C> {
         })
     }
 
+    /// Reads the same trusted clock used for lease decisions.
+    ///
+    /// # Errors
+    ///
+    /// Returns a sanitized internal error when trusted time is unavailable.
+    pub fn now_unix_ms(&self) -> Result<u64, ManagerError> {
+        self.clock.now_unix_ms()
+    }
+
     /// Acquires exclusive ownership of a sandbox.
     ///
     /// # Errors

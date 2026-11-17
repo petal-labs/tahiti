@@ -1,0 +1,20 @@
+[package]
+name = "tahiti-broker"
+description = "Identity, lease, and scope authorization for trusted connector brokers"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde = { version = "1.0.228", features = ["derive"] }
+tahiti-auth = { version = "0.1.0", path = "../tahiti-auth" }
+tahiti-credentials = { version = "0.1.0", path = "../tahiti-credentials" }
+tahiti-manager = { version = "0.1.0", path = "../tahiti-manager" }
+
+[dev-dependencies]
+serde_json = "1.0.145"
+
+[lints]
+workspace = true
