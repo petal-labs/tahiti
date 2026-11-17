@@ -38,6 +38,8 @@ cargo deny --offline --locked --all-features check advisories bans licenses sour
 ./scripts/verify-phase1-gate.sh
 ./tests/phase2_exit_gate_contract.sh
 TAHITI_QUOTA_DIR=<small tmpfs> ./scripts/verify-phase2-gate.sh  # Linux only
+./tests/network_baseline_contract.sh
+sudo tests/network_baseline_fixture.sh target/debug/tahiti-egress-probe  # Linux only
 ./scripts/test-security-gates.sh unsafe
 ./scripts/test-security-gates.sh dependency
 cargo test -p tahiti-protocol --test protocol_contract
@@ -74,3 +76,6 @@ The reproducible lifecycle and security-negative Phase 1 exit evidence is in
 [`docs/phase1-exit-gate.md`](docs/phase1-exit-gate.md).
 The Phase 2 exec, file, and isolation exit evidence is in
 [`docs/phase2-exit-gate.md`](docs/phase2-exit-gate.md).
+The node-enforced deny-all network baseline is documented in
+[`docs/network-baseline.md`](docs/network-baseline.md) and
+[`docs/adr/018-node-network-baseline.md`](docs/adr/018-node-network-baseline.md).
