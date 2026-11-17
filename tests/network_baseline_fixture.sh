@@ -39,6 +39,8 @@ cleanup() {
   ip netns delete tahiti-pod-a 2>/dev/null || true
   ip netns delete tahiti-pod-b 2>/dev/null || true
   ip link delete tahiti-br0 2>/dev/null || true
+  ip netns delete tahiti-proxy 2>/dev/null || true
+  ip link delete tahiti-x0 2>/dev/null || true
   # Word splitting is intended: LISTENERS holds several PIDs.
   # shellcheck disable=SC2086
   [[ -n "${LISTENERS:-}" ]] && kill ${LISTENERS} 2>/dev/null || true
@@ -234,5 +236,72 @@ lateral --expect reachable || fail 'bridged control cannot reach its peer'
 lateral --expect denied || fail 'a pod reached its bridged peer through the ruleset'
 for peer in a b; do ip netns delete "tahiti-pod-${peer}"; done
 ip link delete tahiti-br0
+
+echo '== proxy exception: guests reach only the proxy address and port'
+# An off-node proxy, routed through the host like any other destination.
+ip netns add tahiti-proxy
+ip link add tahiti-x0 type veth peer name eth0 netns tahiti-proxy
+ip addr add 10.250.0.1/30 dev tahiti-x0
+ip -6 addr add fd00:fa::1/64 dev tahiti-x0 nodad
+ip link set tahiti-x0 up
+ip netns exec tahiti-proxy ip link set lo up
+ip netns exec tahiti-proxy ip addr add 10.250.0.2/30 dev eth0
+ip netns exec tahiti-proxy ip -6 addr add fd00:fa::2/64 dev eth0 nodad
+ip netns exec tahiti-proxy ip link set eth0 up
+ip netns exec tahiti-proxy ip route add default via 10.250.0.1
+ip netns exec tahiti-proxy ip -6 route add default via fd00:fa::1
+# Arrivals on anything but TCP 3128 are logged, so one-way leaks are caught
+# even when no reply could come back.
+ARRIVALS="$(mktemp)"
+ip netns exec tahiti-proxy python3 -c '
+import socket, sys, threading
+log = sys.argv[1]
+def arrived(what):
+    with open(log, "a") as f: f.write(what + "\n")
+def tcp(family, address, port, logged):
+    s = socket.socket(family); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind((address, port)); s.listen(16)
+    while True:
+        s.accept()[0].close()
+        if logged: arrived("tcp %d" % port)
+def udp(address, port):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind((address, port))
+    while True:
+        data, peer = s.recvfrom(512); arrived("udp %d" % port); s.sendto(data, peer)
+for target, args in [(tcp, (socket.AF_INET, "10.250.0.2", 3128, False)),
+                     (tcp, (socket.AF_INET, "10.250.0.2", 3129, True)),
+                     (tcp, (socket.AF_INET6, "fd00:fa::2", 3128, False)),
+                     (udp, ("10.250.0.2", 3128)), (udp, ("10.250.0.2", 3130))]:
+    threading.Thread(target=target, args=args, daemon=True).start()
+threading.Event().wait()' "${ARRIVALS}" &
+LISTENERS="${LISTENERS} $!"
+sleep 1
+PROXY_OPEN=(--tcp 10.250.0.2:3128 --tcp '[fd00:fa::2]:3128')
+PROXY_CLOSED=(--tcp 10.250.0.2:3129 --udp-dns 10.250.0.2:3128 --udp-dns 10.250.0.2:3130
+  --raw-icmp 10.250.0.2)
+nft delete table inet tahiti_sandbox_deny 2>/dev/null || true
+nft delete table bridge tahiti_sandbox_deny 2>/dev/null || true
+probe --expect reachable "${PROXY_OPEN[@]}" "${PROXY_CLOSED[@]}" ||
+  fail 'proxy control targets are unreachable'
+for bad in '10.250.0.2' '10.250.0.2:0' '10.250.0.2:70000' '[fd00:fa::2]' 'proxy.test:3128' \
+  '10.250.0.2:3128;accept'; do
+  if "${ROOT_DIR}/deploy/node/render-sandbox-deny.sh" --pod-cidr "${POD_V4}" \
+    --proxy "${bad}" >/dev/null 2>&1; then
+    fail "renderer accepted proxy ${bad}"
+  fi
+done
+"${ROOT_DIR}/deploy/node/render-sandbox-deny.sh" --pod-cidr "${POD_V4}" --pod-cidr "${POD_V6}" \
+  --pod-interface 'tahiti-h*' --proxy 10.250.0.2:3128 --proxy '[fd00:fa::2]:3128' >"${RULESET}"
+nft -f "${RULESET}"
+"${VERIFY}" || fail 'verifier rejected the ruleset with a proxy exception'
+probe --expect reachable "${PROXY_OPEN[@]}" || fail 'the guest cannot reach its proxy'
+: >"${ARRIVALS}"
+probe --expect denied "${PROXY_CLOSED[@]}" "${TARGETS[@]}" ||
+  fail 'the proxy exception admitted another port, protocol, or destination'
+[[ ! -s "${ARRIVALS}" ]] || fail "packets reached the proxy host off its port: $(sort -u "${ARRIVALS}" | tr '\n' ' ')"
+probe --expect denied --timeout-ms 1500 --defaults ||
+  fail 'a direct path exists alongside the proxy'
+ip netns delete tahiti-proxy
+ip link delete tahiti-x0 2>/dev/null || true
 
 printf 'network baseline fixture passed\n'
