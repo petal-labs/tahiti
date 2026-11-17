@@ -97,3 +97,6 @@ The end-to-end Phase 3 mediation evidence is in
 Opaque, tenant-scoped credential references and their metadata-only schema are
 recorded in
 [`docs/adr/023-opaque-credential-references.md`](docs/adr/023-opaque-credential-references.md).
+Exact identity, lease, connection, connector, action, resource, and destination
+authorization for trusted brokers is recorded in
+[`docs/adr/024-broker-action-authorization.md`](docs/adr/024-broker-action-authorization.md).
