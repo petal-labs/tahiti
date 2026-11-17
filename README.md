@@ -39,6 +39,8 @@ cargo deny --offline --locked --all-features check advisories bans licenses sour
 ./tests/phase2_exit_gate_contract.sh
 TAHITI_QUOTA_DIR=<small tmpfs> ./scripts/verify-phase2-gate.sh  # Linux only
 ./tests/network_baseline_contract.sh
+./tests/egress_proxy_contract.sh
+cargo test -p tahiti-egress --all-targets
 sudo tests/network_baseline_fixture.sh target/debug/tahiti-egress-probe  # Linux only
 ./scripts/test-security-gates.sh unsafe
 ./scripts/test-security-gates.sh dependency
@@ -79,3 +81,6 @@ The Phase 2 exec, file, and isolation exit evidence is in
 The node-enforced deny-all network baseline is documented in
 [`docs/network-baseline.md`](docs/network-baseline.md) and
 [`docs/adr/018-node-network-baseline.md`](docs/adr/018-node-network-baseline.md).
+The authenticated, lease-bound egress proxy is documented in
+[`docs/egress-proxy.md`](docs/egress-proxy.md) and
+[`docs/adr/019-egress-proxy-identity.md`](docs/adr/019-egress-proxy-identity.md).

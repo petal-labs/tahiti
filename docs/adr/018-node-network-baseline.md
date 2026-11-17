@@ -61,10 +61,10 @@ on the CNI:
 
 ### Proxy independence
 
-The baseline has no exceptions, so it is fully active whether or not any proxy
-exists. Allowing traffic to the future egress proxy (#21) will be one explicit,
-reviewed rule that admits only the proxy's address and port. Nothing else
-changes.
+Without `--proxy`, the baseline has no exceptions, so it is fully active
+whether or not any proxy exists. ADR-019 adds the single reviewed exception:
+TCP to exactly the proxy's address and port, plus established replies. A
+proxy outage therefore leaves guests with no egress at all.
 
 ### DG-04: package installation
 

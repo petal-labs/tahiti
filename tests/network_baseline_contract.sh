@@ -28,11 +28,21 @@ for file in \
 done
 
 RENDER=deploy/node/render-sandbox-deny.sh
-# The baseline denies; it never allows. Proxy egress (#21) must be an
-# explicit, reviewed change to this file.
-if grep -Eq '\baccept$|\bjump\b|\bgoto\b' "${ROOT_DIR}/${RENDER}"; then
-  fail 'the baseline ruleset contains an allow, jump, or goto rule'
+# The baseline denies. Its only allow rules are the two proxy exception
+# templates: TCP to exactly the proxy address and port, and established
+# replies from it (ADR-019).
+if grep -Eq '\bjump\b|\bgoto\b' "${ROOT_DIR}/${RENDER}"; then
+  fail 'the baseline ruleset contains a jump or goto rule'
 fi
+allows="$(grep -E '\baccept\b' "${ROOT_DIR}/${RENDER}" | grep -cv 'policy accept' || true)"
+# shellcheck disable=SC2016 # literal template text, not expansions
+for template in 'daddr ${address} tcp dport ${port} accept' \
+  'saddr ${address} tcp sport ${port} ct state established accept'; do
+  [[ "$(grep -cF -- "${template}" "${ROOT_DIR}/${RENDER}")" == 1 ]] ||
+    fail 'the proxy exception template changed'
+done
+[[ "${allows}" == 2 ]] ||
+  fail 'the baseline ruleset allows something other than the proxy exception'
 for rule in 'ip saddr @sandbox_v4 drop' 'ip6 saddr @sandbox_v6 drop' \
   'ip daddr @sandbox_v4 drop' 'ip6 daddr @sandbox_v6 drop' 'chain input' \
   'table bridge tahiti_sandbox_deny'; do

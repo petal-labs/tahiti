@@ -7,6 +7,7 @@ mod binding;
 mod bundle;
 mod client;
 mod clock;
+mod egress;
 mod error;
 mod exec;
 mod files;
@@ -26,6 +27,11 @@ pub use audit::{
 pub use binding::GuestBinding;
 pub use bundle::{GuestBundle, MAX_BUNDLE_BYTES};
 pub use client::{ExecSession, FileSession, GuestChannelClient};
+pub use clock::ClockTimeProvider;
+pub use egress::{
+    EGRESS_NAME_SUFFIX, EGRESS_SCOPE, EgressGrant, EgressIdentity, IssueOptions, PROXY_SERVER_NAME,
+    ProxyIdentity, proxy_server_name,
+};
 pub use error::{GuestChannelError, GuestChannelErrorCode};
 pub use exec::{
     EXEC_SCOPE, ExecConfig, ExecLimits, ExecTermination, MAX_OUTPUT_BYTES, OutputStream,

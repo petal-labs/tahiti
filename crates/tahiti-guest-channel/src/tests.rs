@@ -806,3 +806,38 @@ async fn guest_commits_only_complete_checksummed_writes() {
         b"hello"
     );
 }
+
+#[tokio::test]
+async fn guest_rejects_its_own_egress_certificate_as_a_manager() {
+    let fixture = Fixture::new();
+    let target = fixture.lease("lease-1", "sandbox-1");
+    let issued = fixture
+        .issuer
+        .issue_with(
+            &fixture.manager,
+            &fixture.owner,
+            &target,
+            crate::IssueOptions { egress: true },
+        )
+        .expect("issue with egress");
+    let (bundle, _credential) = issued.into_parts();
+    let identity = bundle.egress_identity().expect("egress identity");
+    let binding = bundle.binding_name().to_owned();
+    let address = fixture.guest(bundle).await;
+
+    let response = raw_exchange(
+        address,
+        &binding,
+        (
+            identity.certificate().clone(),
+            identity.private_key().clone_key(),
+        ),
+        &fixture.clock,
+        HEALTH,
+    )
+    .await;
+    assert!(
+        response.is_empty(),
+        "an egress certificate must never authenticate as the manager"
+    );
+}

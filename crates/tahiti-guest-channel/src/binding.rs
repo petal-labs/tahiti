@@ -68,6 +68,14 @@ impl GuestBinding {
         &self.name
     }
 
+    /// The distinct name of this binding's egress certificate. It never
+    /// verifies as the channel binding name, and vice versa.
+    #[must_use]
+    pub fn egress_name(&self) -> String {
+        let digest = &self.name[NAME_PREFIX.len()..self.name.len() - NAME_SUFFIX.len()];
+        format!("{NAME_PREFIX}{digest}{}", crate::egress::EGRESS_NAME_SUFFIX)
+    }
+
     pub(crate) fn server_name(&self) -> Result<ServerName<'static>, GuestChannelError> {
         ServerName::try_from(self.name.clone()).map_err(|_error| GuestChannelError::internal())
     }

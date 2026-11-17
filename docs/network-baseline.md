@@ -38,6 +38,11 @@ The installer:
   10-second re-verify timer, and a kubelet drop-in that requires the load unit;
 - loads and verifies the ruleset.
 
+When the egress proxy (ADR-019) is deployed, add `--proxy <ip:port>` (IPv4
+or `[IPv6]:port`, up to four) to admit TCP from sandbox pods to exactly that
+address and port, plus its established replies. It is the ruleset's only
+allow rule. Run the proxy off sandbox nodes.
+
 Then taint and label the node as it prints:
 
 ```sh

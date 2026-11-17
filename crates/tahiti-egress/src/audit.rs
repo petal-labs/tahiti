@@ -1,0 +1,155 @@
+use std::{
+    error::Error,
+    fmt,
+    sync::{Mutex, PoisonError},
+};
+
+use tahiti_guest_channel::EgressGrant;
+
+/// The authenticated owner of an egress request, taken from the manager's
+/// grant for the verified certificate. Nothing in it comes from the guest.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EgressSubject {
+    tenant: String,
+    workspace: String,
+    run: String,
+    sandbox_id: String,
+    lease_id: String,
+}
+
+impl EgressSubject {
+    pub(crate) fn from_grant(grant: &EgressGrant) -> Self {
+        Self {
+            tenant: grant.authorization().tenant().to_owned(),
+            workspace: grant.authorization().workspace().to_owned(),
+            run: grant.authorization().run().to_owned(),
+            sandbox_id: grant.target().sandbox_id().to_owned(),
+            lease_id: grant.target().lease_id().to_owned(),
+        }
+    }
+
+    #[must_use]
+    pub fn tenant(&self) -> &str {
+        &self.tenant
+    }
+
+    #[must_use]
+    pub fn workspace(&self) -> &str {
+        &self.workspace
+    }
+
+    #[must_use]
+    pub fn run(&self) -> &str {
+        &self.run
+    }
+
+    #[must_use]
+    pub fn sandbox_id(&self) -> &str {
+        &self.sandbox_id
+    }
+
+    #[must_use]
+    pub fn lease_id(&self) -> &str {
+        &self.lease_id
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EgressDecision {
+    /// Policy allowed the destination; the proxy then connects to it.
+    Allowed,
+    DeniedByPolicy,
+    /// A certificate from the authority whose name has no registered grant.
+    UnknownIdentity,
+    ExpiredIdentity,
+    /// The grant's lease was released, expired, or replaced.
+    InactiveLease,
+    MalformedRequest,
+}
+
+/// One authorization decision. It is recorded before any upstream
+/// connection is made.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EgressAuditEvent {
+    pub(crate) decision: EgressDecision,
+    pub(crate) subject: Option<EgressSubject>,
+    pub(crate) destination: Option<String>,
+    pub(crate) at_unix_ms: u64,
+}
+
+impl EgressAuditEvent {
+    #[must_use]
+    pub const fn decision(&self) -> EgressDecision {
+        self.decision
+    }
+
+    /// Absent only when no grant matched the certificate.
+    #[must_use]
+    pub const fn subject(&self) -> Option<&EgressSubject> {
+        self.subject.as_ref()
+    }
+
+    /// The requested `host:port`, when the request was well formed.
+    #[must_use]
+    pub fn destination(&self) -> Option<&str> {
+        self.destination.as_deref()
+    }
+
+    #[must_use]
+    pub const fn at_unix_ms(&self) -> u64 {
+        self.at_unix_ms
+    }
+}
+
+/// The audit record could not be stored; the request is refused.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EgressAuditError;
+
+impl fmt::Display for EgressAuditError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("egress audit storage failed")
+    }
+}
+
+impl Error for EgressAuditError {}
+
+/// Durable storage for egress decisions. A failure fails the request closed.
+pub trait EgressAuditSink: Send + Sync {
+    /// Records one decision.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EgressAuditError`] when the record could not be stored.
+    fn record(&self, event: &EgressAuditEvent) -> Result<(), EgressAuditError>;
+}
+
+/// In-memory sink for tests and embedding.
+#[derive(Debug, Default)]
+pub struct MemoryEgressAuditSink {
+    events: Mutex<Vec<EgressAuditEvent>>,
+}
+
+impl MemoryEgressAuditSink {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn events(&self) -> Vec<EgressAuditEvent> {
+        self.events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl EgressAuditSink for MemoryEgressAuditSink {
+    fn record(&self, event: &EgressAuditEvent) -> Result<(), EgressAuditError> {
+        self.events
+            .lock()
+            .map_err(|_error| EgressAuditError)?
+            .push(event.clone());
+        Ok(())
+    }
+}
