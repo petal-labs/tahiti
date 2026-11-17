@@ -3,10 +3,10 @@ use std::{fmt, sync::Arc};
 use tahiti_manager::Clock;
 
 use crate::{
-    AuthorizedBrokerAction, BrokerCancellationToken, BrokerConnector, BrokerExecutionError,
-    BrokerExecutionErrorCode, BrokerRetrySafety, BrokerToolResult, ConnectorErrorCode,
-    ConnectorInvocation, MAX_OAUTH_TOKEN_LIFETIME_MS, OAuthTokenErrorCode, OAuthTokenResolver,
-    ResponseProjection,
+    ApprovedBrokerAction, AuthorizedBrokerAction, BrokerCancellationToken, BrokerConnector,
+    BrokerExecutionError, BrokerExecutionErrorCode, BrokerRetrySafety, BrokerToolResult,
+    ConnectorErrorCode, ConnectorInvocation, MAX_OAUTH_TOKEN_LIFETIME_MS, OAuthTokenErrorCode,
+    OAuthTokenResolver, ResponseProjection,
 };
 
 pub struct BrokerExecutor<R, C, K> {
@@ -59,15 +59,16 @@ where
     /// Returns stable, redacted lifecycle, cancellation, connector, or projection errors.
     pub fn execute(
         &self,
-        action: &AuthorizedBrokerAction,
+        approval: ApprovedBrokerAction,
         cancellation: &BrokerCancellationToken,
     ) -> Result<BrokerToolResult, BrokerExecutionError> {
+        let action = approval.into_action();
         require_not_cancelled(cancellation)?;
         let now = self
             .clock
             .now_unix_ms()
             .map_err(|_error| clock_unavailable())?;
-        validate_authorization(action, now)?;
+        validate_authorization(&action, now)?;
         if self.connector.name() != action.scope().connector() {
             return Err(connector_unavailable());
         }

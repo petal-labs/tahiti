@@ -1,5 +1,9 @@
 //! Identity, lease, and exact-scope authorization for trusted connector brokers.
 
+mod approval;
+mod approval_audit;
+mod approval_error;
+mod approval_store;
 mod audit;
 mod authorizer;
 mod cancellation;
@@ -12,6 +16,16 @@ mod oauth;
 mod policy;
 mod validation;
 
+pub use approval::{
+    ApprovalGrant, ApprovalInput, ApprovalLedger, ApprovedBrokerAction, MAX_APPROVAL_ARGUMENTS,
+    MAX_APPROVAL_BODY_BYTES, MAX_APPROVAL_GRANTS, MAX_APPROVAL_USES,
+};
+pub use approval_audit::{
+    ApprovalAuditDecision, ApprovalAuditError, ApprovalAuditEvent, ApprovalAuditSink,
+    ApprovalDenialReason, MemoryApprovalAuditSink,
+};
+pub use approval_error::{ApprovalError, ApprovalErrorCode};
+pub use approval_store::{ApprovalStateStore, ApprovalStoreError, MemoryApprovalStateStore};
 pub use audit::{
     AuditError, BrokerAuditDecision, BrokerAuditEvent, BrokerAuditSink, BrokerDenialReason,
     MemoryBrokerAuditSink,

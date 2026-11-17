@@ -103,3 +103,6 @@ authorization for trusted brokers is recorded in
 Short-lived OAuth token resolution, trusted connector execution, bounded response
 projection, and retry-safe failure classification are recorded in
 [`docs/adr/025-broker-internal-oauth-execution.md`](docs/adr/025-broker-internal-oauth-execution.md).
+Exact action, destination, normalized argument/body digest, expiry, and use-count
+approval binding is recorded in
+[`docs/adr/026-exact-action-approval-grants.md`](docs/adr/026-exact-action-approval-grants.md).
