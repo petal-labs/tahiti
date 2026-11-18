@@ -152,6 +152,8 @@ pub(crate) struct Record {
     pub sandbox_id: String,
     pub expires_at_unix_ms: u64,
     pub lease_state: LeaseState,
+    #[serde(default)]
+    pub pause_state: PauseState,
     pub sandbox_state: SandboxState,
     pub audit: StoredAudit,
     #[serde(default)]
@@ -169,6 +171,18 @@ impl Record {
         }
         validate_identifiers(&self.lease_id, &self.sandbox_id)
             .map_err(|_error| ManagerError::persistence())?;
+        match self.pause_state {
+            PauseState::Running => {}
+            PauseState::Pausing
+                if self.lease_state == LeaseState::Released && !self.cleanup.complete => {}
+            PauseState::Paused
+                if self.lease_state == LeaseState::Released
+                    && self.cleanup.complete
+                    && self.sandbox_state == SandboxState::Stopped => {}
+            PauseState::Pausing | PauseState::Paused => {
+                return Err(ManagerError::persistence());
+            }
+        }
         SandboxStatus {
             version: ProtocolVersion::current(),
             sandbox_id: self.sandbox_id.clone(),
@@ -193,6 +207,15 @@ pub(crate) enum LeaseState {
     Active,
     Released,
     Expired,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PauseState {
+    #[default]
+    Running,
+    Pausing,
+    Paused,
 }
 
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
@@ -226,6 +249,10 @@ impl Owner {
     }
     pub fn run(&self) -> &str {
         &self.run
+    }
+
+    pub fn same_workspace(&self, other: &Self) -> bool {
+        self.tenant == other.tenant && self.workspace == other.workspace
     }
 }
 

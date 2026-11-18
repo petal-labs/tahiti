@@ -302,6 +302,27 @@ jobs:
       - name: Test ownership, persistence, encryption metadata, and fault paths
         run: cargo test -p tahiti-workspace --all-targets
 
+  workspace-pause-resume:
+    name: Safe workspace pause and resume
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Restore locked Cargo downloads
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+          key: ${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - name: Test pause persistence, compute reclaim, fresh leases, and retained files
+        run: |
+          cargo test -p tahiti-manager --test pause_resume
+          cargo test -p tahiti-workspace --test pause_resume
+
   guest-channel:
     name: Authenticated guest channel
     runs-on: ubuntu-24.04

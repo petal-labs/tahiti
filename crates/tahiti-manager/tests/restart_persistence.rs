@@ -6,9 +6,10 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+use tahiti_driver::CancellationToken;
 use tahiti_manager::{
     FakeClock, FileStateStore, IdempotentAcquireRequest, LeaseManager, LeaseRequest, LeaseTarget,
-    ManagerErrorCode,
+    ManagerErrorCode, MemoryPauseResumeAuditSink,
 };
 use tahiti_protocol::{ProtocolVersion, SandboxSpec, SandboxState};
 
@@ -195,6 +196,42 @@ fn unknown_nested_idempotency_state_fails_closed() {
         serde_json::to_vec(&state).expect("encode malformed state"),
     )
     .expect("write malformed state");
+
+    assert!(LeaseManager::open(FileStateStore::new(&state_path), FakeClock::new(5_000)).is_err());
+}
+
+#[test]
+fn inconsistent_persisted_pause_state_fails_closed() {
+    let directory = TestDirectory::new();
+    let state_path = directory.path().join("manager-state.json");
+    let owner = authorization_until("tenant-a", "workspace-a", "run-a", 10_000);
+    let manager = LeaseManager::open(FileStateStore::new(&state_path), FakeClock::new(5_000))
+        .expect("open manager");
+    manager
+        .acquire(
+            &owner,
+            &LeaseRequest::new("lease-1", "sandbox-1", 1_000).expect("request"),
+        )
+        .expect("acquire");
+    manager
+        .pause(
+            &owner,
+            &LeaseTarget::new("lease-1", "sandbox-1").expect("target"),
+            &MemoryPauseResumeAuditSink::new(),
+            &CancellationToken::new(),
+        )
+        .expect("pause");
+    drop(manager);
+
+    let mut state: serde_json::Value =
+        serde_json::from_slice(&fs::read(&state_path).expect("read persisted state"))
+            .expect("decode state");
+    state["records"]["sandbox-1"]["pause_state"] = serde_json::Value::String("paused".to_owned());
+    fs::write(
+        &state_path,
+        serde_json::to_vec(&state).expect("encode tampered state"),
+    )
+    .expect("write tampered state");
 
     assert!(LeaseManager::open(FileStateStore::new(&state_path), FakeClock::new(5_000)).is_err());
 }

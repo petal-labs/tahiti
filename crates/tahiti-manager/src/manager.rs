@@ -10,8 +10,8 @@ use crate::{
     input::validate_duration,
     state::{
         CleanupProgress, IDEMPOTENCY_RETENTION_MS, IdempotencyOutcome, IdempotencyRecord,
-        LeaseState, MAX_IDEMPOTENCY_RECORDS, Owner, PersistedState, Record, RequestFingerprint,
-        idempotency_scope,
+        LeaseState, MAX_IDEMPOTENCY_RECORDS, Owner, PauseState, PersistedState, Record,
+        RequestFingerprint, idempotency_scope,
     },
 };
 
@@ -76,6 +76,7 @@ impl<S: StateStore, C: Clock> LeaseManager<S, C> {
                 sandbox_id: request.sandbox_id().to_owned(),
                 expires_at_unix_ms: expires,
                 lease_state: LeaseState::Active,
+                pause_state: PauseState::Running,
                 sandbox_state: SandboxState::Pending,
                 audit: audit(AuditEvent::Acquired, now),
                 cleanup: CleanupProgress::default(),
@@ -353,6 +354,7 @@ fn acquire_outcome(
             sandbox_id: request.spec().sandbox_id.clone(),
             expires_at_unix_ms: expires,
             lease_state: LeaseState::Active,
+            pause_state: PauseState::Running,
             sandbox_state: SandboxState::Pending,
             audit: audit(AuditEvent::Acquired, now),
             cleanup: CleanupProgress::default(),
@@ -421,14 +423,11 @@ fn reject_active_or_reused(
     {
         return Err(ManagerError::conflict());
     }
-    if state
-        .records
-        .get(request.sandbox_id())
-        .is_some_and(|record| {
-            record.lease_state == LeaseState::Active && record.expires_at_unix_ms > now
-        })
-    {
-        return Err(ManagerError::conflict());
+    if let Some(record) = state.records.get(request.sandbox_id()) {
+        let active = record.lease_state == LeaseState::Active && record.expires_at_unix_ms > now;
+        if active || record.pause_state != PauseState::Running {
+            return Err(ManagerError::conflict());
+        }
     }
     Ok(())
 }

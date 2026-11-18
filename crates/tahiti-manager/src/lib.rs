@@ -5,6 +5,8 @@ mod clock;
 mod error;
 mod input;
 mod manager;
+mod pause;
+mod pause_audit;
 mod reconcile;
 mod reconcile_audit;
 mod state;
@@ -18,6 +20,10 @@ pub use input::{
     MAX_LEASE_DURATION_MS,
 };
 pub use manager::LeaseManager;
+pub use pause_audit::{
+    MemoryPauseResumeAuditSink, PauseResumeAuditDecision, PauseResumeAuditError,
+    PauseResumeAuditEvent, PauseResumeAuditSink,
+};
 pub use reconcile::{ReconcileReport, ReconcileStatus};
 pub use reconcile_audit::{
     AuditSinkError, CleanupOutcome, CleanupReason, FileLifecycleAuditSink, LifecycleAuditEvent,
