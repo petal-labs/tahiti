@@ -75,11 +75,12 @@ or the 60-second write deadline closes the connection without a commit.
   failure the guest truncates and removes the temporary file to release the
   space. It drains the rest of the stream so that it can still send its
   single reply.
-- The workspace budget is enforced outside the helper: the pod's `workspace`
-  emptyDir has a 1 GiB `sizeLimit`, and node storage is finite. A volume that
-  reports `ENOSPC` triggers the path above. When the kubelet enforces
-  `sizeLimit` by evicting the pod instead, the pod is destroyed, and no
-  partial target survives because nothing outside the pod reads it.
+- The workspace budget is enforced outside the helper. The Phase 2 pod uses a
+  bounded `emptyDir`; ADR-028 introduces the encrypted persistent volume
+  control boundary that a production storage adapter mounts in its place. A
+  volume that reports `ENOSPC` triggers the path above. When the kubelet
+  enforces `sizeLimit` by evicting the pod instead, the pod is destroyed, and
+  no partial target survives because nothing outside the pod reads it.
 - A `written` reply means the content and its directory entry were fsynced.
   An error reported after publication (an fsync of the directory, or the
   identity check) means the new content may be visible but is not confirmed
