@@ -11,7 +11,8 @@ use zeroize::Zeroizing;
 
 use crate::{
     ApprovalAuditEvent, ApprovalAuditSink, ApprovalDenialReason, ApprovalError, ApprovalStateStore,
-    AuthorizedBrokerAction, BrokerActionScope, BrokerIdentityScope,
+    AuthorizedBrokerAction, BrokerActionScope, BrokerIdentityScope, RevocationChecker,
+    RevocationErrorCode,
 };
 
 pub const MAX_APPROVAL_ARGUMENTS: usize = 32;
@@ -186,6 +187,7 @@ impl fmt::Debug for ApprovalGrant {
 pub struct ApprovedBrokerAction {
     grant_id: String,
     action: AuthorizedBrokerAction,
+    revocations: Arc<dyn RevocationChecker>,
 }
 
 impl ApprovedBrokerAction {
@@ -194,8 +196,8 @@ impl ApprovedBrokerAction {
         &self.grant_id
     }
 
-    pub(crate) fn into_action(self) -> AuthorizedBrokerAction {
-        self.action
+    pub(crate) fn into_parts(self) -> (AuthorizedBrokerAction, String, Arc<dyn RevocationChecker>) {
+        (self.action, self.grant_id, self.revocations)
     }
 }
 
@@ -209,6 +211,7 @@ pub struct ApprovalLedger<S, C> {
     store: S,
     clock: C,
     audit: Arc<dyn ApprovalAuditSink>,
+    revocations: Arc<dyn RevocationChecker>,
     state: Mutex<LedgerState>,
 }
 
@@ -227,12 +230,14 @@ impl<S: ApprovalStateStore, C> ApprovalLedger<S, C> {
         store: S,
         clock: C,
         audit: Arc<dyn ApprovalAuditSink>,
+        revocations: Arc<dyn RevocationChecker>,
     ) -> Result<Self, ApprovalError> {
         let state = load_state(&store)?;
         Ok(Self {
             store,
             clock,
             audit,
+            revocations,
             state: Mutex::new(state),
         })
     }
@@ -284,6 +289,16 @@ impl<S: ApprovalStateStore, C: Clock> ApprovalLedger<S, C> {
             .clock
             .now_unix_ms()
             .map_err(|_error| ApprovalError::clock_unavailable())?;
+        match self.revocations.check(grant_id, action.scope().connector()) {
+            Ok(()) => {}
+            Err(error) if error.code() == RevocationErrorCode::Revoked => {
+                return self.deny(&action, grant_id, ApprovalDenialReason::Revoked, now);
+            }
+            Err(error) if error.code() == RevocationErrorCode::AuditUnavailable => {
+                return Err(ApprovalError::audit_unavailable());
+            }
+            Err(_error) => return Err(ApprovalError::revocation_unavailable()),
+        }
         let mut state = self.lock()?;
         for _attempt in 0..MAX_COMMIT_ATTEMPTS {
             let reason = state
@@ -316,6 +331,7 @@ impl<S: ApprovalStateStore, C: Clock> ApprovalLedger<S, C> {
                 return Ok(ApprovedBrokerAction {
                     grant_id: grant_id.to_owned(),
                     action,
+                    revocations: self.revocations.clone(),
                 });
             }
         }

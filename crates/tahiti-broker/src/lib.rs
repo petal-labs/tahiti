@@ -14,6 +14,10 @@ mod executor;
 mod model;
 mod oauth;
 mod policy;
+mod revocation;
+mod revocation_audit;
+mod revocation_error;
+mod revocation_store;
 mod validation;
 
 pub use approval::{
@@ -47,7 +51,20 @@ pub use oauth::{
     MAX_OAUTH_TOKEN_LIFETIME_MS, OAuthAccessToken, OAuthTokenError, OAuthTokenErrorCode,
     OAuthTokenLifecycle, OAuthTokenResolver,
 };
-pub use policy::{BrokerPolicy, BrokerRule, MAX_BROKER_RULES};
+pub use policy::{
+    BrokerPolicy, BrokerPolicyError, BrokerPolicyEvaluator, BrokerRule, MAX_BROKER_RULES,
+};
+pub use revocation::{
+    MAX_REVOKED_CONNECTORS, MAX_REVOKED_GRANTS, RevocationChecker, RevocationRegistry,
+};
+pub use revocation_audit::{
+    MemoryRevocationAuditSink, RevocationAuditDecision, RevocationAuditError, RevocationAuditEvent,
+    RevocationAuditSink, RevocationTargetKind,
+};
+pub use revocation_error::{RevocationError, RevocationErrorCode};
+pub use revocation_store::{
+    MemoryRevocationStateStore, RevocationStateStore, RevocationStoreError,
+};
 pub use validation::{
     MAX_ACTION_BYTES, MAX_DESTINATION_BYTES, MAX_IDENTIFIER_BYTES, MAX_RESOURCE_BYTES,
     OPAQUE_REQUEST_ID_BYTES,

@@ -12,6 +12,8 @@ pub enum BrokerExecutionErrorCode {
     Configuration,
     ClockUnavailable,
     AuthorizationExpired,
+    Revoked,
+    RevocationUnavailable,
     CredentialUnavailable,
     CredentialRefreshFailed,
     TokenInvalid,

@@ -10,8 +10,9 @@ use tahiti_broker::{
     BrokerActionScope, BrokerAuthorizer, BrokerCancellationToken, BrokerConnector,
     BrokerExecutionErrorCode, BrokerExecutor, BrokerIdentityScope, BrokerPolicy, BrokerRetrySafety,
     BrokerRule, ConnectorError, ConnectorInvocation, ConnectorOutput, MAX_OAUTH_TOKEN_LIFETIME_MS,
-    MemoryApprovalAuditSink, MemoryApprovalStateStore, MemoryBrokerAuditSink, OAuthAccessToken,
-    OAuthTokenError, OAuthTokenLifecycle, OAuthTokenResolver, ResponseProjection,
+    MemoryApprovalAuditSink, MemoryApprovalStateStore, MemoryBrokerAuditSink,
+    MemoryRevocationAuditSink, MemoryRevocationStateStore, OAuthAccessToken, OAuthTokenError,
+    OAuthTokenLifecycle, OAuthTokenResolver, ResponseProjection, RevocationRegistry,
 };
 use tahiti_credentials::{ApprovedCredential, CredentialCatalog, CredentialReference};
 use tahiti_manager::{
@@ -93,6 +94,14 @@ fn approved_action(
         MemoryApprovalStateStore::new(),
         clock.clone(),
         Arc::new(MemoryApprovalAuditSink::new()),
+        Arc::new(
+            RevocationRegistry::open(
+                MemoryRevocationStateStore::new(),
+                clock.clone(),
+                Arc::new(MemoryRevocationAuditSink::new()),
+            )
+            .expect("revocation registry"),
+        ),
     )
     .expect("approval ledger");
     ledger

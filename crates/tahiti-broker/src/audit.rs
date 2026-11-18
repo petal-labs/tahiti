@@ -15,6 +15,7 @@ pub enum BrokerDenialReason {
     LeaseUnavailable,
     CredentialUnavailable,
     ConnectorMismatch,
+    PolicyUnavailable,
     Scope,
 }
 

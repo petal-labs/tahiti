@@ -5,8 +5,8 @@ use tahiti_auth::{AuthorizationContext, IdentityBinding};
 use tahiti_broker::{
     AuditError, AuthorizedBrokerAction, BrokerActionRequest, BrokerActionScope,
     BrokerAuditDecision, BrokerAuditEvent, BrokerAuditSink, BrokerAuthorizer, BrokerDenialReason,
-    BrokerErrorCode, BrokerIdentityScope, BrokerPolicy, BrokerRule, MAX_BROKER_RULES,
-    MemoryBrokerAuditSink,
+    BrokerErrorCode, BrokerIdentityScope, BrokerPolicy, BrokerPolicyError, BrokerPolicyEvaluator,
+    BrokerRetrySafety, BrokerRule, BrokerSubject, MAX_BROKER_RULES, MemoryBrokerAuditSink,
 };
 use tahiti_credentials::{ApprovedCredential, CredentialCatalog};
 use tahiti_manager::{
@@ -355,6 +355,7 @@ fn audit_failure_fails_closed_for_allow_and_deny() {
         .authorize(&fixture.alice, &Fixture::allowed_request())
         .expect_err("unrecorded allow must fail");
     assert_eq!(allowed_error.code(), BrokerErrorCode::AuditUnavailable);
+    assert_eq!(allowed_error.retry_safety(), BrokerRetrySafety::Safe);
 
     let denied = request(
         "lease-a",
@@ -371,6 +372,7 @@ fn audit_failure_fails_closed_for_allow_and_deny() {
         .authorize(&fixture.alice, &denied)
         .expect_err("unrecorded denial must remain denied");
     assert_eq!(denied_error.code(), BrokerErrorCode::AuditUnavailable);
+    assert_eq!(denied_error.retry_safety(), BrokerRetrySafety::Safe);
 }
 
 #[test]
@@ -494,5 +496,59 @@ fn clock_uncertainty_fails_closed_without_an_authorization() {
         .authorize(&fixture.alice, &Fixture::allowed_request())
         .expect_err("clock uncertainty must deny");
     assert_eq!(error.code(), BrokerErrorCode::Internal);
+    assert_eq!(error.retry_safety(), BrokerRetrySafety::Safe);
     assert_eq!(error.to_string(), "broker authorization failed");
+}
+
+struct FailingPolicy;
+
+impl BrokerPolicyEvaluator for FailingPolicy {
+    fn allows(
+        &self,
+        _authorization: &AuthorizationContext,
+        _subject: &BrokerSubject,
+        _request: &BrokerActionRequest,
+    ) -> Result<bool, BrokerPolicyError> {
+        Err(BrokerPolicyError::unavailable())
+    }
+}
+
+#[test]
+fn policy_outage_is_audited_and_explicitly_safe_to_retry() {
+    let clock = FakeClock::new(NOW_MS);
+    let manager = LeaseManager::open(MemoryStateStore::new(), clock).expect("manager");
+    let authorization = owner("tenant-a", "workspace-a", "run-a", u64::MAX);
+    manager
+        .acquire(
+            &authorization,
+            &LeaseRequest::new("lease-a", "sandbox-a", LEASE_MS).expect("lease request"),
+        )
+        .expect("lease");
+    let catalog = CredentialCatalog::try_new([ApprovedCredential::new(
+        "tenant-a",
+        CONNECTION_A,
+        "github",
+        "Test GitHub",
+    )
+    .expect("credential")])
+    .expect("catalog");
+    let audit = Arc::new(MemoryBrokerAuditSink::new());
+    let authorizer = BrokerAuthorizer::new_with_policy_evaluator(
+        manager,
+        catalog,
+        Arc::new(FailingPolicy),
+        audit.clone(),
+    );
+
+    let error = authorizer
+        .authorize(&authorization, &Fixture::allowed_request())
+        .expect_err("policy outage");
+    assert_eq!(error.code(), BrokerErrorCode::Internal);
+    assert_eq!(error.retry_safety(), BrokerRetrySafety::Safe);
+    let event = audit.events().expect("events").pop().expect("event");
+    assert_eq!(event.decision(), BrokerAuditDecision::Denied);
+    assert_eq!(
+        event.denial_reason(),
+        Some(BrokerDenialReason::PolicyUnavailable)
+    );
 }
