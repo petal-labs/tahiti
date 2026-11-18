@@ -11,13 +11,23 @@ import (
 // Actions the tool can expose, each mapped to one protocol operation.
 var allActions = []string{"create_directory", "exec", "list_files", "read_file", "write_file"}
 
-// interpreters run arbitrary code from their arguments, so allowing one is
-// broad exec. They need an explicit interpreter: true.
+// interpreters run arbitrary code from their arguments, and build tools run
+// code from workspace files the agent can write (build scripts, Makefiles,
+// package scripts), so allowing one is broad exec. They need an explicit
+// interpreter: true.
 var interpreters = []string{
 	"ash", "bash", "busybox", "csh", "dash", "doas", "env", "expect", "fish", "ksh", "lua",
 	"mksh", "nice", "node", "nodejs", "nohup", "perl", "php", "python", "python2", "python3",
 	"ruby", "script", "setsid", "sh", "su", "sudo", "tcsh", "timeout", "xargs", "zsh",
+	"bazel", "bundle", "cargo", "cc", "clang", "cmake", "composer", "dotnet", "gcc", "gmake",
+	"go", "gradle", "gradlew", "make", "mvn", "ninja", "npm", "npx", "pip", "pip3", "pnpm",
+	"poetry", "rake", "rustc", "uv", "yarn",
 }
+
+// writeConfigured are programs that run commands named in workspace
+// configuration (git's .git/config, such as core.fsmonitor or hooks), so
+// they are broad exec when the agent can also write the workspace.
+var writeConfigured = []string{"git"}
 
 // builtinDeniedArgs are options that make a common tool run configured or
 // arbitrary programs, or work outside the workspace. They are refused as
@@ -41,6 +51,10 @@ type Command struct {
 	Interpreter bool
 	// Subcommands, when set, lists the only values allowed as argv[1].
 	Subcommands []string
+	// Options lists the only options allowed: an argument starting with "-"
+	// must equal one, or be "--option=value" for a listed "--option".
+	// Abbreviations and aliases a program would accept are refused.
+	Options []string
 	// DenyArgs lists argument prefixes that are refused anywhere in argv,
 	// together with the built-in ones for the program's base name.
 	DenyArgs []string
@@ -98,6 +112,12 @@ func ParseConfig(raw map[string]any) (Config, error) {
 	if slices.Contains(config.Actions, "exec") && len(commands) == 0 {
 		return Config{}, errors.New("exec needs at least one allowed command")
 	}
+	writes := config.enabled("write_file") || config.enabled("create_directory")
+	for _, command := range commands {
+		if writes && slices.Contains(writeConfigured, path.Base(command.Program)) && !command.Interpreter {
+			return Config{}, fmt.Errorf("%s runs commands from workspace config the agent can write; allow it with interpreter: true", path.Base(command.Program))
+		}
+	}
 	config.Commands = commands
 	return config, nil
 }
@@ -118,7 +138,7 @@ func parseCommands(raw any) ([]Command, error) {
 			return nil, errors.New("each command must be an object")
 		}
 		for key := range fields {
-			if !slices.Contains([]string{"program", "max_args", "interpreter", "subcommands", "deny_args"}, key) {
+			if !slices.Contains([]string{"program", "max_args", "interpreter", "subcommands", "options", "deny_args"}, key) {
 				return nil, fmt.Errorf("unsupported command key %q", key)
 			}
 		}
@@ -141,6 +161,12 @@ func parseCommands(raw any) ([]Command, error) {
 		}
 		if command.Subcommands, err = argumentList(fields, "subcommands", true); err != nil {
 			return nil, err
+		}
+		if command.Options, err = argumentList(fields, "options", false); err != nil {
+			return nil, err
+		}
+		if slices.ContainsFunc(command.Options, func(option string) bool { return !strings.HasPrefix(option, "-") }) {
+			return nil, errors.New("options must start with -")
 		}
 		if command.DenyArgs, err = argumentList(fields, "deny_args", false); err != nil {
 			return nil, err
@@ -197,6 +223,9 @@ func (c Config) allows(argv []string) bool {
 		return false
 	}
 	for _, argument := range argv[1:] {
+		if strings.HasPrefix(argument, "-") && !command.allowsOption(argument) {
+			return false
+		}
 		for _, denied := range command.DenyArgs {
 			if strings.HasPrefix(argument, denied) {
 				return false
@@ -204,4 +233,9 @@ func (c Config) allows(argv []string) bool {
 		}
 	}
 	return true
+}
+
+func (c Command) allowsOption(argument string) bool {
+	name, _, _ := strings.Cut(argument, "=")
+	return slices.Contains(c.Options, argument) || strings.HasPrefix(argument, "--") && slices.Contains(c.Options, name)
 }

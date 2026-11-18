@@ -113,7 +113,7 @@ func setupWithApprovals(t *testing.T) (*tahitiServer, *tahiti.Client, *computer.
 	config, err := computer.ParseConfig(map[string]any{
 		"sandbox_id": "sbx_01",
 		"actions":    []any{"exec", "write_file"},
-		"commands":   []any{map[string]any{"program": "/usr/bin/cargo", "max_args": 2}},
+		"commands":   []any{map[string]any{"program": "/usr/bin/cargo", "max_args": 2, "interpreter": true}},
 	})
 	if err != nil {
 		t.Fatal(err)

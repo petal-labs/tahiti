@@ -58,16 +58,30 @@ Broad exec is refused when the configuration is parsed:
 - exec needs at least one command;
 - each command is an exact, clean, absolute path with no wildcard and at most
   127 arguments;
-- shells, `env`, `sudo`, language runtimes, and other interpreters run
-  arbitrary code, so each must be marked `interpreter: true` to be allowed.
+- some programs count as broad exec, so each must be marked
+  `interpreter: true` to be allowed:
+  - shells, `env`, `sudo`, and language runtimes run arbitrary code from
+    their arguments;
+  - build tools such as `cargo`, `make`, `go`, `npm`, and compilers run code
+    from workspace files the agent can write, such as build scripts,
+    Makefiles, and package scripts;
+  - `git` runs commands named in `.git/config` (for example
+    `core.fsmonitor`, which `git status` runs) and in hooks, so it counts
+    only when `write_file` or `create_directory` is enabled.
 
 Each command can also restrict its arguments:
 - `subcommands` lists the only values allowed as `argv[1]`, and may not
   contain options.
-- `deny_args` lists argument prefixes refused anywhere in `argv`.
+- `options` is an allowlist. Any argument starting with `-` must equal a
+  listed option, or be `--option=value` for a listed `--option`. With no
+  list, no options are allowed. An allowlist, unlike a deny-list, also
+  refuses the abbreviations and short aliases a program would accept, such
+  as git's `--upload-p` or `-u` for `--upload-pack`.
+- `deny_args` lists argument prefixes refused anywhere in `argv`, even when
+  listed in `options`.
 
-Built-in denied prefixes always apply to common tools whose options run
-configured programs or reach outside the workspace:
+Built-in denied prefixes always apply, as a second layer, to common tools
+whose options run configured programs or reach outside the workspace:
 - **git:** `-c`, `-C`, `--config`, `--exec`, `--upload-pack`,
   `--receive-pack`, `--git-dir`, `--work-tree`, `--namespace`,
   `--super-prefix`, `--exec-path`, and `--template`;
@@ -123,6 +137,12 @@ The `ApprovalStore` closes that gap:
 - PetalFlow's approval request does not carry the arguments, so the handler
   wrapper records the action only. An approver that shows the operator the
   arguments can record their digest too.
+- Without a digest, binding an approval to its arguments rests on PetalFlow:
+  `ToolNode` attaches a grant only to the one invocation whose arguments it
+  built just before asking. Trusted code that moved a grant into another
+  invocation's context could still spend it on other arguments of the same
+  action, once. Closing that fully needs PetalFlow to put an arguments
+  digest in `ToolApprovalRequest`, so that `RecordApprovals` can record it.
 
 Storage:
 - `MemoryApprovals` is bounded. When full, it refuses new approvals rather
@@ -188,8 +208,8 @@ streaming output.
 
 An allowed program can still run code the agent controls. For example,
 `cargo build` runs build scripts the agent may have just written with
-`write_file`. That code runs inside the sandbox, which is the isolation
-boundary. The allowlist, subcommands, and denied options limit which entry
+`write_file`. That is why such tools need `interpreter: true`. That code
+runs inside the sandbox, which is the isolation boundary. The allowlist, subcommands, and denied options limit which entry
 points the model can use, not what code those entry points run.
 
 Operators who need more should do one or more of these:

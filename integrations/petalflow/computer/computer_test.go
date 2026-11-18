@@ -78,8 +78,10 @@ func operatorConfig() map[string]any {
 		"sandbox_id": "sbx_01",
 		"actions":    []any{"exec", "read_file", "list_files", "write_file", "create_directory"},
 		"commands": []any{
-			map[string]any{"program": "/usr/bin/git", "max_args": 4},
-			map[string]any{"program": "/usr/bin/cargo", "max_args": 3},
+			// write_file is enabled, so git (through .git/config) and cargo
+			// (through build scripts) can run agent-written code.
+			map[string]any{"program": "/usr/bin/git", "max_args": 4, "interpreter": true, "options": []any{"--short"}},
+			map[string]any{"program": "/usr/bin/cargo", "max_args": 3, "interpreter": true},
 		},
 		"max_timeout_ms": 60000,
 	}
@@ -343,8 +345,8 @@ func TestOnlyOperatorApprovedComputerRequestsAreRecorded(t *testing.T) {
 func TestArgumentsAreRestrictedPerCommand(t *testing.T) {
 	config := operatorConfig()
 	config["commands"] = []any{
-		map[string]any{"program": "/usr/bin/git", "max_args": 4, "subcommands": []any{"status", "diff"}},
-		map[string]any{"program": "/usr/bin/cargo", "max_args": 3, "deny_args": []any{"--release"}},
+		map[string]any{"program": "/usr/bin/git", "max_args": 4, "interpreter": true, "subcommands": []any{"status", "diff"}, "options": []any{"--short", "--stat", "-C"}},
+		map[string]any{"program": "/usr/bin/cargo", "max_args": 3, "interpreter": true, "options": []any{"--release", "--locked"}, "deny_args": []any{"--release"}},
 	}
 	parsed, err := ParseConfig(config)
 	if err != nil {
@@ -366,6 +368,11 @@ func TestArgumentsAreRestrictedPerCommand(t *testing.T) {
 		"cargo --config":         {"/usr/bin/cargo", "build", "--config", "x"},
 		"cargo -Z":               {"/usr/bin/cargo", "build", "-Zunstable-options"},
 		"operator denied":        {"/usr/bin/cargo", "build", "--release"},
+		"abbreviated option":     {"/usr/bin/git", "diff", "--upload-p=sh"},
+		"short alias":            {"/usr/bin/git", "diff", "-u"},
+		"unlisted option":        {"/usr/bin/git", "status", "--porcelain"},
+		"end of options":         {"/usr/bin/git", "status", "--"},
+		"allowed but built-in":   {"/usr/bin/git", "status", "-C", "/"},
 	} {
 		if _, err := computer.Invoke(ctx, "exec", map[string]any{"argv": argv}, nil); code(err) != CodeCommandNotAllowed {
 			t.Errorf("%s: %v", name, err)
@@ -374,7 +381,10 @@ func TestArgumentsAreRestrictedPerCommand(t *testing.T) {
 	if files.calls() != 0 {
 		t.Fatal("a restricted argument reached Tahiti")
 	}
-	for _, argv := range [][]any{{"/usr/bin/git", "status", "--short"}, {"/usr/bin/cargo", "build"}} {
+	for _, argv := range [][]any{
+		{"/usr/bin/git", "status", "--short"}, {"/usr/bin/git", "diff", "--stat=10"},
+		{"/usr/bin/cargo", "build", "--locked"}, {"/usr/bin/git", "diff", "main"},
+	} {
 		if _, err := computer.Invoke(ctx, "exec", map[string]any{"argv": argv}, nil); err != nil {
 			t.Errorf("%v: %v", argv, err)
 		}
@@ -384,6 +394,7 @@ func TestArgumentsAreRestrictedPerCommand(t *testing.T) {
 		"option subcommand": {"program": "/usr/bin/git", "subcommands": []any{"-c"}},
 		"empty deny":        {"program": "/usr/bin/git", "deny_args": []any{""}},
 		"bad subcommands":   {"program": "/usr/bin/git", "subcommands": "status"},
+		"non-option option": {"program": "/usr/bin/git", "options": []any{"status"}},
 	} {
 		broken := operatorConfig()
 		broken["commands"] = []any{command}
@@ -457,12 +468,21 @@ func TestBroadExecConfigurationIsRefused(t *testing.T) {
 		"operator scopes":   func(c map[string]any) { c["scopes"] = []any{"admin"} },
 		"runtime selection": func(c map[string]any) { c["runtime"] = "runc" },
 		"tenant":            func(c map[string]any) { c["tenant_id"] = "other" },
+		"implicit cargo":    func(c map[string]any) { c["commands"] = []any{map[string]any{"program": "/usr/bin/cargo"}} },
+		"implicit make":     func(c map[string]any) { c["commands"] = []any{map[string]any{"program": "/usr/bin/make"}} },
+		"git with writes":   func(c map[string]any) { c["commands"] = []any{map[string]any{"program": "/usr/bin/git"}} },
 	} {
 		config := operatorConfig()
 		change(config)
 		if _, err := ParseConfig(config); err == nil {
 			t.Errorf("%s was accepted", name)
 		}
+	}
+	readOnlyGit := operatorConfig()
+	readOnlyGit["actions"] = []any{"exec", "read_file", "list_files"}
+	readOnlyGit["commands"] = []any{map[string]any{"program": "/usr/bin/git", "max_args": 2}}
+	if _, err := ParseConfig(readOnlyGit); err != nil {
+		t.Errorf("git without workspace writes needs no acknowledgement: %v", err)
 	}
 	explicit := operatorConfig()
 	explicit["commands"] = []any{map[string]any{"program": "/bin/sh", "max_args": 2, "interpreter": true}}
