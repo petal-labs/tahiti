@@ -30,12 +30,30 @@ Clients send `Tahiti-Protocol-Version: <major>.<minor>`. A server accepts the
 current major and selects the lower supported minor. A different major fails
 with HTTP 426 and an `incompatible_version` error envelope.
 
-Regenerate and test the Go interoperability fixture with the pinned Go version:
+## Clients
+
+Use the versioned clients rather than hand-written HTTP (ADR-038):
+- **Rust:** the `tahiti-client` crate.
+- **Go:** `github.com/petal-labs/tahiti/protocol/go/client`, which wraps the
+  oapi-codegen client generated into `client/internal/api`.
+
+Both clients follow the same rules:
+- they speak HTTPS only, over TLS 1.3, with optional mutual TLS;
+- they validate every request before sending it;
+- they accept only a response that matches the contract;
+- they report failures with the same stable error kinds.
+
+No call takes a tenant or workspace: the server derives identity from the
+client certificate. `fixtures/http/` holds the golden HTTP exchanges that
+both clients must pass.
+
+Regenerate and test the Go models, the Go client, and its conformance suite
+with the pinned Go version:
 
 ```sh
 cd protocol/go
 go generate ./...
-git diff --exit-code -- model.gen.go
+git diff --exit-code -- model.gen.go client/internal/api/api.gen.go
 go test ./...
 ```
 
@@ -43,5 +61,6 @@ Run the Rust contract tests from the repository root:
 
 ```sh
 cargo test -p tahiti-protocol --test protocol_contract
+cargo test -p tahiti-client --test conformance
 ```
 

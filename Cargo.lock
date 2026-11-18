@@ -1640,6 +1640,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "tahiti-client"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rcgen",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tahiti-protocol",
+ "tokio",
+ "tokio-rustls",
+]
+
+[[package]]
 name = "tahiti-credentials"
 version = "0.1.0"
 dependencies = [
