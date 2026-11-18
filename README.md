@@ -46,6 +46,8 @@ sudo tests/network_baseline_fixture.sh target/debug/tahiti-egress-probe  # Linux
 ./scripts/verify-phase3-gate.sh  # Linux, root or passwordless sudo
 ./tests/phase4_exit_gate_contract.sh
 ./scripts/verify-phase4-gate.sh
+./tests/phase5_exit_gate_contract.sh
+./scripts/verify-phase5-gate.sh
 ./scripts/test-security-gates.sh unsafe
 ./scripts/test-security-gates.sh dependency
 cargo test -p tahiti-protocol --test protocol_contract
@@ -128,3 +130,6 @@ semantics are recorded in
 Descriptor-relative quarantine, exact-byte malware scanning, and immutable
 checksum-addressed artifact publication are recorded in
 [`docs/adr/031-quarantined-immutable-artifact-publication.md`](docs/adr/031-quarantined-immutable-artifact-publication.md).
+The reproducible Phase 5 durable workspace, restore, and artifact evidence is
+in [`docs/phase5-exit-gate.md`](docs/phase5-exit-gate.md); run it with
+`./scripts/verify-phase5-gate.sh`.
