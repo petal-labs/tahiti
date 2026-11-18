@@ -76,7 +76,7 @@ fn real_chromium_takeover_pauses_the_agent_and_hands_back_fresh_state() {
     };
     user(json!({"kind": "type_text", "element_id": name.as_str(), "text": "Grace Hopper"}))
         .expect("operator types");
-    let BrowserResponse::ActionCompleted { page } =
+    let BrowserResponse::ActionCompleted { page, .. } =
         user(json!({"kind": "click", "element_id": submit.as_str()})).expect("operator submits")
     else {
         panic!("page expected");

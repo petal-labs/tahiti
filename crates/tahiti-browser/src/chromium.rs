@@ -17,8 +17,9 @@ use tahiti_driver::CancellationToken;
 
 use crate::{
     ActionReport, AutofillField, BrowserActionError, BrowserError, BrowserLauncher, BrowserProcess,
-    BrowserProcessError, LaunchSpec, NavigationUrl, PageMetadata, RawAccessibilityTree,
-    model::MAX_TITLE_BYTES, navigation::NavigationPolicy, snapshot::valid_document_id,
+    BrowserProcessError, DownloadBlock, DownloadEvent, DownloadGate, LaunchSpec, NavigationUrl,
+    PageMetadata, RawAccessibilityTree, model::MAX_TITLE_BYTES, navigation::NavigationPolicy,
+    snapshot::valid_document_id,
 };
 
 /// Chromium reads CDP commands from fd 3 and writes replies to fd 4.
@@ -153,6 +154,10 @@ impl BrowserLauncher for ChromiumLauncher {
             popup_frames: BTreeSet::new(),
             popups_blocked: 0,
             pending_popups: BTreeMap::new(),
+            download_gate: None,
+            download_events: Vec::new(),
+            downloads_seen: BTreeSet::new(),
+            downloads_stopped: BTreeSet::new(),
         };
         if reader.is_err() {
             let _ignored = process.terminate();
@@ -172,6 +177,8 @@ struct ActionFlags {
     navigation_started: bool,
     /// A main-frame document was answered with the egress proxy's refusal.
     egress_refused: bool,
+    /// A navigation turned into a download, so no new document will commit.
+    download_started: bool,
 }
 
 struct ChromiumProcess {
@@ -198,6 +205,12 @@ struct ChromiumProcess {
     /// Popups awaiting confirmation that their deny-all interception is on,
     /// keyed by the `Fetch.enable` request id.
     pending_popups: BTreeMap<u64, (String, String)>,
+    /// Download policy enforced while transfers run; `None` denies all.
+    download_gate: Option<DownloadGate>,
+    download_events: Vec<DownloadEvent>,
+    downloads_seen: BTreeSet<String>,
+    /// Downloads already blocked or cancelled; later progress is ignored.
+    downloads_stopped: BTreeSet<String>,
 }
 
 impl ChromiumProcess {
@@ -371,6 +384,19 @@ impl ChromiumProcess {
             self.attached(params);
             return;
         }
+        if session.is_none() {
+            match event["method"].as_str() {
+                Some("Browser.downloadWillBegin") => {
+                    self.download_began(params);
+                    return;
+                }
+                Some("Browser.downloadProgress") => {
+                    self.download_progressed(params);
+                    return;
+                }
+                _ => {}
+            }
+        }
         if let Some((child, target)) = event["id"]
             .as_u64()
             .and_then(|id| self.pending_popups.remove(&id))
@@ -418,48 +444,10 @@ impl ChromiumProcess {
                 );
             }
             Some("Fetch.requestPaused") => {
-                let main_document = params["resourceType"] == "Document"
-                    && params["frameId"].as_str() == self.main_frame.as_deref();
-                let url = params["request"]["url"].as_str().unwrap_or_default();
-                let permitted = !main_document
-                    || self
-                        .policy
-                        .as_ref()
-                        .is_some_and(|policy| policy.permits(url))
-                    || (self.fixture_loading && url.starts_with("data:"));
-                if permitted {
-                    self.flags.navigation_started |= main_document;
-                    self.send_only(
-                        "Fetch.continueRequest",
-                        &json!({"requestId": request_id}),
-                        session.as_deref(),
-                    );
-                } else {
-                    self.flags.policy_denied = true;
-                    self.send_only(
-                        "Fetch.failRequest",
-                        &json!({"requestId": request_id, "errorReason": "BlockedByClient"}),
-                        session.as_deref(),
-                    );
-                }
+                self.page_request(params, session.as_deref(), &request_id);
             }
             Some("Fetch.authRequired") => {
-                let response = match (
-                    &self.proxy_credentials,
-                    params["authChallenge"]["source"].as_str(),
-                ) {
-                    (Some((username, password)), Some("Proxy")) => json!({
-                        "response": "ProvideCredentials",
-                        "username": username,
-                        "password": password,
-                    }),
-                    _ => json!({"response": "CancelAuth"}),
-                };
-                self.send_only(
-                    "Fetch.continueWithAuth",
-                    &json!({"requestId": request_id, "authChallengeResponse": response}),
-                    session.as_deref(),
-                );
+                self.auth_required(params, session.as_deref(), &request_id);
             }
             _ => {}
         }
@@ -468,6 +456,125 @@ impl ChromiumProcess {
     /// The broker's origin policy or the egress proxy refused a document.
     const fn refused(&self) -> bool {
         self.flags.policy_denied || self.flags.egress_refused
+    }
+
+    /// Applies the navigation's origin policy to a paused page request.
+    fn page_request(&mut self, params: &Value, session: Option<&str>, request_id: &str) {
+        let main_document = params["resourceType"] == "Document"
+            && params["frameId"].as_str() == self.main_frame.as_deref();
+        let url = params["request"]["url"].as_str().unwrap_or_default();
+        let permitted = !main_document
+            || self
+                .policy
+                .as_ref()
+                .is_some_and(|policy| policy.permits(url))
+            || (self.fixture_loading && url.starts_with("data:"));
+        if permitted {
+            self.flags.navigation_started |= main_document;
+            self.send_only(
+                "Fetch.continueRequest",
+                &json!({"requestId": request_id}),
+                session,
+            );
+        } else {
+            self.flags.policy_denied = true;
+            self.send_only(
+                "Fetch.failRequest",
+                &json!({"requestId": request_id, "errorReason": "BlockedByClient"}),
+                session,
+            );
+        }
+    }
+
+    /// Answers the bridge's proxy challenge; refuses every other challenge.
+    fn auth_required(&mut self, params: &Value, session: Option<&str>, request_id: &str) {
+        let response = match (
+            &self.proxy_credentials,
+            params["authChallenge"]["source"].as_str(),
+        ) {
+            (Some((username, password)), Some("Proxy")) => json!({
+                "response": "ProvideCredentials",
+                "username": username,
+                "password": password,
+            }),
+            _ => json!({"response": "CancelAuth"}),
+        };
+        self.send_only(
+            "Fetch.continueWithAuth",
+            &json!({"requestId": request_id, "authChallengeResponse": response}),
+            session,
+        );
+    }
+
+    /// Judges a new download's origin before any byte is accepted.
+    fn download_began(&mut self, params: &Value) {
+        let Some(guid) = params["guid"]
+            .as_str()
+            .filter(|guid| crate::downloads::valid_guid(guid))
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        if !self.downloads_seen.insert(guid.clone()) {
+            return;
+        }
+        self.flags.download_started = true;
+        let origin = DownloadGate::origin_of(params["url"].as_str().unwrap_or_default());
+        self.download_events.push(DownloadEvent::Started {
+            guid: guid.clone(),
+            origin: origin.clone(),
+        });
+        let reason = match &self.download_gate {
+            Some(gate) if !gate.admits(origin.as_deref()) => Some(DownloadBlock::UnapprovedOrigin),
+            Some(_gate) if self.downloads_seen.len() > crate::downloads::MAX_SESSION_DOWNLOADS => {
+                Some(DownloadBlock::LimitExceeded)
+            }
+            Some(_gate) => None,
+            None => Some(DownloadBlock::UnapprovedOrigin),
+        };
+        if let Some(reason) = reason {
+            self.stop_download(guid, reason);
+        }
+    }
+
+    /// Stops an over-size transfer and reports completion or interruption.
+    fn download_progressed(&mut self, params: &Value) {
+        let Some(guid) = params["guid"].as_str().map(str::to_owned) else {
+            return;
+        };
+        if !self.downloads_seen.contains(&guid) || self.downloads_stopped.contains(&guid) {
+            return;
+        }
+        let max = self
+            .download_gate
+            .as_ref()
+            .map_or(0, DownloadGate::max_bytes);
+        let total = params["totalBytes"].as_f64().unwrap_or_default();
+        let received = params["receivedBytes"].as_f64().unwrap_or_default();
+        #[allow(clippy::cast_precision_loss)]
+        let over = total > max as f64 || received > max as f64;
+        match params["state"].as_str() {
+            _ if over => self.stop_download(guid, DownloadBlock::TooLarge),
+            Some("completed") => {
+                self.downloads_stopped.insert(guid.clone());
+                self.download_events.push(DownloadEvent::Completed { guid });
+            }
+            Some("canceled") => {
+                self.downloads_stopped.insert(guid.clone());
+                self.download_events.push(DownloadEvent::Blocked {
+                    guid,
+                    reason: DownloadBlock::Interrupted,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn stop_download(&mut self, guid: String, reason: DownloadBlock) {
+        self.send_only("Browser.cancelDownload", &json!({"guid": guid}), None);
+        self.downloads_stopped.insert(guid.clone());
+        self.download_events
+            .push(DownloadEvent::Blocked { guid, reason });
     }
 
     /// Closes a newly attached page target before it runs; resumes others.
@@ -560,7 +667,9 @@ impl ChromiumProcess {
                 self.wait_loaded(session, &current, deadline, cancellation)?;
                 break;
             }
-            if !self.flags.navigation_started && Instant::now() >= window {
+            // A navigation that became a download never commits a document.
+            let settled = !self.flags.navigation_started || self.flags.download_started;
+            if settled && Instant::now() >= window {
                 break;
             }
             if Instant::now() >= deadline {
@@ -1004,6 +1113,40 @@ impl BrowserProcess for ChromiumProcess {
             Some("refused") => Err(BrowserActionError::NotActionable),
             _ => Err(BrowserActionError::Unavailable),
         }
+    }
+
+    fn configure_downloads(
+        &mut self,
+        gate: Option<&DownloadGate>,
+        cancellation: &CancellationToken,
+    ) -> Result<(), BrowserProcessError> {
+        let deadline = Instant::now() + self.timeout;
+        // Without a gate, downloads are denied outright: Chromium's default
+        // folder is under HOME, which is the browser profile.
+        let behavior = match gate {
+            Some(gate) => json!({
+                "behavior": "allowAndName",
+                "downloadPath": gate.directory().to_str().ok_or(BrowserProcessError)?,
+                "eventsEnabled": true,
+            }),
+            None => json!({"behavior": "deny"}),
+        };
+        self.call_with(
+            "Browser.setDownloadBehavior",
+            &behavior,
+            None,
+            deadline,
+            cancellation,
+        )?;
+        self.download_gate = gate.cloned();
+        Ok(())
+    }
+
+    fn take_download_events(&mut self, cancellation: &CancellationToken) -> Vec<DownloadEvent> {
+        // A cheap round trip pumps any download events still in the pipe.
+        let deadline = Instant::now() + self.timeout;
+        let _pumped = self.call("Target.getTargets", deadline, cancellation);
+        std::mem::take(&mut self.download_events)
     }
 
     #[cfg(feature = "test-fixtures")]

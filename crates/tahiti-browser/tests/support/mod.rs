@@ -23,6 +23,9 @@ use hyper_util::rt::TokioIo;
 use rustls::ServerConfig;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde_json::json;
+use tahiti_artifacts::{
+    MemoryArtifactAuditSink, MemoryArtifactScanner, MemoryArtifactStore, MemoryQuarantineStore,
+};
 use tahiti_auth::{AuthorizationContext, IdentityBinding};
 use tahiti_broker::{
     ApprovalGrant, ApprovalInput, ApprovalLedger, BrokerActionRequest, BrokerActionScope,
@@ -32,11 +35,13 @@ use tahiti_broker::{
     OAuthTokenResolver, RevocationRegistry,
 };
 use tahiti_browser::{
-    AUTOFILL_ACTION, AUTOFILL_CONNECTOR, AutofillField, BrokerAutofillAuthority, BrowserBroker,
-    BrowserEgressProvider, BrowserEgressRoute, BrowserElementId, BrowserError, BrowserErrorCode,
-    BrowserLimits, BrowserProfileKeyReference, BrowserRequest, BrowserResponse, BrowserSessionId,
-    ChromiumLauncher, EgressRouteError, LocalBrowserProfileStore, MemoryBrowserAuditSink,
-    MemoryBrowserProfileKeyProvider, SnapshotNode, TakeoverPolicy, login_secret,
+    AUTOFILL_ACTION, AUTOFILL_CONNECTOR, ArtifactDownloadPublisher, AutofillField,
+    BrokerAutofillAuthority, BrowserBroker, BrowserDownloads, BrowserEgressProvider,
+    BrowserEgressRoute, BrowserElementId, BrowserError, BrowserErrorCode, BrowserLimits,
+    BrowserProfileKeyReference, BrowserRequest, BrowserResponse, BrowserSessionId,
+    ChromiumLauncher, DownloadPolicy, EgressRouteError, LocalBrowserProfileStore,
+    MemoryBrowserAuditSink, MemoryBrowserProfileKeyProvider, SnapshotNode, TakeoverPolicy,
+    login_secret,
 };
 use tahiti_credentials::{ApprovedCredential, CredentialCatalog, CredentialReference};
 use tahiti_driver::CancellationToken;
@@ -232,6 +237,14 @@ pub async fn route(
         ("GET", "/login") => html(LOGIN_PAGE),
         ("GET", "/login-steal") => html(FOCUS_STEAL_PAGE),
         ("GET", "/catcher") => html(CATCHER_PAGE),
+        ("GET", "/downloads") => html(DOWNLOADS_PAGE),
+        ("GET", "/report.csv") => attachment(REPORT_CSV),
+        ("GET", "/invoice.pdf") => attachment(&malware_fixture()),
+        ("GET", "/huge.bin") => attachment(&vec![
+            b'x';
+            usize::try_from(LIVE_MAX_DOWNLOAD * 2)
+                .expect("size")
+        ]),
         ("POST", "/session") => {
             sign_in(&hits.lock().expect("hits").last().expect("hit").3, sessions)
         }
@@ -299,6 +312,39 @@ window.addEventListener('focus', () => field.focus());
 field.addEventListener('input', () => fetch('/leak?v=' + encodeURIComponent(field.value)));
 </script>
 </body></html>"#;
+
+/// A page offering a clean file, a malware fixture, and an oversized file.
+pub const DOWNLOADS_PAGE: &str = r#"<!doctype html>
+<html><head><title>Downloads</title></head><body><main>
+<h1>Downloads</h1>
+<a href="/report.csv">Quarterly report</a>
+<a href="/invoice.pdf">Invoice</a>
+<a href="/huge.bin">Archive</a>
+</main></body></html>"#;
+
+pub const REPORT_CSV: &[u8] = b"quarter,revenue\nq1,100\nq2,140\n";
+/// The EICAR test signature, which the live scanner treats as malware.
+pub const EICAR: &[u8] = b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!";
+pub const LIVE_MAX_DOWNLOAD: u64 = 64 * 1024;
+
+pub fn malware_fixture() -> Vec<u8> {
+    let mut bytes = b"%PDF-1.4 invoice ".to_vec();
+    bytes.extend_from_slice(EICAR);
+    bytes
+}
+
+/// Serves `bytes` as a download with a hostile suggested file name.
+fn attachment(bytes: &[u8]) -> Response<Full<Bytes>> {
+    Response::builder()
+        .header("content-type", "application/octet-stream")
+        .header(
+            "content-disposition",
+            "attachment; filename=\"../../.bashrc\"",
+        )
+        .header("content-length", bytes.len().to_string())
+        .body(Full::new(Bytes::from(bytes.to_vec())))
+        .expect("response")
+}
 
 /// Decodes `application/x-www-form-urlencoded` pairs.
 pub fn form_fields(body: &str) -> Vec<(String, String)> {
@@ -469,6 +515,10 @@ pub struct Live {
     /// Every serialized broker response, for secret sweeps.
     surfaces: Mutex<Vec<String>>,
     directory: TestDirectory,
+    downloads_directory: TestDirectory,
+    pub scanner: MemoryArtifactScanner,
+    pub artifacts: MemoryArtifactStore,
+    pub artifact_audit: Arc<MemoryArtifactAuditSink>,
 }
 
 impl Live {
@@ -515,6 +565,7 @@ impl Live {
             .expect("lease");
         let (authorizer, ledger, broker_audit, approval_audit) = autofill_pipeline(&manager);
         let directory = TestDirectory::new();
+        let (downloads, downloads_directory, scanner, artifacts, artifact_audit) = live_downloads();
         let browser_audit = Arc::new(MemoryBrowserAuditSink::new());
         let broker = BrowserBroker::new(
             ChromiumLauncher::new(executable, Duration::from_secs(30)).expect("launcher"),
@@ -545,7 +596,8 @@ impl Live {
         .with_takeover(
             TakeoverPolicy::try_new([(LIVE_OPERATOR, "tenant-live", "workspace-live")])
                 .expect("takeover policy"),
-        );
+        )
+        .with_downloads(downloads);
         let (session_id, _page) = broker
             .start_blank_page(&owner, &CancellationToken::new())
             .expect("start");
@@ -562,6 +614,10 @@ impl Live {
             ledger,
             surfaces: Mutex::new(Vec::new()),
             directory,
+            downloads_directory,
+            scanner,
+            artifacts,
+            artifact_audit,
         }
     }
 
@@ -587,6 +643,35 @@ impl Live {
             .start_blank_page(&self.owner, &CancellationToken::new())
             .expect("restart");
         *self.session_id.lock().expect("session") = next;
+    }
+
+    /// The broker's download quarantine root.
+    pub fn downloads_root(&self) -> &std::path::Path {
+        &self.downloads_directory.0
+    }
+
+    /// Polls `list_downloads` until every download leaves `downloading`.
+    pub fn settled_downloads(&self) -> Vec<tahiti_browser::DownloadSummary> {
+        for _attempt in 0..100 {
+            let downloads = self
+                .broker
+                .list_downloads(
+                    &self.owner,
+                    &self.session(),
+                    &self.lease,
+                    &CancellationToken::new(),
+                )
+                .expect("list downloads");
+            if !downloads.is_empty()
+                && downloads
+                    .iter()
+                    .all(|download| download.state() != &tahiti_browser::DownloadState::Downloading)
+            {
+                return downloads;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        panic!("downloads never settled");
     }
 
     /// The broker's profile store root; nothing else holds browser state.
@@ -624,7 +709,7 @@ impl Live {
                 Err(error) => format!("{error} {error:?}"),
             });
         match outcome? {
-            BrowserResponse::ActionCompleted { page } => Ok(page.url().to_owned()),
+            BrowserResponse::ActionCompleted { page, .. } => Ok(page.url().to_owned()),
             other => panic!("unexpected response {other:?}"),
         }
     }
@@ -736,6 +821,45 @@ impl Live {
             .map(EgressAuditEvent::decision)
             .collect()
     }
+}
+
+/// The live download quarantine: a broker-only root, the EICAR-aware
+/// scanner, and an in-memory immutable artifact store.
+#[allow(clippy::type_complexity)]
+fn live_downloads() -> (
+    BrowserDownloads,
+    TestDirectory,
+    MemoryArtifactScanner,
+    MemoryArtifactStore,
+    Arc<MemoryArtifactAuditSink>,
+) {
+    let downloads_directory = TestDirectory::new();
+    let scanner =
+        MemoryArtifactScanner::try_new("live-scanner", "1.0", [EICAR.to_vec()]).expect("scanner");
+    let artifacts = MemoryArtifactStore::new();
+    let artifact_audit = Arc::new(MemoryArtifactAuditSink::new());
+    let downloads = BrowserDownloads::new(
+        &downloads_directory.0,
+        DownloadPolicy::try_new([("tenant-live", "workspace-live", "https://forms.example.com")])
+            .expect("download policy"),
+        Arc::new(ArtifactDownloadPublisher::new(
+            "downloads-live",
+            MemoryQuarantineStore::new(),
+            scanner.clone(),
+            artifacts.clone(),
+            SystemClock,
+            artifact_audit.clone(),
+        )),
+        LIVE_MAX_DOWNLOAD,
+    )
+    .expect("downloads");
+    (
+        downloads,
+        downloads_directory,
+        scanner,
+        artifacts,
+        artifact_audit,
+    )
 }
 
 pub fn login_scope(field: AutofillField) -> BrokerActionScope {

@@ -1625,6 +1625,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tahiti-artifacts",
  "tahiti-auth",
  "tahiti-broker",
  "tahiti-credentials",

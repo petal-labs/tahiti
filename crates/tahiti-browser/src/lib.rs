@@ -6,6 +6,7 @@ mod audit;
 mod autofill;
 mod broker;
 mod chromium;
+mod downloads;
 mod egress;
 mod egress_bridge;
 mod error;
@@ -30,8 +31,13 @@ pub use autofill::{
     AutofillAuthorityRef, AutofillField, BrokerAutofillAuthority, BrowserAutofillConnector,
     MAX_LOGIN_PART_CHARS, login_secret,
 };
-pub use broker::{BrowserBroker, BrowserLimits, ResolvedElement};
+pub use broker::{ActionResult, BrowserBroker, BrowserLimits, ResolvedElement};
 pub use chromium::ChromiumLauncher;
+pub use downloads::{
+    ArtifactDownloadPublisher, BrowserDownloadPublisher, BrowserDownloads, DownloadArtifact,
+    DownloadBlock, DownloadEvent, DownloadGate, DownloadPolicy, DownloadState, DownloadSummary,
+    MAX_SESSION_DOWNLOADS,
+};
 pub use egress::{BrowserEgressProvider, BrowserEgressRoute, EgressRouteError};
 pub use error::{BrowserError, BrowserErrorCode, BrowserRetrySafety};
 pub use launch::{

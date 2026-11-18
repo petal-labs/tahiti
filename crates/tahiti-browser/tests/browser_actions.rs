@@ -261,7 +261,7 @@ impl Fixture {
 
 fn page_url(response: &BrowserResponse) -> String {
     match response {
-        BrowserResponse::ActionCompleted { page } => page.url().to_owned(),
+        BrowserResponse::ActionCompleted { page, .. } => page.url().to_owned(),
         other => panic!("unexpected response: {other:?}"),
     }
 }

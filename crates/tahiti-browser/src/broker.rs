@@ -20,13 +20,14 @@ use tahiti_broker::{
 use crate::{
     AUTOFILL_ACTION, AUTOFILL_CONNECTOR, AccessibilitySnapshot, ActionReport, AutofillAuthority,
     AutofillAuthorityError, AutofillAuthorityRef, AutofillField, BrowserActionError,
-    BrowserAuditDecision, BrowserAuditEvent, BrowserAuditSink, BrowserEgressProvider,
-    BrowserElementId, BrowserError, BrowserLauncher, BrowserLeaseVerifier, BrowserProcess,
-    BrowserProfileKeyProvider, BrowserProfileRecord, BrowserProfileStore, BrowserRequest,
-    BrowserResponse, BrowserSessionId, LaunchSpec, NavigationUrl, PageMetadata,
-    ProfileStoreErrorCode,
+    BrowserAuditDecision, BrowserAuditEvent, BrowserAuditSink, BrowserDownloads,
+    BrowserEgressProvider, BrowserElementId, BrowserError, BrowserLauncher, BrowserLeaseVerifier,
+    BrowserProcess, BrowserProfileKeyProvider, BrowserProfileRecord, BrowserProfileStore,
+    BrowserRequest, BrowserResponse, BrowserSessionId, DownloadEvent, DownloadGate, DownloadState,
+    DownloadSummary, LaunchSpec, NavigationUrl, PageMetadata, ProfileStoreErrorCode,
     api::{valid_option_label, valid_typed_text},
     autofill::{BrowserAutofillConnector, FillRejection, FillTarget},
+    downloads::{block_reason, classify, discard, read_download, retryable, sha256},
     egress_bridge::{EgressBridge, Refusal},
     model::{ProfileScope, SessionOwner},
     snapshot::{self, ElementTarget, SnapshotBuildError},
@@ -177,6 +178,9 @@ pub(crate) struct LiveSession {
     pub(crate) controller: Controller,
     /// Increments on every control transfer.
     pub(crate) epoch: u64,
+    /// The session's download policy and private directory, if enabled.
+    download_gate: Option<DownloadGate>,
+    downloads: Vec<DownloadRecord>,
 }
 
 /// Who is acting, and with which authority.
@@ -206,6 +210,50 @@ struct Session {
     profile_id: String,
     /// `None` while the session is reserved and its browser is starting.
     live: Option<SharedSession>,
+}
+
+/// The page after an action, and every download the action changed.
+#[derive(Clone, Debug)]
+pub struct ActionResult {
+    page: PageMetadata,
+    downloads: Vec<DownloadSummary>,
+}
+
+impl ActionResult {
+    #[must_use]
+    pub const fn page(&self) -> &PageMetadata {
+        &self.page
+    }
+
+    #[must_use]
+    pub fn downloads(&self) -> &[DownloadSummary] {
+        &self.downloads
+    }
+
+    fn into_response(self) -> BrowserResponse {
+        BrowserResponse::ActionCompleted {
+            page: self.page,
+            downloads: self.downloads,
+        }
+    }
+}
+
+/// One download the session has seen.
+struct DownloadRecord {
+    download_id: String,
+    guid: String,
+    origin: String,
+    state: DownloadState,
+}
+
+impl DownloadRecord {
+    fn summary(&self) -> DownloadSummary {
+        DownloadSummary::new(
+            self.download_id.clone(),
+            self.origin.clone(),
+            self.state.clone(),
+        )
+    }
 }
 
 /// An element that is still valid for the caller's session, lease, and page.
@@ -253,6 +301,7 @@ where
     egress: Option<Arc<dyn BrowserEgressProvider>>,
     autofill: Option<Arc<dyn AutofillAuthority>>,
     takeover: Option<TakeoverPolicy>,
+    downloads: Option<BrowserDownloads>,
     limits: BrowserLimits,
     sessions: Sessions,
     sequence: AtomicU64,
@@ -285,10 +334,20 @@ where
             egress: None,
             autofill: None,
             takeover: None,
+            downloads: None,
             limits,
             sessions: Mutex::new(BTreeMap::new()),
             sequence: AtomicU64::new(0),
         }
+    }
+
+    /// Lets sessions download into a broker-owned quarantine area; completed
+    /// files are published only through the artifact boundary. Without it,
+    /// the browser denies every download.
+    #[must_use]
+    pub fn with_downloads(mut self, downloads: BrowserDownloads) -> Self {
+        self.downloads = Some(downloads);
+        self
     }
 
     /// Lets the listed users take exclusive control of their workspace's
@@ -357,6 +416,18 @@ where
                     )?,
                 })
             }
+            BrowserRequest::ListDownloads {
+                session_id,
+                lease_id,
+                sandbox_id,
+            } => Ok(BrowserResponse::Downloads {
+                downloads: self.list_downloads(
+                    authorization,
+                    session_id,
+                    &lease_target(lease_id, sandbox_id)?,
+                    cancellation,
+                )?,
+            }),
             BrowserRequest::TakeControl { session_id } => {
                 let (control_id, expires_at_unix_ms, snapshot) =
                     self.take_control(authorization, session_id, cancellation)?;
@@ -415,7 +486,7 @@ where
                     &url,
                     cancellation,
                 )?;
-                Ok(BrowserResponse::ActionCompleted { page })
+                Ok(page.into_response())
             }
             BrowserRequest::Click {
                 session_id,
@@ -430,7 +501,7 @@ where
                     element_id,
                     cancellation,
                 )?;
-                Ok(BrowserResponse::ActionCompleted { page })
+                Ok(page.into_response())
             }
             BrowserRequest::TypeText {
                 session_id,
@@ -447,7 +518,7 @@ where
                     text,
                     cancellation,
                 )?;
-                Ok(BrowserResponse::ActionCompleted { page })
+                Ok(page.into_response())
             }
             BrowserRequest::Autofill {
                 session_id,
@@ -468,7 +539,10 @@ where
                     &AutofillAuthorityRef::new(request_id, credential_id, grant_id)?,
                     cancellation,
                 )?;
-                Ok(BrowserResponse::ActionCompleted { page })
+                Ok(BrowserResponse::ActionCompleted {
+                    page,
+                    downloads: Vec::new(),
+                })
             }
             BrowserRequest::SelectOption {
                 session_id,
@@ -485,12 +559,13 @@ where
                     option,
                     cancellation,
                 )?;
-                Ok(BrowserResponse::ActionCompleted { page })
+                Ok(page.into_response())
             }
             BrowserRequest::StartBlankPage {}
             | BrowserRequest::PageMetadata { .. }
             | BrowserRequest::StopSession { .. }
             | BrowserRequest::AccessibilitySnapshot { .. }
+            | BrowserRequest::ListDownloads { .. }
             | BrowserRequest::TakeControl { .. }
             | BrowserRequest::RenewControl { .. }
             | BrowserRequest::ReleaseControl { .. }
@@ -582,7 +657,28 @@ where
                 ));
             }
         };
-        reservation.commit(process, bridge)?;
+        let gate = match &self.downloads {
+            Some(downloads) => {
+                match downloads.open_session(session_id.as_str(), owner.tenant(), owner.workspace())
+                {
+                    Ok(gate) => Some(gate),
+                    Err(error) => {
+                        let _ignored = process.terminate();
+                        return Err(error);
+                    }
+                }
+            }
+            None => None,
+        };
+        if process
+            .configure_downloads(gate.as_ref(), cancellation)
+            .is_err()
+        {
+            let _ignored = process.terminate();
+            remove_download_directory(gate.as_ref());
+            return Err(BrowserError::launch_failed());
+        }
+        reservation.commit(process, bridge, gate)?;
         hold.disarm();
         Ok((session_id, page))
     }
@@ -648,6 +744,7 @@ where
             .process
             .terminate()
             .map_err(|_error| BrowserError::browser_unavailable());
+        remove_download_directory(live.download_gate.as_ref());
         drop(live);
         self.store
             .release(&profile_id, session_id.as_str())
@@ -811,7 +908,7 @@ where
         lease_target: &LeaseTarget,
         url: &NavigationUrl,
         cancellation: &CancellationToken,
-    ) -> Result<PageMetadata, BrowserError> {
+    ) -> Result<ActionResult, BrowserError> {
         self.act(
             authorization,
             session_id,
@@ -839,7 +936,7 @@ where
         lease_target: &LeaseTarget,
         element_id: &BrowserElementId,
         cancellation: &CancellationToken,
-    ) -> Result<PageMetadata, BrowserError> {
+    ) -> Result<ActionResult, BrowserError> {
         self.act(
             authorization,
             session_id,
@@ -871,7 +968,7 @@ where
         element_id: &BrowserElementId,
         text: &str,
         cancellation: &CancellationToken,
-    ) -> Result<PageMetadata, BrowserError> {
+    ) -> Result<ActionResult, BrowserError> {
         if !valid_typed_text(text) {
             return Err(BrowserError::invalid_request());
         }
@@ -906,7 +1003,7 @@ where
         element_id: &BrowserElementId,
         option: &str,
         cancellation: &CancellationToken,
-    ) -> Result<PageMetadata, BrowserError> {
+    ) -> Result<ActionResult, BrowserError> {
         if !valid_option_label(option) {
             return Err(BrowserError::invalid_request());
         }
@@ -1289,7 +1386,7 @@ where
                 |process, target| process.select_option(target, option, cancellation),
             )?,
         };
-        Ok(BrowserResponse::ActionCompleted { page })
+        Ok(page.into_response())
     }
 
     fn user_snapshot(
@@ -1447,6 +1544,227 @@ where
         }
     }
 
+    /// Reports every download the session has seen, after collecting new
+    /// browser events and retrying quarantined publications.
+    ///
+    /// # Errors
+    ///
+    /// The usual identity, lease, control, and audit failures.
+    pub fn list_downloads(
+        &self,
+        authorization: &AuthorizationContext,
+        session_id: &BrowserSessionId,
+        lease_target: &LeaseTarget,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<DownloadSummary>, BrowserError> {
+        let (owner, now) = self.authorized(authorization, cancellation)?;
+        let (profile_id, shared) = self.owned_session(&owner, session_id, now)?;
+        self.verified_lease(authorization, lease_target, &owner, &profile_id, now)?;
+        let mut live = shared
+            .lock()
+            .map_err(|_error| BrowserError::browser_unavailable())?;
+        self.agent_gate(&mut live, &owner, &profile_id, now)?;
+        self.collect_downloads(
+            &mut live,
+            authorization,
+            &owner,
+            &profile_id,
+            now,
+            cancellation,
+        )?;
+        Ok(live.downloads.iter().map(DownloadRecord::summary).collect())
+    }
+
+    /// Applies new download events and retries quarantined publications.
+    /// Returns the downloads whose state changed.
+    fn collect_downloads(
+        &self,
+        live: &mut LiveSession,
+        authorization: &AuthorizationContext,
+        owner: &SessionOwner,
+        profile_id: &str,
+        now: u64,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<DownloadSummary>, BrowserError> {
+        let Some(gate) = live.download_gate.clone() else {
+            return Ok(Vec::new());
+        };
+        let mut changed = Vec::new();
+        for event in live.process.take_download_events(cancellation) {
+            let index = match &event {
+                DownloadEvent::Started { guid, origin } => {
+                    if live.downloads.len() >= crate::MAX_SESSION_DOWNLOADS {
+                        discard(gate.directory(), guid);
+                        continue;
+                    }
+                    let download_id = format!(
+                        "bdl_{}",
+                        crate::model::digest_fields(
+                            "tahiti-browser-download-v1",
+                            &[owner.tenant(), owner.workspace(), profile_id, guid],
+                        )
+                    );
+                    live.downloads.push(DownloadRecord {
+                        download_id,
+                        guid: guid.clone(),
+                        origin: origin.clone().unwrap_or_else(|| "unknown".to_owned()),
+                        state: DownloadState::Downloading,
+                    });
+                    let record = live
+                        .downloads
+                        .last()
+                        .ok_or_else(BrowserError::browser_unavailable)?;
+                    self.record_download(
+                        BrowserAuditDecision::DownloadStarted,
+                        owner,
+                        profile_id,
+                        now,
+                        record,
+                    )?;
+                    live.downloads.len() - 1
+                }
+                DownloadEvent::Blocked { guid, reason } => {
+                    discard(gate.directory(), guid);
+                    let Some(index) = live
+                        .downloads
+                        .iter()
+                        .position(|record| record.guid == *guid)
+                    else {
+                        continue;
+                    };
+                    live.downloads[index].state = DownloadState::Blocked {
+                        reason: block_reason(*reason).to_owned(),
+                    };
+                    self.record_download(
+                        BrowserAuditDecision::DownloadBlocked,
+                        owner,
+                        profile_id,
+                        now,
+                        &live.downloads[index],
+                    )?;
+                    index
+                }
+                DownloadEvent::Completed { guid } => {
+                    let Some(index) = live.downloads.iter().position(|record| {
+                        record.guid == *guid && record.state == DownloadState::Downloading
+                    }) else {
+                        discard(gate.directory(), guid);
+                        continue;
+                    };
+                    self.publish_download(
+                        &gate,
+                        &mut live.downloads[index],
+                        authorization,
+                        owner,
+                        profile_id,
+                        now,
+                        cancellation,
+                    )?;
+                    index
+                }
+            };
+            changed.push(index);
+        }
+        for index in 0..live.downloads.len() {
+            if retryable(&live.downloads[index].state) {
+                self.publish_download(
+                    &gate,
+                    &mut live.downloads[index],
+                    authorization,
+                    owner,
+                    profile_id,
+                    now,
+                    cancellation,
+                )?;
+                changed.push(index);
+            }
+        }
+        changed.sort_unstable();
+        changed.dedup();
+        Ok(changed
+            .into_iter()
+            .map(|index| live.downloads[index].summary())
+            .collect())
+    }
+
+    /// Hands one completed download to the artifact boundary. The raw file
+    /// is kept only while a retry is pending.
+    #[allow(clippy::too_many_arguments)]
+    fn publish_download(
+        &self,
+        gate: &DownloadGate,
+        record: &mut DownloadRecord,
+        authorization: &AuthorizationContext,
+        owner: &SessionOwner,
+        profile_id: &str,
+        now: u64,
+        cancellation: &CancellationToken,
+    ) -> Result<(), BrowserError> {
+        let Some(publisher) = self.downloads.as_ref().map(BrowserDownloads::publisher) else {
+            return Ok(());
+        };
+        let Some(digest) = read_download(gate.directory(), &record.guid, gate.max_bytes())
+            .map(|bytes| sha256(&bytes))
+        else {
+            discard(gate.directory(), &record.guid);
+            record.state = DownloadState::Blocked {
+                reason: "invalid_file".to_owned(),
+            };
+            return self.record_download(
+                BrowserAuditDecision::DownloadBlocked,
+                owner,
+                profile_id,
+                now,
+                record,
+            );
+        };
+        let outcome = publisher.publish(
+            authorization,
+            gate.directory(),
+            &record.guid,
+            &digest,
+            &record.download_id,
+            cancellation,
+        );
+        let decision = match outcome {
+            Ok(artifact) => {
+                record.state = DownloadState::Published(artifact);
+                BrowserAuditDecision::DownloadPublished
+            }
+            Err(error) => {
+                record.state = classify(&error);
+                match record.state {
+                    DownloadState::Quarantined { .. } => BrowserAuditDecision::DownloadQuarantined,
+                    _ => BrowserAuditDecision::DownloadBlocked,
+                }
+            }
+        };
+        if !retryable(&record.state) {
+            discard(gate.directory(), &record.guid);
+        }
+        self.record_download(decision, owner, profile_id, now, record)
+    }
+
+    fn record_download(
+        &self,
+        decision: BrowserAuditDecision,
+        owner: &SessionOwner,
+        profile_id: &str,
+        now: u64,
+        record: &DownloadRecord,
+    ) -> Result<(), BrowserError> {
+        let artifact_id = match &record.state {
+            DownloadState::Published(artifact) => Some(artifact.artifact_id()),
+            _ => None,
+        };
+        self.audit
+            .record(
+                &BrowserAuditEvent::new(decision, owner, profile_id, now)
+                    .with_download(&record.download_id, artifact_id),
+            )
+            .map_err(|_error| BrowserError::audit_unavailable())
+    }
+
     /// The shared action pipeline: identity, session ownership, live lease,
     /// element resolution and role, egress route, audit, then the action.
     #[allow(clippy::too_many_arguments)]
@@ -1459,7 +1777,7 @@ where
         (decision, kind): (BrowserAuditDecision, ActionKind),
         cancellation: &CancellationToken,
         action: impl FnOnce(&mut dyn BrowserProcess, i64) -> Result<ActionReport, BrowserActionError>,
-    ) -> Result<PageMetadata, BrowserError> {
+    ) -> Result<ActionResult, BrowserError> {
         let (owner, now) = self.authorized(authorization, cancellation)?;
         let (profile_id, shared, lease) = match actor {
             Actor::Agent(lease_target) => {
@@ -1522,41 +1840,27 @@ where
         live.bridge.take_refusal();
         let outcome = action(live.process.as_mut(), backend_node_id);
         let refusal = live.bridge.take_refusal();
-        let denial = match outcome {
-            Ok(report) if report.popups_blocked() > 0 => Some(BrowserError::popup_denied()),
-            Ok(_report) => None,
-            Err(BrowserActionError::NavigationDenied) => Some(BrowserError::navigation_denied()),
-            Err(BrowserActionError::NavigationFailed) if refusal == Some(Refusal::Denied) => {
-                Some(BrowserError::navigation_denied())
-            }
-            Err(BrowserActionError::NavigationFailed) => {
-                return Err(cancelled_or(
-                    cancellation,
-                    BrowserError::navigation_failed(),
-                ));
-            }
-            Err(BrowserActionError::ElementStale) => {
-                live.snapshot = None;
-                Some(BrowserError::element_expired())
-            }
-            Err(BrowserActionError::NotActionable) => Some(BrowserError::element_not_actionable()),
-            Err(BrowserActionError::Unavailable) => {
-                return Err(cancelled_or(
-                    cancellation,
-                    match kind {
-                        ActionKind::Navigation => BrowserError::browser_unavailable(),
-                        ActionKind::Interaction => BrowserError::action_uncertain(),
-                    },
-                ));
-            }
-        };
+        let denial = classify_outcome(outcome, refusal, kind, cancellation)?;
+        if denial == Some(BrowserError::element_expired()) {
+            live.snapshot = None;
+        }
+        let downloads = self.collect_downloads(
+            &mut live,
+            authorization,
+            &owner,
+            &profile_id,
+            now,
+            cancellation,
+        )?;
         if let Some(error) = denial {
             self.record(BrowserAuditDecision::Denied, &owner, &profile_id, now)?;
             return Err(error);
         }
-        live.process
+        let page = live
+            .process
             .page_metadata(cancellation)
-            .map_err(|_error| BrowserError::action_uncertain())
+            .map_err(|_error| BrowserError::action_uncertain())?;
+        Ok(ActionResult { page, downloads })
     }
 
     /// Installs the lease's egress route on the session bridge unless a
@@ -1800,6 +2104,7 @@ where
             if let Some(live) = session.live {
                 if let Ok(mut live) = live.lock() {
                     let _ignored = live.process.terminate();
+                    remove_download_directory(live.download_gate.as_ref());
                 }
                 let _ignored = self.store.release(&session.profile_id, session_id.as_str());
             }
@@ -1831,6 +2136,7 @@ impl Reservation<'_> {
         mut self,
         mut process: Box<dyn BrowserProcess>,
         bridge: EgressBridge,
+        gate: Option<DownloadGate>,
     ) -> Result<(), BrowserError> {
         let Ok(mut sessions) = self.sessions.lock() else {
             let _ignored = process.terminate();
@@ -1847,6 +2153,8 @@ impl Reservation<'_> {
             snapshot: None,
             controller: Controller::Agent,
             epoch: 0,
+            download_gate: gate,
+            downloads: Vec::new(),
         })));
         self.armed = false;
         Ok(())
@@ -1926,11 +2234,54 @@ fn autofill_error(
     }
 }
 
+/// Maps a browser action's outcome to a stable denial, or to an immediate
+/// error when the outcome is a failure rather than a policy refusal.
+fn classify_outcome(
+    outcome: Result<ActionReport, BrowserActionError>,
+    refusal: Option<Refusal>,
+    kind: ActionKind,
+    cancellation: &CancellationToken,
+) -> Result<Option<BrowserError>, BrowserError> {
+    Ok(match outcome {
+        Ok(report) if report.popups_blocked() > 0 => Some(BrowserError::popup_denied()),
+        Ok(_report) => None,
+        Err(BrowserActionError::NavigationDenied) => Some(BrowserError::navigation_denied()),
+        Err(BrowserActionError::NavigationFailed) if refusal == Some(Refusal::Denied) => {
+            Some(BrowserError::navigation_denied())
+        }
+        Err(BrowserActionError::NavigationFailed) => {
+            return Err(cancelled_or(
+                cancellation,
+                BrowserError::navigation_failed(),
+            ));
+        }
+        Err(BrowserActionError::ElementStale) => Some(BrowserError::element_expired()),
+        Err(BrowserActionError::NotActionable) => Some(BrowserError::element_not_actionable()),
+        Err(BrowserActionError::Unavailable) => {
+            return Err(cancelled_or(
+                cancellation,
+                match kind {
+                    ActionKind::Navigation => BrowserError::browser_unavailable(),
+                    ActionKind::Interaction => BrowserError::action_uncertain(),
+                },
+            ));
+        }
+    })
+}
+
 /// Control returns to the agent with a new epoch and no live element IDs.
 fn return_to_agent(live: &mut LiveSession) {
     live.controller = Controller::Agent;
     live.epoch += 1;
     live.snapshot = None;
+}
+
+/// Removes a session's private download directory and everything in it.
+/// `remove_dir_all` never follows links out of the directory.
+fn remove_download_directory(gate: Option<&DownloadGate>) {
+    if let Some(gate) = gate {
+        let _ignored = std::fs::remove_dir_all(gate.directory());
+    }
 }
 
 fn lease_target(lease_id: &str, sandbox_id: &str) -> Result<LeaseTarget, BrowserError> {
