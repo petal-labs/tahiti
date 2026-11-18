@@ -70,7 +70,7 @@ static NEXT_DIRECTORY: AtomicUsize = AtomicUsize::new(0);
 pub struct TestDirectory(pub PathBuf);
 
 impl TestDirectory {
-    fn new() -> Self {
+    pub fn new() -> Self {
         let path = std::env::temp_dir().join(format!(
             "tahiti-navigation-test-{}-{}",
             std::process::id(),
@@ -537,6 +537,8 @@ type LiveLedger = ApprovalLedger<MemoryApprovalStateStore, SystemClock>;
 pub const LOGIN_ORIGIN: &str = "https://forms.example.com";
 /// The human operator allowed to take over the live session.
 pub const LIVE_OPERATOR: &str = "spiffe://tahiti.test/user/operator";
+/// A second workspace of the same tenant, for profile isolation evidence.
+pub const PEER_WORKLOAD: &str = "spiffe://tahiti.test/workload/browser-peer";
 pub const LOGIN_CONNECTION: &str = "conn_0123456789abcdef0123456789abcdef";
 const LOGIN_REQUEST: &str = "req_0123456789abcdef0123456789abcdef";
 
@@ -576,6 +578,9 @@ pub struct Live {
     pub scanner: MemoryArtifactScanner,
     pub artifacts: MemoryArtifactStore,
     pub artifact_audit: Arc<MemoryArtifactAuditSink>,
+    /// Another workspace of the same tenant, with its own lease and key.
+    pub peer: AuthorizationContext,
+    pub peer_lease: LeaseTarget,
 }
 
 impl Live {
@@ -620,6 +625,7 @@ impl Live {
                 &LeaseRequest::new("lease-live", "sandbox-live", 600_000).expect("lease request"),
             )
             .expect("lease");
+        let peer = leased_peer(&manager);
         let (authorizer, ledger, broker_audit, approval_audit) = autofill_pipeline(&manager);
         let directory = TestDirectory::new();
         let (downloads, downloads_directory, scanner, artifacts, artifact_audit) = live_downloads();
@@ -627,12 +633,7 @@ impl Live {
         let broker = BrowserBroker::new(
             ChromiumLauncher::new(executable, Duration::from_secs(30)).expect("launcher"),
             LocalBrowserProfileStore::new(&directory.0).expect("store"),
-            MemoryBrowserProfileKeyProvider::try_new([(
-                ("tenant-live", "workspace-live"),
-                BrowserProfileKeyReference::new("keyref_browser_live_0123456789abcdef")
-                    .expect("key"),
-            )])
-            .expect("keys"),
+            live_profile_keys(),
             SystemClock,
             browser_audit.clone(),
             manager.clone(),
@@ -675,6 +676,8 @@ impl Live {
             scanner,
             artifacts,
             artifact_audit,
+            peer,
+            peer_lease: LeaseTarget::new("lease-peer", "sandbox-peer").expect("peer target"),
         }
     }
 
@@ -741,20 +744,44 @@ impl Live {
         operation: &str,
         extra: &serde_json::Value,
     ) -> Result<String, BrowserError> {
+        match self.request_as(&self.owner, &self.lease, &self.session(), operation, extra)? {
+            BrowserResponse::ActionCompleted { page, .. } => Ok(page.url().to_owned()),
+            other => panic!("unexpected response {other:?}"),
+        }
+    }
+
+    /// Sends one leased operation as `principal` on `session`.
+    pub fn request_as(
+        &self,
+        principal: &AuthorizationContext,
+        lease: &LeaseTarget,
+        session: &BrowserSessionId,
+        operation: &str,
+        extra: &serde_json::Value,
+    ) -> Result<BrowserResponse, BrowserError> {
         let mut request = json!({
             "operation": operation,
-            "session_id": self.session().as_str(),
-            "lease_id": self.lease.lease_id(),
-            "sandbox_id": self.lease.sandbox_id(),
+            "session_id": session.as_str(),
+            "lease_id": lease.lease_id(),
+            "sandbox_id": lease.sandbox_id(),
         });
         for (key, value) in extra.as_object().expect("object") {
             request[key] = value.clone();
         }
-        let outcome = self.broker.handle(
-            &self.owner,
-            &BrowserRequest::from_json(request.to_string().as_bytes()).expect("typed request"),
-            &CancellationToken::new(),
-        );
+        self.send(principal, &request)
+    }
+
+    /// Sends a typed request as `principal`, recording what came back for
+    /// secret sweeps. Requests the typed schema refuses never reach the broker.
+    pub fn send(
+        &self,
+        principal: &AuthorizationContext,
+        request: &serde_json::Value,
+    ) -> Result<BrowserResponse, BrowserError> {
+        let typed = BrowserRequest::from_json(request.to_string().as_bytes())?;
+        let outcome = self
+            .broker
+            .handle(principal, &typed, &CancellationToken::new());
         self.surfaces
             .lock()
             .expect("surfaces")
@@ -765,10 +792,7 @@ impl Live {
                 ),
                 Err(error) => format!("{error} {error:?}"),
             });
-        match outcome? {
-            BrowserResponse::ActionCompleted { page, .. } => Ok(page.url().to_owned()),
-            other => panic!("unexpected response {other:?}"),
-        }
+        outcome
     }
 
     pub fn navigate(&self, url: &str) -> Result<String, BrowserError> {
@@ -776,14 +800,18 @@ impl Live {
     }
 
     pub fn snapshot(&self) -> tahiti_browser::AccessibilitySnapshot {
+        self.snapshot_as(&self.owner, &self.lease, &self.session())
+    }
+
+    pub fn snapshot_as(
+        &self,
+        principal: &AuthorizationContext,
+        lease: &LeaseTarget,
+        session: &BrowserSessionId,
+    ) -> tahiti_browser::AccessibilitySnapshot {
         let snapshot = self
             .broker
-            .accessibility_snapshot(
-                &self.owner,
-                &self.session(),
-                &self.lease,
-                &CancellationToken::new(),
-            )
+            .accessibility_snapshot(principal, session, lease, &CancellationToken::new())
             .expect("snapshot");
         self.surfaces
             .lock()
@@ -878,6 +906,37 @@ impl Live {
             .map(EgressAuditEvent::decision)
             .collect()
     }
+}
+
+/// The peer workspace's identity, holding its own sandbox lease.
+fn leased_peer(manager: &LeaseManager<MemoryStateStore, SystemClock>) -> AuthorizationContext {
+    let peer = IdentityBinding::new(PEER_WORKLOAD, "tenant-live", "workspace-peer", "run-peer")
+        .expect("peer identity")
+        .bind_verified_credential(u64::MAX / 2)
+        .expect("peer credential");
+    manager
+        .acquire(
+            &peer,
+            &LeaseRequest::new("lease-peer", "sandbox-peer", 600_000).expect("peer lease"),
+        )
+        .expect("peer lease");
+    peer
+}
+
+/// One independent profile key per workspace.
+fn live_profile_keys() -> MemoryBrowserProfileKeyProvider {
+    MemoryBrowserProfileKeyProvider::try_new([
+        (
+            ("tenant-live", "workspace-live"),
+            BrowserProfileKeyReference::new("keyref_browser_live_0123456789abcdef").expect("key"),
+        ),
+        (
+            ("tenant-live", "workspace-peer"),
+            BrowserProfileKeyReference::new("keyref_browser_peer_fedcba9876543210")
+                .expect("peer key"),
+        ),
+    ])
+    .expect("keys")
 }
 
 /// The live download quarantine: a broker-only root, the EICAR-aware
@@ -1006,6 +1065,53 @@ pub fn local_site_policy() -> ResolvingPolicy {
         ])),
     )
     .expect("policy")
+}
+
+/// Resident memory, in KiB, of every process in the process groups of the
+/// browsers whose command line names `marker` (a profile path component).
+/// Chromium runs as its own group leader, so renderers and helpers count.
+pub fn browser_rss_kib(marker: &str) -> u64 {
+    let listing = std::process::Command::new("ps")
+        .args(["-A", "-o", "pid=,pgid=,rss=,args="])
+        .output()
+        .expect("ps");
+    let rows: Vec<(u32, u32, u64, String)> = String::from_utf8_lossy(&listing.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let pid = fields.next()?.parse().ok()?;
+            let group = fields.next()?.parse().ok()?;
+            let rss = fields.next()?.parse().ok()?;
+            Some((pid, group, rss, fields.collect::<Vec<_>>().join(" ")))
+        })
+        .collect();
+    let groups: std::collections::BTreeSet<u32> = rows
+        .iter()
+        .filter(|(pid, group, _rss, args)| pid == group && args.contains(marker))
+        .map(|(_pid, group, _rss, _args)| *group)
+        .collect();
+    rows.iter()
+        .filter(|(_pid, group, _rss, _args)| groups.contains(group))
+        .map(|(_pid, _group, rss, _args)| rss)
+        .sum()
+}
+
+/// Bytes of every regular file below `root`, following no links.
+pub fn directory_bytes(root: &std::path::Path) -> u64 {
+    let mut total = 0;
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(&directory).into_iter().flatten().flatten() {
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() => pending.push(entry.path()),
+                Ok(kind) if kind.is_file() => {
+                    total += entry.metadata().map_or(0, |metadata| metadata.len());
+                }
+                _ => {}
+            }
+        }
+    }
+    total
 }
 
 pub fn denied(result: Result<String, BrowserError>) -> BrowserErrorCode {

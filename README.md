@@ -48,6 +48,8 @@ sudo tests/network_baseline_fixture.sh target/debug/tahiti-egress-probe  # Linux
 ./scripts/verify-phase4-gate.sh
 ./tests/phase5_exit_gate_contract.sh
 ./scripts/verify-phase5-gate.sh
+./tests/phase6_exit_gate_contract.sh
+TAHITI_CHROMIUM=<absolute chromium binary> ./scripts/verify-phase6-gate.sh
 ./scripts/test-security-gates.sh unsafe
 ./scripts/test-security-gates.sh dependency
 cargo test -p tahiti-protocol --test protocol_contract
@@ -161,3 +163,7 @@ Origin- and size-gated browser downloads into a broker-only quarantine,
 published only as scanned, immutable, checksum-addressed artifacts, are
 recorded in
 [`docs/adr/037-quarantined-browser-downloads.md`](docs/adr/037-quarantined-browser-downloads.md).
+The reproducible Phase 6 authenticated-browser, profile isolation, and
+measured overhead evidence is in
+[`docs/phase6-exit-gate.md`](docs/phase6-exit-gate.md); run it with
+`TAHITI_CHROMIUM=<absolute chromium binary> ./scripts/verify-phase6-gate.sh`.
