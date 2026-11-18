@@ -19,6 +19,18 @@ var interpreters = []string{
 	"ruby", "script", "setsid", "sh", "su", "sudo", "tcsh", "timeout", "xargs", "zsh",
 }
 
+// builtinDeniedArgs are options that make a common tool run configured or
+// arbitrary programs, or work outside the workspace. They are refused as
+// argument prefixes for the program with that base name, in addition to the
+// operator's own deny_args.
+var builtinDeniedArgs = map[string][]string{
+	"git": {
+		"-c", "-C", "--config", "--exec", "--upload-pack", "--receive-pack", "--git-dir",
+		"--work-tree", "--namespace", "--super-prefix", "--exec-path", "--template",
+	},
+	"cargo": {"--config", "-Z"},
+}
+
 // Command is one allowed program.
 type Command struct {
 	// Program is the exact absolute path the model must use as argv[0].
@@ -27,6 +39,11 @@ type Command struct {
 	MaxArgs int
 	// Interpreter acknowledges that Program runs arbitrary code.
 	Interpreter bool
+	// Subcommands, when set, lists the only values allowed as argv[1].
+	Subcommands []string
+	// DenyArgs lists argument prefixes that are refused anywhere in argv,
+	// together with the built-in ones for the program's base name.
+	DenyArgs []string
 }
 
 // Config is the operator's configuration. None of it comes from the model:
@@ -94,13 +111,14 @@ func parseCommands(raw any) ([]Command, error) {
 		return nil, errors.New("commands must be a list of at most 64 entries")
 	}
 	commands := make([]Command, 0, len(entries))
+	var err error
 	for _, entry := range entries {
 		fields, ok := entry.(map[string]any)
 		if !ok {
 			return nil, errors.New("each command must be an object")
 		}
 		for key := range fields {
-			if !slices.Contains([]string{"program", "max_args", "interpreter"}, key) {
+			if !slices.Contains([]string{"program", "max_args", "interpreter", "subcommands", "deny_args"}, key) {
 				return nil, fmt.Errorf("unsupported command key %q", key)
 			}
 		}
@@ -121,12 +139,38 @@ func parseCommands(raw any) ([]Command, error) {
 				return nil, errors.New("interpreter must be a boolean")
 			}
 		}
+		if command.Subcommands, err = argumentList(fields, "subcommands", true); err != nil {
+			return nil, err
+		}
+		if command.DenyArgs, err = argumentList(fields, "deny_args", false); err != nil {
+			return nil, err
+		}
+		command.DenyArgs = append(command.DenyArgs, builtinDeniedArgs[path.Base(command.Program)]...)
 		if slices.Contains(interpreters, path.Base(command.Program)) && !command.Interpreter {
 			return nil, fmt.Errorf("%s runs arbitrary code; allow it with interpreter: true", path.Base(command.Program))
 		}
 		commands = append(commands, command)
 	}
 	return commands, nil
+}
+
+// argumentList reads an optional list of non-empty arguments; subcommands
+// may not be options.
+func argumentList(fields map[string]any, key string, subcommands bool) ([]string, error) {
+	raw, present := fields[key]
+	if !present {
+		return nil, nil
+	}
+	values, ok := stringList(raw)
+	if !ok || len(values) > 64 {
+		return nil, fmt.Errorf("%s must be a list of at most 64 strings", key)
+	}
+	for _, value := range values {
+		if value == "" || len(value) > 256 || strings.ContainsRune(value, 0) || subcommands && strings.HasPrefix(value, "-") {
+			return nil, fmt.Errorf("invalid %s entry", key)
+		}
+	}
+	return values, nil
 }
 
 func validProgram(program string) bool {
@@ -138,11 +182,26 @@ func (c Config) enabled(action string) bool {
 	return slices.Contains(c.Actions, action)
 }
 
-func (c Config) command(program string) (Command, bool) {
-	for _, command := range c.Commands {
-		if command.Program == program {
-			return command, true
+// allows reports whether argv runs an allowed program with an allowed
+// subcommand, within its argument limit, and with no denied option.
+func (c Config) allows(argv []string) bool {
+	index := slices.IndexFunc(c.Commands, func(command Command) bool { return command.Program == argv[0] })
+	if index < 0 {
+		return false
+	}
+	command := c.Commands[index]
+	if len(argv)-1 > command.MaxArgs {
+		return false
+	}
+	if len(command.Subcommands) > 0 && (len(argv) < 2 || !slices.Contains(command.Subcommands, argv[1])) {
+		return false
+	}
+	for _, argument := range argv[1:] {
+		for _, denied := range command.DenyArgs {
+			if strings.HasPrefix(argument, denied) {
+				return false
+			}
 		}
 	}
-	return Command{}, false
+	return true
 }

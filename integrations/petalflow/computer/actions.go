@@ -109,8 +109,7 @@ func buildExec(config Config, in inputs) (call, error) {
 			return nil, errInvalidInput
 		}
 	}
-	command, allowed := config.command(argv[0])
-	if !allowed || len(argv)-1 > command.MaxArgs {
+	if !config.allows(argv) {
 		return nil, &Error{Code: CodeCommandNotAllowed}
 	}
 	cwd, err := in.text("cwd", false)

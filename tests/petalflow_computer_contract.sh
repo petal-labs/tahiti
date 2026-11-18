@@ -10,7 +10,7 @@ fail() {
   exit 1
 }
 
-for file in computer.go config.go inputs.go ledger.go actions.go computer_test.go e2e_test.go; do
+for file in computer.go config.go inputs.go approvals.go actions.go computer_test.go e2e_test.go; do
   [[ -f "${ROOT_DIR}/${PACKAGE}/${file}" ]] || fail "missing ${PACKAGE}/${file}"
 done
 [[ -f "${ROOT_DIR}/docs/adr/040-governed-computer-tools.md" ]] || fail 'missing ADR-040'
@@ -24,16 +24,20 @@ for source in "${ROOT_DIR}/${PACKAGE}"/*.go; do
 done
 grep -Fq 'var _ Files = (*tahiti.Client)(nil)' "${ROOT_DIR}/${PACKAGE}/computer.go" ||
   fail 'the computer tool is not bound to the Tahiti client'
-# Policy fails closed, and approvals go through the single-use ledger.
+# Policy fails closed, and approvals are claimed from the store that recorded
+# what the operator approved.
 grep -Fq 'CodePolicyUnavailable' "${ROOT_DIR}/${PACKAGE}/computer.go" ||
   fail 'a missing policy evaluator does not fail closed'
-grep -Fq 't.ledger.Consume(' "${ROOT_DIR}/${PACKAGE}/computer.go" ||
-  fail 'approvals are not consumed by the ledger'
+grep -Fq 't.approvals.Claim(ctx, grant.ApprovalID, reference, audit.digest)' "${ROOT_DIR}/${PACKAGE}/computer.go" ||
+  fail 'approvals are not claimed for the exact action and request'
 
 for test_name in \
   TestAnAllowedCommandAndFileOperationCompleteThroughPolicy \
   TestDeniedCommandsNeverReachTahiti \
-  TestApprovalsAreSingleUseAndBoundToTheirArguments \
+  TestApprovalsAreRecordedSingleUseAndBoundToTheirRequest \
+  TestOnlyOperatorApprovedComputerRequestsAreRecorded \
+  TestArgumentsAreRestrictedPerCommand \
+  TestAnOperatorApprovalFlowsThroughPetalFlowExactlyOnce \
   TestTenantSpoofingAndScopeInjectionAreRefused \
   TestPathEscapeIsBlocked \
   TestBroadExecConfigurationIsRefused \

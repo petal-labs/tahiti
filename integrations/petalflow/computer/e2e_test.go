@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -94,6 +95,12 @@ func (r *recorder) of(kind runtime.EventKind) []runtime.Event {
 
 func setup(t *testing.T) (*tahitiServer, *tahiti.Client, *computer.Tool) {
 	t.Helper()
+	server, client, governed, _ := setupWithApprovals(t)
+	return server, client, governed
+}
+
+func setupWithApprovals(t *testing.T) (*tahitiServer, *tahiti.Client, *computer.Tool, *computer.MemoryApprovals) {
+	t.Helper()
 	server := &tahitiServer{bodies: map[string]map[string]any{}}
 	https := httptest.NewTLSServer(server)
 	t.Cleanup(https.Close)
@@ -111,11 +118,12 @@ func setup(t *testing.T) (*tahitiServer, *tahiti.Client, *computer.Tool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	governed, err := computer.New(config, client, computer.NewMemoryLedger(64))
+	approvals := computer.NewMemoryApprovals(64)
+	governed, err := computer.New(config, client, approvals)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return server, client, governed
+	return server, client, governed, approvals
 }
 
 func toolNode(t *testing.T, governed *computer.Tool, id, name string, args map[string]any) core.Node {
@@ -206,5 +214,46 @@ func TestADeniedCommandNeverReachesTheGuestInARealRun(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "attacker") {
 		t.Fatal("the run error echoed the command")
+	}
+}
+
+func TestAnOperatorApprovalFlowsThroughPetalFlowExactlyOnce(t *testing.T) {
+	server, client, governed, approvals := setupWithApprovals(t)
+	g, err := graph.NewGraphBuilder("approved").
+		AddNode(lifecycle.NewAcquireNode("acquire", lifecycle.AcquireConfig{SandboxID: "sbx_01", Image: "img", Scopes: []string{}}, client)).
+		Edge(toolNode(t, governed, "build", "computer.exec", map[string]any{"argv": []any{"/usr/bin/cargo", "build"}})).
+		Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var asked []string
+	operator := func(_ context.Context, request any) (any, error) {
+		asked = append(asked, request.(*nodes.ToolApprovalRequest).Reference)
+		return &nodes.ToolApprovalResponse{Decision: nodes.ToolApprovalDecisionApproved, DecisionBy: "operator"}, nil
+	}
+	ctx := tool.ContextWithPolicyEvaluator(context.Background(), tool.PolicyEvaluatorFunc(func(string) tool.PolicyDecision {
+		return tool.PolicyNeedsApproval
+	}))
+	ctx = runtime.ContextWithToolApprovalHandler(ctx, computer.RecordApprovals(operator, approvals))
+	events := &recorder{}
+	opts := runtime.DefaultRunOptions()
+	opts.RunID = "run-approved"
+	opts.EventHandler = events.handle
+	if _, err := (lifecycle.Guard{Sandboxes: client}).Run(ctx, runtime.NewRuntime(), g, nil, opts); err != nil {
+		t.Fatal(err)
+	}
+	if len(asked) != 1 || asked[0] != "computer.exec" {
+		t.Fatalf("approval requests: %v", asked)
+	}
+	if !strings.Contains(server.paths(), "/v1/exec") {
+		t.Fatalf("the approved command did not run: %s", server.paths())
+	}
+	completed := events.of(computer.EventCompleted)
+	if len(completed) != 1 || completed[0].Payload["decision"] != "needs_approval" || completed[0].Payload["approval_id"] == "" {
+		t.Fatalf("approved audit event: %+v", completed)
+	}
+	approvalID, _ := completed[0].Payload["approval_id"].(string)
+	if err := approvals.Claim(context.Background(), approvalID, "computer.exec", ""); !errors.Is(err, computer.ErrApprovalReplayed) {
+		t.Fatalf("the approval must be spent after one use: %v", err)
 	}
 }

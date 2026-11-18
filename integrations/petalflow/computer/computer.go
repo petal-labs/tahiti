@@ -8,8 +8,8 @@
 //  2. a closed input schema: identity, sandbox, scope, and environment
 //     fields are refused, and paths must be workspace-relative;
 //  3. PetalFlow tool policy, which must be installed (fail closed) and must
-//     allow the action, or require approval and carry a grant for this
-//     tool that the ledger has never seen;
+//     allow the action, or require approval and carry a grant that an
+//     operator approved for this exact action, used only once;
 //  4. the Tahiti client's own protocol validation.
 //
 // The sandbox and scopes come from configuration and the action, never from
@@ -48,6 +48,7 @@ const (
 	CodePolicyUnavailable   = "policy_unavailable"
 	CodePolicyDenied        = "policy_denied"
 	CodeApprovalRequired    = "approval_required"
+	CodeApprovalNotGranted  = "approval_not_granted"
 	CodeApprovalReplayed    = "approval_replayed"
 	CodeApprovalUnavailable = "approval_unavailable"
 	CodeTahiti              = "tahiti_error"
@@ -85,10 +86,10 @@ var _ Files = (*tahiti.Client)(nil)
 
 // Tool is the governed computer tool. It implements PetalFlow's NativeTool.
 type Tool struct {
-	config  Config
-	files   Files
-	ledger  ApprovalLedger
-	actions map[string]action
+	config    Config
+	files     Files
+	approvals ApprovalStore
+	actions   map[string]action
 }
 
 // action builds one operation: it validates inputs into a call that, when
@@ -99,11 +100,11 @@ type action struct {
 }
 
 // New creates the tool from operator configuration.
-func New(config Config, files Files, ledger ApprovalLedger) (*Tool, error) {
-	if files == nil || ledger == nil {
-		return nil, errors.New("the computer tool needs a Tahiti client and an approval ledger")
+func New(config Config, files Files, approvals ApprovalStore) (*Tool, error) {
+	if files == nil || approvals == nil {
+		return nil, errors.New("the computer tool needs a Tahiti client and an approval store")
 	}
-	return &Tool{config: config, files: files, ledger: ledger, actions: actions()}, nil
+	return &Tool{config: config, files: files, approvals: approvals, actions: actions()}, nil
 }
 
 // Name implements tool.NativeTool.
@@ -164,9 +165,11 @@ func (t *Tool) authorize(ctx context.Context, audit *auditTrail, spec tool.Actio
 			return &Error{Code: CodeApprovalRequired, cause: tool.ErrToolApprovalRequired}
 		}
 		audit.approvalID = grant.ApprovalID
-		switch err := t.ledger.Consume(ctx, grant.ApprovalID, audit.digest); {
+		switch err := t.approvals.Claim(ctx, grant.ApprovalID, reference, audit.digest); {
 		case errors.Is(err, ErrApprovalReplayed):
 			return &Error{Code: CodeApprovalReplayed, cause: tool.ErrToolApprovalRequired}
+		case errors.Is(err, ErrApprovalNotGranted):
+			return &Error{Code: CodeApprovalNotGranted, cause: tool.ErrToolApprovalRequired}
 		case err != nil:
 			return &Error{Code: CodeApprovalUnavailable, cause: tool.ErrToolApprovalRequired}
 		}
@@ -175,8 +178,15 @@ func (t *Tool) authorize(ctx context.Context, audit *auditTrail, spec tool.Actio
 	return &Error{Code: CodePolicyDenied, cause: tool.ErrToolPolicyDenied}
 }
 
-// digest identifies an invocation's arguments for audit and approval
-// binding without recording them. encoding/json sorts map keys.
+// RequestDigest identifies an invocation's arguments for audit and
+// approval binding without recording them. An approver that shows the
+// arguments records this digest with its approval.
+func RequestDigest(action string, raw map[string]any) string {
+	return digest(action, raw)
+}
+
+// digest hashes the canonical JSON of the invocation; encoding/json sorts
+// map keys.
 func digest(action string, raw map[string]any) string {
 	encoded, err := json.Marshal(map[string]any{"tool": ToolName, "action": action, "inputs": raw})
 	if err != nil {

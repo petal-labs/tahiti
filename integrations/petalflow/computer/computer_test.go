@@ -9,6 +9,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/petal-labs/petalflow/nodes"
 	"github.com/petal-labs/petalflow/runtime"
 	"github.com/petal-labs/petalflow/tool"
 	tahiti "github.com/petal-labs/tahiti/protocol/go/client"
@@ -90,7 +91,7 @@ func newTool(t *testing.T, files Files) *Tool {
 	if err != nil {
 		t.Fatal(err)
 	}
-	computer, err := New(config, files, NewMemoryLedger(16))
+	computer, err := New(config, files, NewMemoryApprovals(16))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -213,7 +214,7 @@ func TestDeniedCommandsNeverReachTahiti(t *testing.T) {
 			files := &fakeFiles{}
 			computer := newTool(t, files)
 			if attempt.config != nil {
-				computer, _ = New(*attempt.config, files, NewMemoryLedger(16))
+				computer, _ = New(*attempt.config, files, NewMemoryApprovals(16))
 			}
 			audit := &events{}
 			_, err := computer.Invoke(audit.context(attempt.ctx), attempt.action, attempt.inputs, nil)
@@ -237,38 +238,158 @@ func TestDeniedCommandsNeverReachTahiti(t *testing.T) {
 	}
 }
 
-func TestApprovalsAreSingleUseAndBoundToTheirArguments(t *testing.T) {
+func TestApprovalsAreRecordedSingleUseAndBoundToTheirRequest(t *testing.T) {
 	files := &fakeFiles{}
-	computer := newTool(t, files)
+	config, err := ParseConfig(operatorConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	approvals := NewMemoryApprovals(16)
+	computer, err := New(config, files, approvals)
+	if err != nil {
+		t.Fatal(err)
+	}
 	ctx := withPolicy(tool.PolicyNeedsApproval)
-	approved := tool.ContextWithApprovalGrant(ctx, tool.ApprovalGrant{ToolName: ToolName, ApprovalID: "apr_1", DecidedBy: "operator"})
+	grant := func(id string) context.Context {
+		return tool.ContextWithApprovalGrant(ctx, tool.ApprovalGrant{ToolName: ToolName, ApprovalID: id, DecidedBy: "operator"})
+	}
 	status := map[string]any{"argv": []any{"/usr/bin/git", "status"}}
+	diff := map[string]any{"argv": []any{"/usr/bin/git", "diff"}}
+	invoke := func(ctx context.Context, inputs map[string]any) string {
+		_, err := computer.Invoke(ctx, "exec", inputs, nil)
+		return code(err)
+	}
 
-	if _, err := computer.Invoke(approved, "exec", status, nil); err != nil {
-		t.Fatalf("an approved exec failed: %v", err)
+	if got := invoke(grant("apr_forged"), status); got != CodeApprovalNotGranted {
+		t.Fatalf("a grant no operator recorded: %q", got)
 	}
-	if _, err := computer.Invoke(approved, "exec", status, nil); code(err) != CodeApprovalReplayed {
-		t.Fatalf("a replayed approval: %v", err)
+	if err := approvals.Record("apr_read", ToolName+".read_file", ""); err != nil {
+		t.Fatal(err)
 	}
-	other := tool.ContextWithApprovalGrant(ctx, tool.ApprovalGrant{ToolName: ToolName, ApprovalID: "apr_1"})
-	push := map[string]any{"argv": []any{"/usr/bin/git", "push"}}
-	if _, err := computer.Invoke(other, "exec", push, nil); code(err) != CodeApprovalReplayed {
-		t.Fatalf("an approval reused for other arguments: %v", err)
+	if got := invoke(grant("apr_read"), status); got != CodeApprovalNotGranted {
+		t.Fatalf("an approval for read_file used for exec: %q", got)
 	}
-	foreign := tool.ContextWithApprovalGrant(ctx, tool.ApprovalGrant{ToolName: "other_tool", ApprovalID: "apr_2"})
-	if _, err := computer.Invoke(foreign, "exec", status, nil); code(err) != CodeApprovalRequired {
-		t.Fatalf("another tool's approval: %v", err)
+	if err := approvals.Record("apr_exec", ToolName+".exec", ""); err != nil {
+		t.Fatal(err)
 	}
-	if len(files.execs) != 1 {
+	if got := invoke(grant("apr_exec"), status); got != "" {
+		t.Fatalf("an approved exec failed: %q", got)
+	}
+	if got := invoke(grant("apr_exec"), status); got != CodeApprovalReplayed {
+		t.Fatalf("a replayed approval: %q", got)
+	}
+	if got := invoke(grant("apr_exec"), diff); got != CodeApprovalReplayed {
+		t.Fatalf("a replayed approval with other arguments: %q", got)
+	}
+	if err := approvals.Record("apr_exact", ToolName+".exec", RequestDigest("exec", status)); err != nil {
+		t.Fatal(err)
+	}
+	if got := invoke(grant("apr_exact"), diff); got != CodeApprovalNotGranted {
+		t.Fatalf("an approval for other arguments: %q", got)
+	}
+	if got := invoke(grant("apr_exact"), status); got != "" {
+		t.Fatalf("an approval for exactly these arguments failed: %q", got)
+	}
+	foreign := tool.ContextWithApprovalGrant(ctx, tool.ApprovalGrant{ToolName: "other_tool", ApprovalID: "apr_exec"})
+	if got := invoke(foreign, status); got != CodeApprovalRequired {
+		t.Fatalf("another tool's grant: %q", got)
+	}
+	if len(files.execs) != 2 {
 		t.Fatalf("approvals let %d execs through", len(files.execs))
 	}
 
-	full := NewMemoryLedger(1)
-	if err := full.Consume(context.Background(), "apr_a", "digest"); err != nil {
+	full := NewMemoryApprovals(1)
+	if err := full.Record("apr_a", ToolName+".exec", ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := full.Consume(context.Background(), "apr_b", "digest"); err == nil {
-		t.Fatal("a full ledger must refuse new approvals")
+	if err := full.Record("apr_b", ToolName+".exec", ""); err == nil {
+		t.Fatal("a full store must refuse new approvals")
+	}
+	if err := approvals.Record("apr_exec", ToolName+".exec", ""); err == nil {
+		t.Fatal("a used approval cannot be recorded again")
+	}
+}
+
+func TestOnlyOperatorApprovedComputerRequestsAreRecorded(t *testing.T) {
+	approvals := NewMemoryApprovals(16)
+	decision := nodes.ToolApprovalDecisionApproved
+	handler := RecordApprovals(func(_ context.Context, request any) (any, error) {
+		return &nodes.ToolApprovalResponse{Decision: decision}, nil
+	}, approvals)
+	ask := func(id, reference string) {
+		if _, err := handler(context.Background(), &nodes.ToolApprovalRequest{ID: id, ToolName: ToolName, Reference: reference}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ask("apr_exec", ToolName+".exec")
+	ask("apr_other", "other_tool.run")
+	decision = nodes.ToolApprovalDecisionRejected
+	ask("apr_rejected", ToolName+".exec")
+	if err := approvals.Claim(context.Background(), "apr_exec", ToolName+".exec", "digest"); err != nil {
+		t.Fatalf("an approved request was not recorded: %v", err)
+	}
+	for _, id := range []string{"apr_other", "apr_rejected"} {
+		if err := approvals.Claim(context.Background(), id, ToolName+".exec", "digest"); !errors.Is(err, ErrApprovalNotGranted) {
+			t.Fatalf("%s: %v", id, err)
+		}
+	}
+	pending := errors.New("pending")
+	paused := RecordApprovals(func(context.Context, any) (any, error) { return nil, pending }, approvals)
+	if _, err := paused(context.Background(), &nodes.ToolApprovalRequest{ID: "apr_wait", Reference: ToolName + ".exec"}); !errors.Is(err, pending) {
+		t.Fatalf("a pending decision must pass through: %v", err)
+	}
+}
+
+func TestArgumentsAreRestrictedPerCommand(t *testing.T) {
+	config := operatorConfig()
+	config["commands"] = []any{
+		map[string]any{"program": "/usr/bin/git", "max_args": 4, "subcommands": []any{"status", "diff"}},
+		map[string]any{"program": "/usr/bin/cargo", "max_args": 3, "deny_args": []any{"--release"}},
+	}
+	parsed, err := ParseConfig(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := &fakeFiles{}
+	computer, err := New(parsed, files, NewMemoryApprovals(16))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := withPolicy(tool.PolicyAllow)
+	for name, argv := range map[string][]any{
+		"subcommand not allowed": {"/usr/bin/git", "push"},
+		"no subcommand":          {"/usr/bin/git"},
+		"git -c before command":  {"/usr/bin/git", "-c", "core.pager=sh", "status"},
+		"git config option":      {"/usr/bin/git", "status", "--config-env=x=y"},
+		"git upload-pack":        {"/usr/bin/git", "diff", "--upload-pack=sh"},
+		"git -C directory":       {"/usr/bin/git", "status", "-C", "/"},
+		"cargo --config":         {"/usr/bin/cargo", "build", "--config", "x"},
+		"cargo -Z":               {"/usr/bin/cargo", "build", "-Zunstable-options"},
+		"operator denied":        {"/usr/bin/cargo", "build", "--release"},
+	} {
+		if _, err := computer.Invoke(ctx, "exec", map[string]any{"argv": argv}, nil); code(err) != CodeCommandNotAllowed {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if files.calls() != 0 {
+		t.Fatal("a restricted argument reached Tahiti")
+	}
+	for _, argv := range [][]any{{"/usr/bin/git", "status", "--short"}, {"/usr/bin/cargo", "build"}} {
+		if _, err := computer.Invoke(ctx, "exec", map[string]any{"argv": argv}, nil); err != nil {
+			t.Errorf("%v: %v", argv, err)
+		}
+	}
+	for name, command := range map[string]map[string]any{
+		"empty subcommand":  {"program": "/usr/bin/git", "subcommands": []any{""}},
+		"option subcommand": {"program": "/usr/bin/git", "subcommands": []any{"-c"}},
+		"empty deny":        {"program": "/usr/bin/git", "deny_args": []any{""}},
+		"bad subcommands":   {"program": "/usr/bin/git", "subcommands": "status"},
+	} {
+		broken := operatorConfig()
+		broken["commands"] = []any{command}
+		if _, err := ParseConfig(broken); err == nil {
+			t.Errorf("%s was accepted", name)
+		}
 	}
 }
 
