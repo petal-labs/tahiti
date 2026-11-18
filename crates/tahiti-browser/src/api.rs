@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 use tahiti_manager::LeaseTarget;
 
 use crate::{
-    AccessibilitySnapshot, AutofillAuthorityRef, AutofillField, BrowserElementId, BrowserError,
-    BrowserSessionId, NavigationUrl, PageMetadata,
+    AccessibilitySnapshot, AutofillAuthorityRef, AutofillField, BrowserControlId, BrowserElementId,
+    BrowserError, BrowserSessionId, NavigationUrl, PageMetadata, UserAction,
 };
 
 pub const MAX_REQUEST_BYTES: usize = 8 * 1_024;
@@ -72,6 +72,24 @@ pub enum BrowserRequest {
         credential_id: String,
         grant_id: String,
     },
+    /// A policy-listed user takes exclusive control of the session.
+    TakeControl {
+        session_id: BrowserSessionId,
+    },
+    RenewControl {
+        session_id: BrowserSessionId,
+        control_id: BrowserControlId,
+    },
+    ReleaseControl {
+        session_id: BrowserSessionId,
+        control_id: BrowserControlId,
+    },
+    /// One action by the controlling user, authorized by its control lease.
+    UserAction {
+        session_id: BrowserSessionId,
+        control_id: BrowserControlId,
+        action: UserAction,
+    },
 }
 
 /// Accepts printable text of at most `MAX_TYPED_TEXT_CHARS` characters;
@@ -102,7 +120,13 @@ impl BrowserRequest {
         let request: Self =
             serde_json::from_slice(bytes).map_err(|_error| BrowserError::invalid_request())?;
         let valid = match &request {
-            Self::StartBlankPage {} | Self::PageMetadata { .. } | Self::StopSession { .. } => true,
+            Self::StartBlankPage {}
+            | Self::PageMetadata { .. }
+            | Self::StopSession { .. }
+            | Self::TakeControl { .. }
+            | Self::RenewControl { .. }
+            | Self::ReleaseControl { .. } => true,
+            Self::UserAction { action, .. } => action.valid(),
             Self::AccessibilitySnapshot {
                 lease_id,
                 sandbox_id,
@@ -164,6 +188,10 @@ impl fmt::Debug for BrowserRequest {
             Self::TypeText { .. } => "type_text",
             Self::SelectOption { .. } => "select_option",
             Self::Autofill { .. } => "autofill",
+            Self::TakeControl { .. } => "take_control",
+            Self::RenewControl { .. } => "renew_control",
+            Self::ReleaseControl { .. } => "release_control",
+            Self::UserAction { .. } => "user_action",
         };
         write!(formatter, "BrowserRequest {{ operation: {operation} }}")
     }
@@ -188,6 +216,15 @@ pub enum BrowserResponse {
     ActionCompleted {
         page: PageMetadata,
     },
+    ControlTaken {
+        control_id: BrowserControlId,
+        expires_at_unix_ms: u64,
+        snapshot: AccessibilitySnapshot,
+    },
+    ControlRenewed {
+        expires_at_unix_ms: u64,
+    },
+    ControlReleased {},
 }
 
 impl fmt::Debug for BrowserResponse {
@@ -198,6 +235,9 @@ impl fmt::Debug for BrowserResponse {
             Self::SessionStopped { .. } => "session_stopped",
             Self::AccessibilitySnapshot { .. } => "accessibility_snapshot",
             Self::ActionCompleted { .. } => "action_completed",
+            Self::ControlTaken { .. } => "control_taken",
+            Self::ControlRenewed { .. } => "control_renewed",
+            Self::ControlReleased {} => "control_released",
         };
         write!(formatter, "BrowserResponse {{ result: {result} }}")
     }

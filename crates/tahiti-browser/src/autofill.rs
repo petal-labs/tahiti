@@ -307,6 +307,8 @@ pub(crate) struct FillTarget {
     pub(crate) document_id: String,
     pub(crate) origin: String,
     pub(crate) field: AutofillField,
+    /// Control epoch the fill was authorized in.
+    pub(crate) epoch: u64,
 }
 
 /// The trusted connector that types one resolved secret into one element.
@@ -386,7 +388,14 @@ impl BrokerConnector for BrowserAutofillConnector {
             .ok()
             .and_then(|page| NavigationUrl::parse(page.url()).ok())
             .map(|url| url.origin().to_owned());
-        if document != target.document_id || origin.as_deref() != Some(target.origin.as_str()) {
+        // A user takeover between approval and fill moves the epoch and the
+        // controller; the secret is never set for a page the agent lost.
+        let agent_controls = matches!(live.controller, crate::broker::Controller::Agent)
+            && live.epoch == target.epoch;
+        if !agent_controls
+            || document != target.document_id
+            || origin.as_deref() != Some(target.origin.as_str())
+        {
             return Err(self.reject(FillRejection::ScopeChanged));
         }
         match live.process.fill_secret(

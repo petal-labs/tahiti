@@ -21,6 +21,10 @@ pub enum BrowserAuditDecision {
     TypeAuthorized,
     SelectAuthorized,
     AutofillAuthorized,
+    ControlTaken,
+    ControlRenewed,
+    ControlReleased,
+    ControlExpired,
     Denied,
 }
 

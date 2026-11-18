@@ -23,7 +23,8 @@ use tahiti_browser::{
     BrowserAuditDecision, BrowserBroker, BrowserElementId, BrowserError, BrowserErrorCode,
     BrowserLimits, BrowserProfileKeyReference, BrowserRequest, BrowserResponse, BrowserRetrySafety,
     BrowserSessionId, FakeAction, FakeBrowserLauncher, LocalBrowserProfileStore,
-    MemoryBrowserAuditSink, MemoryBrowserProfileKeyProvider, SnapshotNode, login_secret,
+    MemoryBrowserAuditSink, MemoryBrowserProfileKeyProvider, SnapshotNode, TakeoverPolicy,
+    login_secret,
 };
 use tahiti_credentials::{ApprovedCredential, CredentialCatalog, CredentialReference};
 use tahiti_driver::CancellationToken;
@@ -39,6 +40,7 @@ const LOGIN_ORIGIN: &str = "https://login.example.com";
 const LOGIN_URL: &str = "https://login.example.com/login";
 const USERNAME: &str = "ada@example.com";
 const PASSWORD: &str = "c0rrect horse! battery_staple#9";
+const OPERATOR: &str = "spiffe://tahiti.test/user/operator";
 
 static NEXT_DIRECTORY: AtomicUsize = AtomicUsize::new(0);
 
@@ -138,7 +140,7 @@ type Broker = BrowserBroker<
 type Authorizer = BrokerAuthorizer<MemoryStateStore, FakeClock>;
 
 struct Fixture {
-    broker: Broker,
+    broker: Arc<Broker>,
     launcher: FakeBrowserLauncher,
     clock: FakeClock,
     leases: Arc<LeaseManager<MemoryStateStore, FakeClock>>,
@@ -262,6 +264,9 @@ fn fixture() -> Fixture {
         leases.clone(),
         BrowserLimits::default(),
     )
+    .with_takeover(
+        TakeoverPolicy::try_new([(OPERATOR, "tenant-a", "workspace-a")]).expect("policy"),
+    )
     .with_autofill(Arc::new(BrokerAutofillAuthority::new(
         authorizer.clone(),
         ledger.clone(),
@@ -281,7 +286,7 @@ fn fixture() -> Fixture {
     launcher.change_document("doc-login");
     launcher.set_page_url(LOGIN_URL);
     Fixture {
-        broker,
+        broker: Arc::new(broker),
         launcher,
         clock,
         leases,
@@ -718,4 +723,57 @@ fn autofill_schema_rejects_secrets_and_malformed_references() {
     assert!(login_secret("user\0name", PASSWORD, NOW_MS + 1).is_err());
     assert!(login_secret(USERNAME, &"p".repeat(1_100), NOW_MS + 1).is_err());
     assert!(login_secret(USERNAME, "", NOW_MS + 1).is_err());
+}
+
+#[test]
+fn a_takeover_between_approval_and_fill_cancels_the_fill() {
+    let fixture = fixture();
+    fixture.approve(GRANT, AutofillField::Password, 1, NOW_MS + 60_000);
+    let broker = Arc::downgrade(&fixture.broker);
+    let session = fixture.session_id.clone();
+    *fixture.resolver.on_resolve.lock().expect("hook") = Some(Box::new(move || {
+        let operator = IdentityBinding::new(OPERATOR, "tenant-a", "workspace-a", "operator")
+            .expect("identity")
+            .bind_verified_credential(u64::MAX / 2)
+            .expect("credential");
+        broker
+            .upgrade()
+            .expect("broker")
+            .take_control(&operator, &session, &CancellationToken::new())
+            .expect("user takes over mid-fill");
+    }));
+    let password_field = fixture.element("textbox", "Password");
+    let error = fixture
+        .autofill(&password_field, "password", GRANT)
+        .expect_err("control moved to a user");
+    assert_eq!(error.code(), BrowserErrorCode::AutofillDenied);
+    assert_eq!(
+        fixture.fills(),
+        Vec::<FakeAction>::new(),
+        "the secret is never set after the agent lost control"
+    );
+}
+
+#[test]
+fn autofill_is_refused_while_a_user_holds_control() {
+    let fixture = fixture();
+    fixture.approve(GRANT, AutofillField::Password, 1, NOW_MS + 60_000);
+    let password_field = fixture.element("textbox", "Password");
+    let operator = IdentityBinding::new(OPERATOR, "tenant-a", "workspace-a", "operator")
+        .expect("identity")
+        .bind_verified_credential(u64::MAX / 2)
+        .expect("credential");
+    fixture
+        .broker
+        .take_control(&operator, &fixture.session_id, &CancellationToken::new())
+        .expect("take control");
+    let error = fixture
+        .autofill(&password_field, "password", GRANT)
+        .expect_err("agent is paused");
+    assert_eq!(error.code(), BrowserErrorCode::ControlHeldByUser);
+    assert_eq!(
+        fixture.resolver.calls.load(Ordering::Acquire),
+        0,
+        "no secret was resolved"
+    );
 }

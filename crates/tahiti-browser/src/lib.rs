@@ -15,6 +15,7 @@ mod model;
 mod navigation;
 mod profile;
 mod snapshot;
+mod takeover;
 
 pub use api::{
     BrowserRequest, BrowserResponse, MAX_OPTION_LABEL_BYTES, MAX_REQUEST_BYTES,
@@ -49,3 +50,4 @@ pub use snapshot::{
     AccessibilitySnapshot, MAX_SNAPSHOT_DEPTH, MAX_SNAPSHOT_INPUT_NODES, MAX_SNAPSHOT_NAME_BYTES,
     MAX_SNAPSHOT_NODES, RawAccessibilityTree, SnapshotNode,
 };
+pub use takeover::{BrowserControlId, TakeoverPolicy, UserAction};

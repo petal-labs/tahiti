@@ -36,7 +36,7 @@ use tahiti_browser::{
     BrowserEgressProvider, BrowserEgressRoute, BrowserElementId, BrowserError, BrowserErrorCode,
     BrowserLimits, BrowserProfileKeyReference, BrowserRequest, BrowserResponse, BrowserSessionId,
     ChromiumLauncher, EgressRouteError, LocalBrowserProfileStore, MemoryBrowserAuditSink,
-    MemoryBrowserProfileKeyProvider, SnapshotNode, login_secret,
+    MemoryBrowserProfileKeyProvider, SnapshotNode, TakeoverPolicy, login_secret,
 };
 use tahiti_credentials::{ApprovedCredential, CredentialCatalog, CredentialReference};
 use tahiti_driver::CancellationToken;
@@ -432,6 +432,8 @@ type LiveLedger = ApprovalLedger<MemoryApprovalStateStore, SystemClock>;
 
 /// The live autofill origin: the local site's sign-in host.
 pub const LOGIN_ORIGIN: &str = "https://forms.example.com";
+/// The human operator allowed to take over the live session.
+pub const LIVE_OPERATOR: &str = "spiffe://tahiti.test/user/operator";
 pub const LOGIN_CONNECTION: &str = "conn_0123456789abcdef0123456789abcdef";
 const LOGIN_REQUEST: &str = "req_0123456789abcdef0123456789abcdef";
 
@@ -539,7 +541,11 @@ impl Live {
             ledger.clone(),
             Arc::new(LiveLoginResolver),
             SystemClock,
-        )));
+        )))
+        .with_takeover(
+            TakeoverPolicy::try_new([(LIVE_OPERATOR, "tenant-live", "workspace-live")])
+                .expect("takeover policy"),
+        );
         let (session_id, _page) = broker
             .start_blank_page(&owner, &CancellationToken::new())
             .expect("start");
@@ -559,7 +565,14 @@ impl Live {
         }
     }
 
-    fn session(&self) -> BrowserSessionId {
+    pub fn operator() -> AuthorizationContext {
+        IdentityBinding::new(LIVE_OPERATOR, "tenant-live", "workspace-live", "operator")
+            .expect("identity")
+            .bind_verified_credential(u64::MAX / 2)
+            .expect("credential")
+    }
+
+    pub fn session(&self) -> BrowserSessionId {
         self.session_id.lock().expect("session").clone()
     }
 
