@@ -44,6 +44,8 @@ cargo test -p tahiti-egress --all-targets
 sudo tests/network_baseline_fixture.sh target/debug/tahiti-egress-probe  # Linux only
 ./tests/phase3_exit_gate_contract.sh
 ./scripts/verify-phase3-gate.sh  # Linux, root or passwordless sudo
+./tests/phase4_exit_gate_contract.sh
+./scripts/verify-phase4-gate.sh
 ./scripts/test-security-gates.sh unsafe
 ./scripts/test-security-gates.sh dependency
 cargo test -p tahiti-protocol --test protocol_contract
@@ -109,3 +111,6 @@ approval binding is recorded in
 Immediate durable connector/grant revocation and explicit fail-closed retry
 semantics are recorded in
 [`docs/adr/027-broker-revocation-and-failure-semantics.md`](docs/adr/027-broker-revocation-and-failure-semantics.md).
+The reproducible end-to-end Phase 4 broker security evidence is in
+[`docs/phase4-exit-gate.md`](docs/phase4-exit-gate.md); run it with
+`./scripts/verify-phase4-gate.sh`.
