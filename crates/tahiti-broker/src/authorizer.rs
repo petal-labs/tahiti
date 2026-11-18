@@ -32,6 +32,23 @@ impl<S, C> BrokerAuthorizer<S, C> {
         }
     }
 
+    /// Uses a lease manager shared with other trusted brokers, so every
+    /// broker observes the same live leases, releases, and expiries.
+    #[must_use]
+    pub fn with_shared_manager(
+        manager: Arc<LeaseManager<S, C>>,
+        credentials: CredentialCatalog,
+        policy: BrokerPolicy,
+        audit: Arc<dyn BrokerAuditSink>,
+    ) -> Self {
+        Self {
+            manager,
+            credentials,
+            policy: Arc::new(policy),
+            audit,
+        }
+    }
+
     #[must_use]
     pub fn new_with_policy_evaluator(
         manager: LeaseManager<S, C>,

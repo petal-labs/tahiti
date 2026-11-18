@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 use tahiti_manager::LeaseTarget;
 
 use crate::{
-    AccessibilitySnapshot, BrowserElementId, BrowserError, BrowserSessionId, NavigationUrl,
-    PageMetadata,
+    AccessibilitySnapshot, AutofillAuthorityRef, AutofillField, BrowserElementId, BrowserError,
+    BrowserSessionId, NavigationUrl, PageMetadata,
 };
 
 pub const MAX_REQUEST_BYTES: usize = 8 * 1_024;
@@ -59,6 +59,18 @@ pub enum BrowserRequest {
         sandbox_id: String,
         element_id: BrowserElementId,
         option: String,
+    },
+    /// Fills a broker-held credential; the request carries only opaque
+    /// references, never a value.
+    Autofill {
+        session_id: BrowserSessionId,
+        lease_id: String,
+        sandbox_id: String,
+        element_id: BrowserElementId,
+        field: AutofillField,
+        request_id: String,
+        credential_id: String,
+        grant_id: String,
     },
 }
 
@@ -121,6 +133,17 @@ impl BrowserRequest {
                 option,
                 ..
             } => LeaseTarget::new(lease_id, sandbox_id).is_ok() && valid_option_label(option),
+            Self::Autofill {
+                lease_id,
+                sandbox_id,
+                request_id,
+                credential_id,
+                grant_id,
+                ..
+            } => {
+                LeaseTarget::new(lease_id, sandbox_id).is_ok()
+                    && AutofillAuthorityRef::new(request_id, credential_id, grant_id).is_ok()
+            }
         };
         if !valid {
             return Err(BrowserError::invalid_request());
@@ -140,6 +163,7 @@ impl fmt::Debug for BrowserRequest {
             Self::Click { .. } => "click",
             Self::TypeText { .. } => "type_text",
             Self::SelectOption { .. } => "select_option",
+            Self::Autofill { .. } => "autofill",
         };
         write!(formatter, "BrowserRequest {{ operation: {operation} }}")
     }

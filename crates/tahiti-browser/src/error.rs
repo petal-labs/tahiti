@@ -23,6 +23,9 @@ pub enum BrowserErrorCode {
     EgressUnavailable,
     ElementNotActionable,
     PopupDenied,
+    AutofillDenied,
+    AutofillUnavailable,
+    CredentialUnavailable,
     Cancelled,
 }
 
@@ -229,6 +232,30 @@ impl BrowserError {
             BrowserErrorCode::PopupDenied,
             BrowserRetrySafety::Never,
             "browser popup was denied",
+        )
+    }
+
+    pub(crate) const fn autofill_denied() -> Self {
+        Self::new(
+            BrowserErrorCode::AutofillDenied,
+            BrowserRetrySafety::Never,
+            "browser autofill was denied",
+        )
+    }
+
+    pub(crate) const fn autofill_unavailable() -> Self {
+        Self::new(
+            BrowserErrorCode::AutofillUnavailable,
+            BrowserRetrySafety::Safe,
+            "browser autofill is unavailable",
+        )
+    }
+
+    pub(crate) const fn credential_unavailable() -> Self {
+        Self::new(
+            BrowserErrorCode::CredentialUnavailable,
+            BrowserRetrySafety::Safe,
+            "browser autofill credential is unavailable",
         )
     }
 

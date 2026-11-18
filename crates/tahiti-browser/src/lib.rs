@@ -3,6 +3,7 @@
 
 mod api;
 mod audit;
+mod autofill;
 mod broker;
 mod chromium;
 mod egress;
@@ -22,6 +23,11 @@ pub use api::{
 pub use audit::{
     BrowserAuditDecision, BrowserAuditError, BrowserAuditEvent, BrowserAuditSink,
     MemoryBrowserAuditSink,
+};
+pub use autofill::{
+    AUTOFILL_ACTION, AUTOFILL_CONNECTOR, AutofillAuthority, AutofillAuthorityError,
+    AutofillAuthorityRef, AutofillField, BrokerAutofillAuthority, BrowserAutofillConnector,
+    MAX_LOGIN_PART_CHARS, login_secret,
 };
 pub use broker::{BrowserBroker, BrowserLimits, ResolvedElement};
 pub use chromium::ChromiumLauncher;

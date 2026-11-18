@@ -383,6 +383,8 @@ jobs:
         run: cargo test -p tahiti-browser --test accessibility_snapshot
       - name: Test typed actions, navigation scope, egress routes, and stale-element denial
         run: cargo test -p tahiti-browser --test browser_actions
+      - name: Test broker-held autofill binding, grants, and secret non-disclosure
+        run: cargo test -p tahiti-browser --test browser_autofill
       - name: Test real pipe-only Chromium isolation
         env:
           TAHITI_CHROMIUM: /opt/google/chrome/chrome
@@ -396,6 +398,11 @@ jobs:
           TAHITI_CHROMIUM: /opt/google/chrome/chrome
           TAHITI_REQUIRE_CHROMIUM: "1"
         run: cargo test -p tahiti-browser --test navigation_live -- --test-threads=1
+      - name: Test real Chromium sign-in with a broker-held secret
+        env:
+          TAHITI_CHROMIUM: /opt/google/chrome/chrome
+          TAHITI_REQUIRE_CHROMIUM: "1"
+        run: cargo test -p tahiti-browser --test autofill_live -- --test-threads=1
 
   guest-channel:
     name: Authenticated guest channel

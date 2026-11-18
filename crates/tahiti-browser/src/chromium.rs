@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use tahiti_driver::CancellationToken;
 
 use crate::{
-    ActionReport, BrowserActionError, BrowserError, BrowserLauncher, BrowserProcess,
+    ActionReport, AutofillField, BrowserActionError, BrowserError, BrowserLauncher, BrowserProcess,
     BrowserProcessError, LaunchSpec, NavigationUrl, PageMetadata, RawAccessibilityTree,
     model::MAX_TITLE_BYTES, navigation::NavigationPolicy, snapshot::valid_document_id,
 };
@@ -42,6 +42,16 @@ const SETTLE_WINDOW: Duration = Duration::from_millis(400);
 /// way on every platform.
 const FETCH_PATTERNS: &str = r#"[{"urlPattern":"*","requestStage":"Request"},{"urlPattern":"*","resourceType":"Document","requestStage":"Response"}]"#;
 /// Broker-owned page functions; callers never supply script.
+/// Sets a verified main-frame input's value through the native setter and
+/// fires the events forms listen for; never relies on focus.
+const FILL_SECRET: &str = "function (value, kinds) { \
+    if (!(this instanceof HTMLInputElement) || !this.isConnected || window.top !== window \
+        || !kinds.includes(this.type) || this.disabled || this.readOnly) { return 'refused'; } \
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; \
+    setter.call(this, value); \
+    this.dispatchEvent(new Event('input', { bubbles: true })); \
+    this.dispatchEvent(new Event('change', { bubbles: true })); \
+    return 'filled'; }";
 const SELECT_CONTENTS: &str =
     "function () { if (typeof this.select === 'function') { this.select(); } }";
 const SELECT_OPTION: &str = "function (label) { \
@@ -929,6 +939,71 @@ impl BrowserProcess for ChromiumProcess {
             return Err(BrowserActionError::NotActionable);
         }
         self.settle(&session, &before, deadline, cancellation)
+    }
+
+    fn fill_secret(
+        &mut self,
+        backend_node_id: i64,
+        field: AutofillField,
+        secret: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<ActionReport, BrowserActionError> {
+        let (session, _before, deadline) = self.begin_action(cancellation)?;
+        let frame = self
+            .main_frame
+            .clone()
+            .ok_or(BrowserActionError::Unavailable)?;
+        // A fresh isolated world on the main frame: page script cannot patch
+        // its prototypes or the native value setter.
+        let world = self.page_call(
+            "Page.createIsolatedWorld",
+            &json!({"frameId": frame, "worldName": "tahiti-autofill"}),
+            &session,
+            deadline,
+            cancellation,
+            BrowserActionError::Unavailable,
+        )?;
+        let context = world["executionContextId"]
+            .as_i64()
+            .ok_or(BrowserActionError::Unavailable)?;
+        let resolved = self.page_call(
+            "DOM.resolveNode",
+            &json!({"backendNodeId": backend_node_id, "executionContextId": context}),
+            &session,
+            deadline,
+            cancellation,
+            BrowserActionError::ElementStale,
+        )?;
+        let object = resolved["object"]["objectId"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or(BrowserActionError::ElementStale)?;
+        // One call on the verified element: no focus, so nothing the page
+        // does can redirect the value to another element or frame. The secret
+        // is an argument and crosses only the broker's private CDP pipe.
+        let filled = self.page_call(
+            "Runtime.callFunctionOn",
+            &json!({
+                "objectId": object,
+                "functionDeclaration": FILL_SECRET,
+                "arguments": [{"value": secret}, {"value": field.input_types()}],
+                "returnByValue": true,
+            }),
+            &session,
+            deadline,
+            cancellation,
+            BrowserActionError::Unavailable,
+        );
+        self.send_only(
+            "Runtime.releaseObject",
+            &json!({"objectId": object}),
+            Some(&session),
+        );
+        match filled?["result"]["value"].as_str() {
+            Some("filled") => Ok(ActionReport::default()),
+            Some("refused") => Err(BrowserActionError::NotActionable),
+            _ => Err(BrowserActionError::Unavailable),
+        }
     }
 
     #[cfg(feature = "test-fixtures")]

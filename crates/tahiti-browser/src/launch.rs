@@ -13,9 +13,11 @@ use std::{
 use serde_json::{Value, json};
 use tahiti_driver::CancellationToken;
 
+use sha2::{Digest, Sha256};
+
 use crate::{
-    BrowserError, NavigationUrl, PageMetadata, RawAccessibilityTree, model::valid_profile_id,
-    navigation::NavigationPolicy,
+    AutofillField, BrowserError, NavigationUrl, PageMetadata, RawAccessibilityTree,
+    model::valid_profile_id, navigation::NavigationPolicy,
 };
 
 /// Fixed, non-inherited search path for Chromium wrapper scripts.
@@ -292,6 +294,21 @@ pub trait BrowserProcess: Send {
         cancellation: &CancellationToken,
     ) -> Result<ActionReport, BrowserActionError>;
 
+    /// Types a broker-resolved secret into an input of `field`'s kind.
+    ///
+    /// Implementations must not log, store, or return `secret`.
+    ///
+    /// # Errors
+    ///
+    /// Elements of another kind are `NotActionable`.
+    fn fill_secret(
+        &mut self,
+        backend_node_id: i64,
+        field: AutofillField,
+        secret: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<ActionReport, BrowserActionError>;
+
     /// Stops the process and every child it started.
     ///
     /// # Errors
@@ -347,6 +364,8 @@ pub enum FakeAction {
     Click(i64),
     Type(i64, String),
     Select(i64, String),
+    /// A secret fill, recorded as the SHA-256 of the value, never the value.
+    Fill(i64, String),
 }
 
 /// What clicking a fake element does.
@@ -365,6 +384,7 @@ struct FakeBehavior {
     failed: BTreeSet<String>,
     clicks: BTreeMap<i64, FakeClickEffect>,
     rejected_options: BTreeSet<String>,
+    field_kinds: BTreeMap<i64, String>,
     actions: Vec<FakeAction>,
 }
 
@@ -479,6 +499,22 @@ impl FakeBrowserLauncher {
         self.behave(|behavior| {
             behavior.rejected_options.insert(label.to_owned());
         });
+    }
+
+    /// Sets the `<input type>` the node with `backend_node_id` reports.
+    pub fn set_field_kind(&self, backend_node_id: i64, input_type: &str) {
+        self.behave(|behavior| {
+            behavior
+                .field_kinds
+                .insert(backend_node_id, input_type.to_owned());
+        });
+    }
+
+    /// Sets the URL the current page reports, keeping its document.
+    pub fn set_page_url(&self, url: &str) {
+        if let Ok(mut page) = self.state.page.lock() {
+            url.clone_into(&mut page.url);
+        }
     }
 
     /// Makes every later action fail with an unknown outcome.
@@ -764,6 +800,29 @@ impl BrowserProcess for FakeBrowserProcess {
             behavior
                 .actions
                 .push(FakeAction::Select(backend_node_id, label.to_owned()));
+            Ok(ActionReport::default())
+        })
+    }
+
+    fn fill_secret(
+        &mut self,
+        backend_node_id: i64,
+        field: AutofillField,
+        secret: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<ActionReport, BrowserActionError> {
+        self.act(cancellation, |_page, behavior| {
+            let accepted = behavior
+                .field_kinds
+                .get(&backend_node_id)
+                .is_some_and(|kind| field.accepts(kind));
+            if !accepted {
+                return Err(BrowserActionError::NotActionable);
+            }
+            let digest = format!("{:x}", Sha256::digest(secret.as_bytes()));
+            behavior
+                .actions
+                .push(FakeAction::Fill(backend_node_id, digest));
             Ok(ActionReport::default())
         })
     }

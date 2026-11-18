@@ -59,6 +59,7 @@ cargo test -p tahiti-workspace --all-targets
 cargo test -p tahiti-browser --all-targets
 TAHITI_REQUIRE_CHROMIUM=1 TAHITI_CHROMIUM=<absolute chromium binary> cargo test -p tahiti-browser --features test-fixtures --test chromium_live
 TAHITI_REQUIRE_CHROMIUM=1 TAHITI_CHROMIUM=<absolute chromium binary> cargo test -p tahiti-browser --test navigation_live
+TAHITI_REQUIRE_CHROMIUM=1 TAHITI_CHROMIUM=<absolute chromium binary> cargo test -p tahiti-browser --test autofill_live
 cargo test -p tahiti-threat-harness --all-targets
 cargo run --quiet -p tahiti-threat-harness --bin threat-harness -- security/probes.json
 cargo test -p tahiti-driver-k8s-spike --all-targets
@@ -147,3 +148,7 @@ Typed navigate, click, type, and select actions over a per-session egress
 bridge into the lease-bound egress proxy, with same-origin navigation scope
 and paused-popup containment, are recorded in
 [`docs/adr/034-policy-guarded-browser-actions.md`](docs/adr/034-policy-guarded-browser-actions.md).
+Broker-held credential autofill through the Phase 4 authorization, approval,
+and revocation pipeline, with origin, field, and page binding and no browser
+credential saving, is recorded in
+[`docs/adr/035-browser-secret-autofill.md`](docs/adr/035-browser-secret-autofill.md).
