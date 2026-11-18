@@ -7,7 +7,7 @@ use crate::{
     AuditEvent, CleanupOutcome, CleanupReason, Clock, LeaseManager, LifecycleAuditEvent,
     LifecycleAuditSink, ManagerError, StateStore,
     audit::StoredAudit,
-    state::{LeaseState, MAX_RECONCILE_ATTEMPTS},
+    state::{LeaseState, MAX_RECONCILE_ATTEMPTS, PauseState},
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -186,6 +186,9 @@ impl<S: StateStore, C: Clock> LeaseManager<S, C> {
         record.cleanup.last_failed = last_failed;
         if let Some(recorded_at_unix_ms) = completed_at {
             record.sandbox_state = SandboxState::Stopped;
+            if record.pause_state == PauseState::Pausing {
+                record.pause_state = PauseState::Paused;
+            }
             record.audit = StoredAudit {
                 event: AuditEvent::Reaped,
                 recorded_at_unix_ms,
@@ -210,7 +213,8 @@ fn cleanup_needed(record: &crate::state::Record) -> bool {
     matches!(
         record.lease_state,
         LeaseState::Released | LeaseState::Expired
-    ) && record.sandbox_state != SandboxState::Stopped
+    ) && (record.pause_state == PauseState::Pausing
+        || record.sandbox_state != SandboxState::Stopped)
         && !record.cleanup.complete
 }
 
@@ -224,9 +228,10 @@ fn cleanup_work(record: &crate::state::Record) -> Result<CleanupWork, ManagerErr
         &record.sandbox_id,
     )
     .map_err(|_error| ManagerError::persistence())?;
-    let reason = match record.lease_state {
-        LeaseState::Released => CleanupReason::LeaseReleased,
-        LeaseState::Expired | LeaseState::Active => CleanupReason::LeaseExpired,
+    let reason = match (record.lease_state, record.pause_state) {
+        (LeaseState::Released, PauseState::Pausing) => CleanupReason::PauseRequested,
+        (LeaseState::Released, _) => CleanupReason::LeaseReleased,
+        (LeaseState::Expired | LeaseState::Active, _) => CleanupReason::LeaseExpired,
     };
     Ok(CleanupWork {
         target,

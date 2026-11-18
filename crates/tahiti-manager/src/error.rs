@@ -15,6 +15,7 @@ pub enum ManagerErrorCode {
     RetriesExhausted,
     Audit,
     Persistence,
+    Cancelled,
     Internal,
 }
 
@@ -105,11 +106,20 @@ impl ManagerError {
         )
     }
 
-    pub(crate) fn persistence() -> Self {
+    #[must_use]
+    pub fn persistence() -> Self {
         Self::new(
             ManagerErrorCode::Persistence,
             ErrorCode::Internal,
             "manager state is unavailable",
+        )
+    }
+
+    pub(crate) fn cancelled() -> Self {
+        Self::new(
+            ManagerErrorCode::Cancelled,
+            ErrorCode::Internal,
+            "manager operation was cancelled",
         )
     }
 

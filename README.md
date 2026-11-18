@@ -52,6 +52,7 @@ cargo test -p tahiti-protocol --test protocol_contract
 cargo test -p tahiti-auth --all-targets
 cargo test -p tahiti-driver --all-targets
 cargo test -p tahiti-manager --all-targets
+cargo test -p tahiti-manager --test pause_resume
 cargo test -p tahiti-workspace --all-targets
 cargo test -p tahiti-threat-harness --all-targets
 cargo run --quiet -p tahiti-threat-harness --bin threat-harness -- security/probes.json
@@ -118,3 +119,6 @@ The reproducible end-to-end Phase 4 broker security evidence is in
 Per-workspace encrypted volume identity, opaque key references, exclusive
 attachment, and fail-closed audit semantics are recorded in
 [`docs/adr/028-encrypted-workspace-volumes.md`](docs/adr/028-encrypted-workspace-volumes.md).
+Persisted pause state, compute reclamation, and fresh-authorization resume
+semantics are recorded in
+[`docs/adr/029-safe-workspace-pause-resume.md`](docs/adr/029-safe-workspace-pause-resume.md).

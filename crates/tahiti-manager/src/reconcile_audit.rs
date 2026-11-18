@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 pub enum CleanupReason {
     LeaseExpired,
     LeaseReleased,
+    PauseRequested,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
