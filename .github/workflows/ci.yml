@@ -381,6 +381,8 @@ jobs:
         run: cargo test -p tahiti-browser --test browser_broker
       - name: Test redacted snapshots, element expiry, limits, and malicious trees
         run: cargo test -p tahiti-browser --test accessibility_snapshot
+      - name: Test typed actions, navigation scope, egress routes, and stale-element denial
+        run: cargo test -p tahiti-browser --test browser_actions
       - name: Test real pipe-only Chromium isolation
         env:
           TAHITI_CHROMIUM: /opt/google/chrome/chrome
@@ -389,6 +391,11 @@ jobs:
           test -x "${TAHITI_CHROMIUM}"
           "${TAHITI_CHROMIUM}" --version
           cargo test -p tahiti-browser --features test-fixtures --test chromium_live -- --test-threads=1
+      - name: Test real Chromium navigation through the lease-bound egress proxy
+        env:
+          TAHITI_CHROMIUM: /opt/google/chrome/chrome
+          TAHITI_REQUIRE_CHROMIUM: "1"
+        run: cargo test -p tahiti-browser --test navigation_live -- --test-threads=1
 
   guest-channel:
     name: Authenticated guest channel

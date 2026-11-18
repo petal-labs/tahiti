@@ -1,6 +1,8 @@
 use std::{
+    collections::{BTreeMap, BTreeSet},
     error::Error,
     fmt,
+    net::SocketAddr,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -11,13 +13,16 @@ use std::{
 use serde_json::{Value, json};
 use tahiti_driver::CancellationToken;
 
-use crate::{BrowserError, PageMetadata, RawAccessibilityTree, model::valid_profile_id};
+use crate::{
+    BrowserError, NavigationUrl, PageMetadata, RawAccessibilityTree, model::valid_profile_id,
+    navigation::NavigationPolicy,
+};
 
 /// Fixed, non-inherited search path for Chromium wrapper scripts.
 const BROWSER_PATH: &str = "/usr/bin:/bin";
-/// Closed loopback discard port: every proxied request fails, so the browser
-/// has no network until brokered egress is wired in.
-const DENY_ALL_PROXY: &str = "--proxy-server=http://127.0.0.1:9";
+/// Base64 SHA-256 digests are always 44 characters.
+const PIN_BYTES: usize = 44;
+const MAX_FAKE_REDIRECTS: usize = 10;
 
 /// Exact Chromium invocation chosen by the broker; never caller-supplied.
 #[derive(Clone, Eq, PartialEq)]
@@ -25,6 +30,7 @@ pub struct LaunchSpec {
     profile_dir: PathBuf,
     arguments: Vec<String>,
     environment: Vec<(String, String)>,
+    proxy_credentials: Option<(String, String)>,
 }
 
 impl LaunchSpec {
@@ -33,13 +39,27 @@ impl LaunchSpec {
     /// CDP is available only over the inherited `--remote-debugging-pipe`
     /// descriptors, so no TCP or Unix `DevTools` listener exists. The browser's
     /// own sandbox stays enabled and the environment is a fixed allowlist.
-    /// All browser traffic, including loopback, QUIC, and `WebRTC` UDP, is
-    /// forced through a deny-all proxy so the browser cannot open connections.
+    /// All browser traffic, including loopback, QUIC, and `WebRTC` UDP, goes
+    /// to the session's loopback egress bridge, which reaches only the egress
+    /// proxy. Chromium trusts exactly the bridge's session authority, pinned by
+    /// `authority_pin`, and new windows are blocked.
     ///
     /// # Errors
     ///
-    /// Rejects relative, non-UTF-8, or non-profile directories.
-    pub fn new(profile_dir: &Path) -> Result<Self, BrowserError> {
+    /// Rejects relative, non-UTF-8, or non-profile directories, a non-loopback
+    /// bridge address, and malformed pins.
+    pub fn new(
+        profile_dir: &Path,
+        bridge: SocketAddr,
+        authority_pin: &str,
+    ) -> Result<Self, BrowserError> {
+        let pinned = authority_pin.len() == PIN_BYTES
+            && authority_pin
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='));
+        if !bridge.ip().is_loopback() || !bridge.is_ipv4() || bridge.port() == 0 || !pinned {
+            return Err(BrowserError::invalid_request());
+        }
         let named = profile_dir
             .file_name()
             .and_then(|name| name.to_str())
@@ -54,8 +74,10 @@ impl LaunchSpec {
             "--headless=new",
             "--remote-debugging-pipe",
             &format!("--user-data-dir={profile}"),
-            DENY_ALL_PROXY,
+            &format!("--proxy-server=http://{bridge}"),
             "--proxy-bypass-list=<-loopback>",
+            &format!("--ignore-certificate-errors-spki-list={authority_pin}"),
+            "--block-new-web-contents",
             "--disable-quic",
             "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
             "--no-first-run",
@@ -83,7 +105,22 @@ impl LaunchSpec {
             profile_dir: profile_dir.to_path_buf(),
             arguments,
             environment,
+            proxy_credentials: None,
         })
+    }
+
+    /// Credentials the browser answers the bridge's proxy challenge with.
+    /// They are never placed in arguments or the environment.
+    #[must_use]
+    pub(crate) fn with_proxy_credentials(mut self, username: &str, password: &str) -> Self {
+        self.proxy_credentials = Some((username.to_owned(), password.to_owned()));
+        self
+    }
+
+    pub(crate) fn proxy_credentials(&self) -> Option<(&str, &str)> {
+        self.proxy_credentials
+            .as_ref()
+            .map(|(username, password)| (username.as_str(), password.as_str()))
     }
 
     #[must_use]
@@ -119,6 +156,48 @@ impl fmt::Display for BrowserProcessError {
 }
 
 impl Error for BrowserProcessError {}
+
+/// Outcome of a browser action the broker classifies into stable errors.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BrowserActionError {
+    /// A main-frame navigation left the navigation's origin, or was refused.
+    NavigationDenied,
+    /// The navigation could not complete (network, egress, or timeout).
+    NavigationFailed,
+    /// The element no longer exists in the page.
+    ElementStale,
+    /// The element cannot perform this action (for example, a missing option).
+    NotActionable,
+    /// The browser failed; the action may or may not have happened.
+    Unavailable,
+}
+
+impl fmt::Display for BrowserActionError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("browser action failed")
+    }
+}
+
+impl Error for BrowserActionError {}
+
+/// What an action did beyond its own effect.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ActionReport {
+    popups_blocked: usize,
+}
+
+impl ActionReport {
+    #[must_use]
+    pub const fn new(popups_blocked: usize) -> Self {
+        Self { popups_blocked }
+    }
+
+    /// New windows the page tried to open, all of which were closed.
+    #[must_use]
+    pub const fn popups_blocked(&self) -> usize {
+        self.popups_blocked
+    }
+}
 
 /// One broker-owned browser process. Dropping it must terminate the process.
 pub trait BrowserProcess: Send {
@@ -167,6 +246,52 @@ pub trait BrowserProcess: Send {
         cancellation: &CancellationToken,
     ) -> Result<(), BrowserProcessError>;
 
+    /// Navigates the page to `url`, keeping main-frame documents in its origin.
+    ///
+    /// # Errors
+    ///
+    /// Classifies policy refusals, network failures, and browser failures.
+    fn navigate(
+        &mut self,
+        url: &NavigationUrl,
+        cancellation: &CancellationToken,
+    ) -> Result<ActionReport, BrowserActionError>;
+
+    /// Clicks the centre of a DOM node with a trusted mouse event.
+    ///
+    /// # Errors
+    ///
+    /// Stale nodes, denied navigations, and browser failures are classified.
+    fn click(
+        &mut self,
+        backend_node_id: i64,
+        cancellation: &CancellationToken,
+    ) -> Result<ActionReport, BrowserActionError>;
+
+    /// Replaces the contents of an editable node with `text`.
+    ///
+    /// # Errors
+    ///
+    /// Stale nodes and browser failures are classified.
+    fn type_text(
+        &mut self,
+        backend_node_id: i64,
+        text: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<ActionReport, BrowserActionError>;
+
+    /// Selects the option whose label is `label` in a select element.
+    ///
+    /// # Errors
+    ///
+    /// Missing or disabled options are `NotActionable`.
+    fn select_option(
+        &mut self,
+        backend_node_id: i64,
+        label: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<ActionReport, BrowserActionError>;
+
     /// Stops the process and every child it started.
     ///
     /// # Errors
@@ -201,13 +326,54 @@ enum FakeMode {
 
 struct FakePage {
     document_id: String,
+    url: String,
     tree: Value,
+    policy: Option<NavigationPolicy>,
+    navigations: u64,
+}
+
+impl FakePage {
+    fn load(&mut self, url: &str) {
+        self.navigations += 1;
+        self.document_id = format!("doc-{}", self.navigations);
+        url.clone_into(&mut self.url);
+    }
+}
+
+/// A successful action the fake browser performed.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum FakeAction {
+    Navigate(String),
+    Click(i64),
+    Type(i64, String),
+    Select(i64, String),
+}
+
+/// What clicking a fake element does.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum FakeClickEffect {
+    /// Starts a main-frame navigation to the URL.
+    Navigate(String),
+    /// Tries to open a new window.
+    Popup,
+}
+
+#[derive(Default)]
+struct FakeBehavior {
+    redirects: BTreeMap<String, String>,
+    denied: BTreeSet<String>,
+    failed: BTreeSet<String>,
+    clicks: BTreeMap<i64, FakeClickEffect>,
+    rejected_options: BTreeSet<String>,
+    actions: Vec<FakeAction>,
 }
 
 struct FakeState {
     mode: Mutex<FakeMode>,
     page: Mutex<FakePage>,
     snapshot_failing: AtomicBool,
+    actions_failing: AtomicBool,
+    behavior: Mutex<FakeBehavior>,
     specs: Mutex<Vec<LaunchSpec>>,
     launches: AtomicUsize,
     live: Arc<AtomicUsize>,
@@ -227,6 +393,9 @@ impl FakeBrowserLauncher {
                 mode: Mutex::new(FakeMode::Healthy),
                 page: Mutex::new(FakePage {
                     document_id: "doc-initial".to_owned(),
+                    url: "about:blank".to_owned(),
+                    policy: None,
+                    navigations: 0,
                     tree: json!([{
                         "nodeId": "1",
                         "role": {"type": "role", "value": "RootWebArea"},
@@ -236,6 +405,8 @@ impl FakeBrowserLauncher {
                     }]),
                 }),
                 snapshot_failing: AtomicBool::new(false),
+                actions_failing: AtomicBool::new(false),
+                behavior: Mutex::new(FakeBehavior::default()),
                 specs: Mutex::new(Vec::new()),
                 launches: AtomicUsize::new(0),
                 live: Arc::new(AtomicUsize::new(0)),
@@ -275,9 +446,65 @@ impl FakeBrowserLauncher {
         }
     }
 
+    /// Makes later navigations to `from` redirect to `to`.
+    pub fn redirect(&self, from: &str, to: &str) {
+        self.behave(|behavior| {
+            behavior.redirects.insert(from.to_owned(), to.to_owned());
+        });
+    }
+
+    /// Makes the egress path refuse `url`.
+    pub fn deny_navigation(&self, url: &str) {
+        self.behave(|behavior| {
+            behavior.denied.insert(url.to_owned());
+        });
+    }
+
+    /// Makes navigations to `url` fail as unreachable.
+    pub fn fail_navigation(&self, url: &str) {
+        self.behave(|behavior| {
+            behavior.failed.insert(url.to_owned());
+        });
+    }
+
+    /// Sets what clicking the node with `backend_node_id` does.
+    pub fn on_click(&self, backend_node_id: i64, effect: FakeClickEffect) {
+        self.behave(|behavior| {
+            behavior.clicks.insert(backend_node_id, effect);
+        });
+    }
+
+    /// Makes selecting an option labelled `label` fail.
+    pub fn reject_option(&self, label: &str) {
+        self.behave(|behavior| {
+            behavior.rejected_options.insert(label.to_owned());
+        });
+    }
+
+    /// Makes every later action fail with an unknown outcome.
+    pub fn fail_actions(&self) {
+        self.state.actions_failing.store(true, Ordering::Release);
+    }
+
+    /// Every action the fake browser performed successfully, in order.
+    #[must_use]
+    pub fn actions(&self) -> Vec<FakeAction> {
+        self.state
+            .behavior
+            .lock()
+            .map_or_else(|_error| Vec::new(), |behavior| behavior.actions.clone())
+    }
+
     pub fn recover(&self) {
         self.set_mode(FakeMode::Healthy);
         self.state.snapshot_failing.store(false, Ordering::Release);
+        self.state.actions_failing.store(false, Ordering::Release);
+    }
+
+    fn behave(&self, change: impl FnOnce(&mut FakeBehavior)) {
+        if let Ok(mut behavior) = self.state.behavior.lock() {
+            change(&mut behavior);
+        }
     }
 
     #[must_use]
@@ -364,6 +591,57 @@ impl FakeBrowserProcess {
         }
         Ok(())
     }
+
+    /// Runs one action against the fake page and behavior tables.
+    fn act(
+        &self,
+        cancellation: &CancellationToken,
+        action: impl FnOnce(
+            &mut FakePage,
+            &mut FakeBehavior,
+        ) -> Result<ActionReport, BrowserActionError>,
+    ) -> Result<ActionReport, BrowserActionError> {
+        if self.available(cancellation).is_err()
+            || self.state.actions_failing.load(Ordering::Acquire)
+        {
+            return Err(BrowserActionError::Unavailable);
+        }
+        let mut page = self
+            .state
+            .page
+            .lock()
+            .map_err(|_error| BrowserActionError::Unavailable)?;
+        let mut behavior = self
+            .state
+            .behavior
+            .lock()
+            .map_err(|_error| BrowserActionError::Unavailable)?;
+        action(&mut page, &mut behavior)
+    }
+}
+
+/// Follows the fake redirect table under the navigation's same-origin policy.
+fn fake_load(
+    page: &mut FakePage,
+    behavior: &FakeBehavior,
+    policy: &NavigationPolicy,
+    start: &str,
+) -> Result<(), BrowserActionError> {
+    let mut current = start.to_owned();
+    for _hop in 0..=MAX_FAKE_REDIRECTS {
+        if !policy.permits(&current) || behavior.denied.contains(&current) {
+            return Err(BrowserActionError::NavigationDenied);
+        }
+        if behavior.failed.contains(&current) {
+            return Err(BrowserActionError::NavigationFailed);
+        }
+        let Some(next) = behavior.redirects.get(&current) else {
+            page.load(&current);
+            return Ok(());
+        };
+        next.clone_into(&mut current);
+    }
+    Err(BrowserActionError::NavigationFailed)
 }
 
 impl BrowserProcess for FakeBrowserProcess {
@@ -376,7 +654,14 @@ impl BrowserProcess for FakeBrowserProcess {
         }
         match &self.mode {
             FakeMode::Healthy | FakeMode::FailLaunch => {
-                PageMetadata::new("about:blank", "").map_err(|_error| BrowserProcessError)
+                let url = self
+                    .state
+                    .page
+                    .lock()
+                    .map_err(|_error| BrowserProcessError)?
+                    .url
+                    .clone();
+                PageMetadata::new(url, "").map_err(|_error| BrowserProcessError)
             }
             FakeMode::FailMetadata => Err(BrowserProcessError),
             FakeMode::Page(url, title) => {
@@ -411,6 +696,76 @@ impl BrowserProcess for FakeBrowserProcess {
             .lock()
             .map(|page| page.document_id.clone())
             .map_err(|_error| BrowserProcessError)
+    }
+
+    fn navigate(
+        &mut self,
+        url: &NavigationUrl,
+        cancellation: &CancellationToken,
+    ) -> Result<ActionReport, BrowserActionError> {
+        self.act(cancellation, |page, behavior| {
+            let policy = NavigationPolicy::new(url);
+            fake_load(page, behavior, &policy, url.as_str())?;
+            page.policy = Some(policy);
+            behavior
+                .actions
+                .push(FakeAction::Navigate(url.as_str().to_owned()));
+            Ok(ActionReport::default())
+        })
+    }
+
+    fn click(
+        &mut self,
+        backend_node_id: i64,
+        cancellation: &CancellationToken,
+    ) -> Result<ActionReport, BrowserActionError> {
+        self.act(cancellation, |page, behavior| {
+            let report = match behavior.clicks.get(&backend_node_id).cloned() {
+                Some(FakeClickEffect::Navigate(target)) => {
+                    let policy = page
+                        .policy
+                        .clone()
+                        .ok_or(BrowserActionError::NavigationDenied)?;
+                    fake_load(page, behavior, &policy, &target)?;
+                    ActionReport::default()
+                }
+                Some(FakeClickEffect::Popup) => ActionReport::new(1),
+                None => ActionReport::default(),
+            };
+            behavior.actions.push(FakeAction::Click(backend_node_id));
+            Ok(report)
+        })
+    }
+
+    fn type_text(
+        &mut self,
+        backend_node_id: i64,
+        text: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<ActionReport, BrowserActionError> {
+        self.act(cancellation, |_page, behavior| {
+            behavior
+                .actions
+                .push(FakeAction::Type(backend_node_id, text.to_owned()));
+            Ok(ActionReport::default())
+        })
+    }
+
+    fn select_option(
+        &mut self,
+        backend_node_id: i64,
+        label: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<ActionReport, BrowserActionError> {
+        self.act(cancellation, |_page, behavior| {
+            if behavior.rejected_options.contains(label) {
+                return Err(BrowserActionError::NotActionable);
+            }
+            behavior
+                .actions
+                .push(FakeAction::Select(backend_node_id, label.to_owned()));
+            Ok(ActionReport::default())
+        })
     }
 
     #[cfg(feature = "test-fixtures")]

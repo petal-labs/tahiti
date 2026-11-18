@@ -13,10 +13,13 @@ use tahiti_manager::{Clock, LeaseTarget, ManagerErrorCode};
 use tahiti_protocol::Lease;
 
 use crate::{
-    AccessibilitySnapshot, BrowserAuditDecision, BrowserAuditEvent, BrowserAuditSink,
-    BrowserElementId, BrowserError, BrowserLauncher, BrowserLeaseVerifier, BrowserProcess,
-    BrowserProfileKeyProvider, BrowserProfileRecord, BrowserProfileStore, BrowserRequest,
-    BrowserResponse, BrowserSessionId, LaunchSpec, PageMetadata, ProfileStoreErrorCode,
+    AccessibilitySnapshot, ActionReport, BrowserActionError, BrowserAuditDecision,
+    BrowserAuditEvent, BrowserAuditSink, BrowserEgressProvider, BrowserElementId, BrowserError,
+    BrowserLauncher, BrowserLeaseVerifier, BrowserProcess, BrowserProfileKeyProvider,
+    BrowserProfileRecord, BrowserProfileStore, BrowserRequest, BrowserResponse, BrowserSessionId,
+    LaunchSpec, NavigationUrl, PageMetadata, ProfileStoreErrorCode,
+    api::{valid_option_label, valid_typed_text},
+    egress_bridge::{EgressBridge, Refusal},
     model::{ProfileScope, SessionOwner},
     snapshot::{self, ElementTarget, SnapshotBuildError},
 };
@@ -28,6 +31,10 @@ const MIN_SNAPSHOT_TTL_MS: u64 = 1_000;
 const MAX_SNAPSHOT_TTL_MS: u64 = 300_000;
 #[cfg(feature = "test-fixtures")]
 const MAX_FIXTURE_BYTES: usize = 64 * 1024;
+/// Egress routes are refreshed this long before their identity expires.
+const ROUTE_REFRESH_MARGIN_MS: u64 = 60_000;
+const TYPEABLE_ROLES: [&str; 3] = ["textbox", "searchbox", "spinbutton"];
+const SELECTABLE_ROLES: [&str; 2] = ["combobox", "listbox"];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BrowserLimits {
@@ -87,8 +94,22 @@ struct SnapshotState {
 
 struct LiveSession {
     process: Box<dyn BrowserProcess>,
+    bridge: EgressBridge,
     generation: u64,
     snapshot: Option<SnapshotState>,
+}
+
+/// Which element, if any, an action targets and which roles may receive it.
+struct ElementAction<'a> {
+    element_id: &'a BrowserElementId,
+    roles: Option<&'a [&'a str]>,
+}
+
+/// Whether a failed action could already have changed the page.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ActionKind {
+    Navigation,
+    Interaction,
 }
 
 type SharedSession = Arc<Mutex<LiveSession>>;
@@ -142,6 +163,7 @@ where
     clock: K,
     audit: Arc<dyn BrowserAuditSink>,
     leases: Arc<dyn BrowserLeaseVerifier>,
+    egress: Option<Arc<dyn BrowserEgressProvider>>,
     limits: BrowserLimits,
     sessions: Sessions,
     sequence: AtomicU64,
@@ -171,10 +193,19 @@ where
             clock,
             audit,
             leases,
+            egress: None,
             limits,
             sessions: Mutex::new(BTreeMap::new()),
             sequence: AtomicU64::new(0),
         }
+    }
+
+    /// Lets sessions reach the network through lease-bound egress routes.
+    /// Without a provider every navigation fails with `egress_unavailable`.
+    #[must_use]
+    pub fn with_egress(mut self, egress: Arc<dyn BrowserEgressProvider>) -> Self {
+        self.egress = Some(egress);
+        self
     }
 
     /// Executes one typed request for the authenticated caller.
@@ -217,6 +248,71 @@ where
                         cancellation,
                     )?,
                 })
+            }
+            BrowserRequest::Navigate {
+                session_id,
+                lease_id,
+                sandbox_id,
+                url,
+            } => {
+                let url = NavigationUrl::parse(url)?;
+                let page = self.navigate(
+                    authorization,
+                    session_id,
+                    &lease_target(lease_id, sandbox_id)?,
+                    &url,
+                    cancellation,
+                )?;
+                Ok(BrowserResponse::ActionCompleted { page })
+            }
+            BrowserRequest::Click {
+                session_id,
+                lease_id,
+                sandbox_id,
+                element_id,
+            } => {
+                let page = self.click(
+                    authorization,
+                    session_id,
+                    &lease_target(lease_id, sandbox_id)?,
+                    element_id,
+                    cancellation,
+                )?;
+                Ok(BrowserResponse::ActionCompleted { page })
+            }
+            BrowserRequest::TypeText {
+                session_id,
+                lease_id,
+                sandbox_id,
+                element_id,
+                text,
+            } => {
+                let page = self.type_text(
+                    authorization,
+                    session_id,
+                    &lease_target(lease_id, sandbox_id)?,
+                    element_id,
+                    text,
+                    cancellation,
+                )?;
+                Ok(BrowserResponse::ActionCompleted { page })
+            }
+            BrowserRequest::SelectOption {
+                session_id,
+                lease_id,
+                sandbox_id,
+                element_id,
+                option,
+            } => {
+                let page = self.select_option(
+                    authorization,
+                    session_id,
+                    &lease_target(lease_id, sandbox_id)?,
+                    element_id,
+                    option,
+                    cancellation,
+                )?;
+                Ok(BrowserResponse::ActionCompleted { page })
             }
         }
     }
@@ -280,8 +376,11 @@ where
             session_id: &session_id,
             armed: true,
         };
-        let spec =
-            LaunchSpec::new(mount.path()).map_err(|_error| BrowserError::profile_unavailable())?;
+        let bridge = EgressBridge::start().ok_or_else(BrowserError::launch_failed)?;
+        let (proxy_username, proxy_password) = bridge.credentials();
+        let spec = LaunchSpec::new(mount.path(), bridge.address(), bridge.authority_pin())
+            .map_err(|_error| BrowserError::profile_unavailable())?
+            .with_proxy_credentials(proxy_username, proxy_password);
         let mut process = self
             .launcher
             .launch(&spec, cancellation)
@@ -300,7 +399,7 @@ where
                 ));
             }
         };
-        reservation.commit(process)?;
+        reservation.commit(process, bridge)?;
         hold.disarm();
         Ok((session_id, page))
     }
@@ -455,6 +554,289 @@ where
         let mut live = live
             .lock()
             .map_err(|_error| BrowserError::browser_unavailable())?;
+        let target = self.resolve_locked(
+            &mut live,
+            lease_target,
+            element_id,
+            &owner,
+            &profile_id,
+            now,
+            cancellation,
+        )?;
+        self.record(
+            BrowserAuditDecision::ElementAuthorized,
+            &owner,
+            &profile_id,
+            now,
+        )?;
+        Ok(ResolvedElement {
+            backend_node_id: target.backend_node_id,
+            role: target.role,
+        })
+    }
+
+    /// Navigates the session's page to `url` through the lease's egress route.
+    ///
+    /// Main-frame documents, including redirects, must stay in the URL's
+    /// origin; the egress proxy separately allowlists every connection.
+    ///
+    /// # Errors
+    ///
+    /// `navigation_denied` for policy or egress refusals, `navigation_failed`
+    /// for unreachable destinations, and the usual identity, lease, egress,
+    /// audit, and browser failures.
+    pub fn navigate(
+        &self,
+        authorization: &AuthorizationContext,
+        session_id: &BrowserSessionId,
+        lease_target: &LeaseTarget,
+        url: &NavigationUrl,
+        cancellation: &CancellationToken,
+    ) -> Result<PageMetadata, BrowserError> {
+        self.act(
+            authorization,
+            session_id,
+            lease_target,
+            None,
+            (
+                BrowserAuditDecision::NavigateAuthorized,
+                ActionKind::Navigation,
+            ),
+            cancellation,
+            |process, _target| process.navigate(url, cancellation),
+        )
+    }
+
+    /// Clicks an element from the session's latest snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Stale or foreign element IDs, denied navigations, popups, and an
+    /// uncertain outcome (`Unsafe` retry) are reported with stable codes.
+    pub fn click(
+        &self,
+        authorization: &AuthorizationContext,
+        session_id: &BrowserSessionId,
+        lease_target: &LeaseTarget,
+        element_id: &BrowserElementId,
+        cancellation: &CancellationToken,
+    ) -> Result<PageMetadata, BrowserError> {
+        self.act(
+            authorization,
+            session_id,
+            lease_target,
+            Some(ElementAction {
+                element_id,
+                roles: None,
+            }),
+            (
+                BrowserAuditDecision::ClickAuthorized,
+                ActionKind::Interaction,
+            ),
+            cancellation,
+            |process, target| process.click(target, cancellation),
+        )
+    }
+
+    /// Replaces the value of an editable element with `text`.
+    ///
+    /// # Errors
+    ///
+    /// Non-editable elements are `element_not_actionable`; text is bounded
+    /// and never recorded.
+    pub fn type_text(
+        &self,
+        authorization: &AuthorizationContext,
+        session_id: &BrowserSessionId,
+        lease_target: &LeaseTarget,
+        element_id: &BrowserElementId,
+        text: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<PageMetadata, BrowserError> {
+        if !valid_typed_text(text) {
+            return Err(BrowserError::invalid_request());
+        }
+        self.act(
+            authorization,
+            session_id,
+            lease_target,
+            Some(ElementAction {
+                element_id,
+                roles: Some(&TYPEABLE_ROLES),
+            }),
+            (
+                BrowserAuditDecision::TypeAuthorized,
+                ActionKind::Interaction,
+            ),
+            cancellation,
+            |process, target| process.type_text(target, text, cancellation),
+        )
+    }
+
+    /// Selects the option labelled `option` in a select element.
+    ///
+    /// # Errors
+    ///
+    /// Non-select elements and missing or disabled options are
+    /// `element_not_actionable`.
+    pub fn select_option(
+        &self,
+        authorization: &AuthorizationContext,
+        session_id: &BrowserSessionId,
+        lease_target: &LeaseTarget,
+        element_id: &BrowserElementId,
+        option: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<PageMetadata, BrowserError> {
+        if !valid_option_label(option) {
+            return Err(BrowserError::invalid_request());
+        }
+        self.act(
+            authorization,
+            session_id,
+            lease_target,
+            Some(ElementAction {
+                element_id,
+                roles: Some(&SELECTABLE_ROLES),
+            }),
+            (
+                BrowserAuditDecision::SelectAuthorized,
+                ActionKind::Interaction,
+            ),
+            cancellation,
+            |process, target| process.select_option(target, option, cancellation),
+        )
+    }
+
+    /// The shared action pipeline: identity, session ownership, live lease,
+    /// element resolution and role, egress route, audit, then the action.
+    #[allow(clippy::too_many_arguments)]
+    fn act(
+        &self,
+        authorization: &AuthorizationContext,
+        session_id: &BrowserSessionId,
+        lease_target: &LeaseTarget,
+        element: Option<ElementAction<'_>>,
+        (decision, kind): (BrowserAuditDecision, ActionKind),
+        cancellation: &CancellationToken,
+        action: impl FnOnce(&mut dyn BrowserProcess, i64) -> Result<ActionReport, BrowserActionError>,
+    ) -> Result<PageMetadata, BrowserError> {
+        let (owner, now) = self.authorized(authorization, cancellation)?;
+        let (profile_id, live) = self.owned_session(&owner, session_id, now)?;
+        let lease = self.verified_lease(authorization, lease_target, &owner, &profile_id, now)?;
+        let mut live = live
+            .lock()
+            .map_err(|_error| BrowserError::browser_unavailable())?;
+        let mut backend_node_id = 0;
+        if let Some(element) = element {
+            let target = self.resolve_locked(
+                &mut live,
+                lease_target,
+                element.element_id,
+                &owner,
+                &profile_id,
+                now,
+                cancellation,
+            )?;
+            if element
+                .roles
+                .is_some_and(|roles| !roles.contains(&target.role.as_str()))
+            {
+                self.record(BrowserAuditDecision::Denied, &owner, &profile_id, now)?;
+                return Err(BrowserError::element_not_actionable());
+            }
+            backend_node_id = target.backend_node_id;
+        }
+        if let Err(error) =
+            self.ensure_route(&live.bridge, authorization, lease_target, &lease, now)
+        {
+            self.record(BrowserAuditDecision::Denied, &owner, &profile_id, now)?;
+            return Err(error);
+        }
+        self.record(decision, &owner, &profile_id, now)?;
+        require_not_cancelled(cancellation)?;
+        live.bridge.take_refusal();
+        let outcome = action(live.process.as_mut(), backend_node_id);
+        let refusal = live.bridge.take_refusal();
+        let denial = match outcome {
+            Ok(report) if report.popups_blocked() > 0 => Some(BrowserError::popup_denied()),
+            Ok(_report) => None,
+            Err(BrowserActionError::NavigationDenied) => Some(BrowserError::navigation_denied()),
+            Err(BrowserActionError::NavigationFailed) if refusal == Some(Refusal::Denied) => {
+                Some(BrowserError::navigation_denied())
+            }
+            Err(BrowserActionError::NavigationFailed) => {
+                return Err(cancelled_or(
+                    cancellation,
+                    BrowserError::navigation_failed(),
+                ));
+            }
+            Err(BrowserActionError::ElementStale) => {
+                live.snapshot = None;
+                Some(BrowserError::element_expired())
+            }
+            Err(BrowserActionError::NotActionable) => Some(BrowserError::element_not_actionable()),
+            Err(BrowserActionError::Unavailable) => {
+                return Err(cancelled_or(
+                    cancellation,
+                    match kind {
+                        ActionKind::Navigation => BrowserError::browser_unavailable(),
+                        ActionKind::Interaction => BrowserError::action_uncertain(),
+                    },
+                ));
+            }
+        };
+        if let Some(error) = denial {
+            self.record(BrowserAuditDecision::Denied, &owner, &profile_id, now)?;
+            return Err(error);
+        }
+        live.process
+            .page_metadata(cancellation)
+            .map_err(|_error| BrowserError::action_uncertain())
+    }
+
+    /// Installs the lease's egress route on the session bridge unless a
+    /// fresh route for the same lease is already in place.
+    fn ensure_route(
+        &self,
+        bridge: &EgressBridge,
+        authorization: &AuthorizationContext,
+        lease_target: &LeaseTarget,
+        lease: &Lease,
+        now: u64,
+    ) -> Result<(), BrowserError> {
+        let fresh = bridge.route_lease().is_some_and(|(lease_id, expires)| {
+            lease_id == lease_target.lease_id()
+                && expires > now.saturating_add(ROUTE_REFRESH_MARGIN_MS)
+        });
+        if fresh {
+            return Ok(());
+        }
+        let egress = self
+            .egress
+            .as_ref()
+            .ok_or_else(BrowserError::egress_unavailable)?;
+        let mut route = egress
+            .route(authorization, lease_target)
+            .map_err(|_error| BrowserError::egress_unavailable())?;
+        route.expires_at_unix_ms = route.expires_at_unix_ms.min(lease.expires_at_unix_ms);
+        bridge
+            .install(lease_target.lease_id(), &route)
+            .ok_or_else(BrowserError::egress_unavailable)
+    }
+
+    /// Resolves an element ID against the locked session's latest snapshot.
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_locked(
+        &self,
+        live: &mut LiveSession,
+        lease_target: &LeaseTarget,
+        element_id: &BrowserElementId,
+        owner: &SessionOwner,
+        profile_id: &str,
+        now: u64,
+        cancellation: &CancellationToken,
+    ) -> Result<ElementTarget, BrowserError> {
         let candidate = live
             .snapshot
             .as_ref()
@@ -470,7 +852,7 @@ where
                     .map(|target| (state.document_id.clone(), target.clone()))
             });
         let Some((document_id, target)) = candidate else {
-            self.record(BrowserAuditDecision::Denied, &owner, &profile_id, now)?;
+            self.record(BrowserAuditDecision::Denied, owner, profile_id, now)?;
             return Err(BrowserError::element_expired());
         };
         let current = live
@@ -479,19 +861,10 @@ where
             .map_err(|_error| cancelled_or(cancellation, BrowserError::browser_unavailable()))?;
         if current != document_id {
             live.snapshot = None;
-            self.record(BrowserAuditDecision::Denied, &owner, &profile_id, now)?;
+            self.record(BrowserAuditDecision::Denied, owner, profile_id, now)?;
             return Err(BrowserError::element_expired());
         }
-        self.record(
-            BrowserAuditDecision::ElementAuthorized,
-            &owner,
-            &profile_id,
-            now,
-        )?;
-        Ok(ResolvedElement {
-            backend_node_id: target.backend_node_id,
-            role: target.role,
-        })
+        Ok(target)
     }
 
     /// Loads a trusted fixture document into a caller-owned session.
@@ -690,7 +1063,11 @@ struct Reservation<'a> {
 }
 
 impl Reservation<'_> {
-    fn commit(mut self, mut process: Box<dyn BrowserProcess>) -> Result<(), BrowserError> {
+    fn commit(
+        mut self,
+        mut process: Box<dyn BrowserProcess>,
+        bridge: EgressBridge,
+    ) -> Result<(), BrowserError> {
         let Ok(mut sessions) = self.sessions.lock() else {
             let _ignored = process.terminate();
             return Err(BrowserError::browser_unavailable());
@@ -701,6 +1078,7 @@ impl Reservation<'_> {
         };
         session.live = Some(Arc::new(Mutex::new(LiveSession {
             process,
+            bridge,
             generation: 0,
             snapshot: None,
         })));
@@ -753,6 +1131,10 @@ fn record_matches(
         && record.key_reference() == desired.key_reference()
         && record.encrypted_at_rest()
         && !record.abandoned()
+}
+
+fn lease_target(lease_id: &str, sandbox_id: &str) -> Result<LeaseTarget, BrowserError> {
+    LeaseTarget::new(lease_id, sandbox_id).map_err(|_error| BrowserError::invalid_request())
 }
 
 fn require_not_cancelled(cancellation: &CancellationToken) -> Result<(), BrowserError> {

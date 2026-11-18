@@ -53,6 +53,15 @@ fn chromium() -> Option<PathBuf> {
     configured
 }
 
+/// Well-formed SPKI pin that matches no authority.
+static PIN: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| format!("{}=", "A".repeat(43)));
+
+/// Loopback discard port: nothing listens, so every connection fails.
+fn closed_bridge() -> std::net::SocketAddr {
+    "127.0.0.1:9".parse().expect("address")
+}
+
 fn launcher(executable: PathBuf) -> ChromiumLauncher {
     ChromiumLauncher::new(executable, Duration::from_secs(30)).expect("chromium launcher")
 }
@@ -155,7 +164,7 @@ fn real_chromium_process_has_no_listening_socket_inherited_env_or_survivors() {
     let profile = directory.0.join("bprof_0123456789abcdef0123456789abcdef");
     fs::create_dir(&profile).expect("profile");
     fs::set_permissions(&profile, fs::Permissions::from_mode(0o700)).expect("mode");
-    let spec = LaunchSpec::new(&profile).expect("launch spec");
+    let spec = LaunchSpec::new(&profile, closed_bridge(), &PIN).expect("launch spec");
     let mut process = launcher(executable)
         .launch(&spec, &CancellationToken::new())
         .expect("launch chromium");
@@ -307,8 +316,16 @@ fn chromium_launcher_rejects_untrusted_configuration() {
     );
     assert!(ChromiumLauncher::new(PathBuf::from("/bin/sh"), Duration::ZERO).is_err());
     assert!(ChromiumLauncher::new(PathBuf::from("/bin/sh"), Duration::from_secs(600)).is_err());
-    assert!(LaunchSpec::new(Path::new("relative/profile")).is_err());
-    assert!(LaunchSpec::new(Path::new("/tmp/not-a-profile")).is_err());
+    assert!(LaunchSpec::new(Path::new("relative/profile"), closed_bridge(), &PIN).is_err());
+    assert!(LaunchSpec::new(Path::new("/tmp/not-a-profile"), closed_bridge(), &PIN).is_err());
+    let directory = TestDirectory::new();
+    let profile = directory.0.join("bprof_0123456789abcdef0123456789abcdef");
+    fs::create_dir(&profile).expect("profile");
+    let remote = "10.0.0.1:3128".parse().expect("address");
+    assert!(LaunchSpec::new(&profile, remote, &PIN).is_err());
+    assert!(LaunchSpec::new(&profile, "127.0.0.1:0".parse().expect("address"), &PIN).is_err());
+    assert!(LaunchSpec::new(&profile, closed_bridge(), "not-a-pin").is_err());
+    assert!(LaunchSpec::new(&profile, closed_bridge(), &format!("{},x", &PIN[..42])).is_err());
 }
 
 /// Sign-in fixture rendered by real Chromium. It carries secrets in a

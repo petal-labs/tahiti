@@ -121,8 +121,8 @@ impl PageMetadata {
     ///
     /// Rejects empty or oversized URLs, oversized titles, and control characters.
     pub fn new(url: impl Into<String>, title: impl Into<String>) -> Result<Self, BrowserError> {
-        let url = url.into();
-        let title = title.into();
+        let url = crate::navigation::sanitize_page_url(&url.into());
+        let title = crate::snapshot::redact_text(&title.into());
         let printable = |value: &str| !value.chars().any(char::is_control);
         if url.is_empty()
             || url.len() > MAX_URL_BYTES
