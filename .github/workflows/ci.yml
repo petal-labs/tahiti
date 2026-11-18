@@ -379,6 +379,8 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
       - name: Test typed API, profile boundary, dependency failures, and cleanup
         run: cargo test -p tahiti-browser --test browser_broker
+      - name: Test redacted snapshots, element expiry, limits, and malicious trees
+        run: cargo test -p tahiti-browser --test accessibility_snapshot
       - name: Test real pipe-only Chromium isolation
         env:
           TAHITI_CHROMIUM: /opt/google/chrome/chrome
@@ -386,7 +388,7 @@ jobs:
         run: |
           test -x "${TAHITI_CHROMIUM}"
           "${TAHITI_CHROMIUM}" --version
-          cargo test -p tahiti-browser --test chromium_live -- --test-threads=1
+          cargo test -p tahiti-browser --features test-fixtures --test chromium_live -- --test-threads=1
 
   guest-channel:
     name: Authenticated guest channel

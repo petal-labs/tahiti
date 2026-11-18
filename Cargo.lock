@@ -1619,6 +1619,7 @@ dependencies = [
  "tahiti-auth",
  "tahiti-driver",
  "tahiti-manager",
+ "tahiti-protocol",
 ]
 
 [[package]]

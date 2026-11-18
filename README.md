@@ -57,7 +57,7 @@ cargo test -p tahiti-manager --all-targets
 cargo test -p tahiti-manager --test pause_resume
 cargo test -p tahiti-workspace --all-targets
 cargo test -p tahiti-browser --all-targets
-TAHITI_REQUIRE_CHROMIUM=1 TAHITI_CHROMIUM=<absolute chromium binary> cargo test -p tahiti-browser --test chromium_live
+TAHITI_REQUIRE_CHROMIUM=1 TAHITI_CHROMIUM=<absolute chromium binary> cargo test -p tahiti-browser --features test-fixtures --test chromium_live
 cargo test -p tahiti-threat-harness --all-targets
 cargo run --quiet -p tahiti-threat-harness --bin threat-harness -- security/probes.json
 cargo test -p tahiti-driver-k8s-spike --all-targets
@@ -139,3 +139,6 @@ The out-of-process Chromium broker, pipe-only CDP, authenticated typed browser
 API, independently encrypted profile lifecycle, and DG-03 benchmark plan are
 recorded in
 [`docs/adr/032-isolated-browser-broker.md`](docs/adr/032-isolated-browser-broker.md).
+Allowlist-redacted, size-bounded accessibility snapshots and short-lived
+element IDs bound to session, sandbox lease, and page document are recorded in
+[`docs/adr/033-redacted-accessibility-snapshots.md`](docs/adr/033-redacted-accessibility-snapshots.md).

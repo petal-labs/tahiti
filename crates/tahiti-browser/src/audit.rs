@@ -14,6 +14,8 @@ pub enum BrowserAuditDecision {
     StartAuthorized,
     MetadataAuthorized,
     StopAuthorized,
+    SnapshotAuthorized,
+    ElementAuthorized,
     Denied,
 }
 

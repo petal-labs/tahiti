@@ -16,13 +16,19 @@ use tahiti_browser::{
     MemoryBrowserAuditSink, MemoryBrowserProfileKeyProvider, ProfileMount, ProfileStoreError,
 };
 use tahiti_driver::CancellationToken;
-use tahiti_manager::{Clock, FakeClock, LeaseRequest, ManagerError};
+use tahiti_manager::{
+    Clock, FakeClock, LeaseManager, LeaseRequest, ManagerError, MemoryStateStore,
+};
 
 const NOW_MS: u64 = 100_000;
 const KEY_A: &str = "keyref_browser_a_0123456789abcdef";
 const KEY_B: &str = "keyref_browser_b_0123456789abcdef";
 
 static NEXT_DIRECTORY: AtomicUsize = AtomicUsize::new(0);
+
+fn leases() -> Arc<LeaseManager<MemoryStateStore, FakeClock>> {
+    Arc::new(LeaseManager::open(MemoryStateStore::new(), FakeClock::new(NOW_MS)).expect("leases"))
+}
 
 struct TestDirectory(PathBuf);
 
@@ -105,6 +111,7 @@ fn fixture_with_store<S: BrowserProfileStore>(
         keys.clone(),
         FakeClock::new(NOW_MS),
         audit.clone(),
+        leases(),
         limits,
     );
     Fixture {
@@ -468,7 +475,12 @@ fn broker_and_auth_dependency_failures_deny_without_launching() {
         .expect_err("profile store outage");
     assert_eq!(error.code(), BrowserErrorCode::ProfileUnavailable);
     assert_eq!(failing_store.launcher.launches(), 0);
+}
 
+#[test]
+fn clock_outage_denies_without_launching() {
+    let start_request = request(r#"{"operation":"start_blank_page"}"#);
+    let owner = identity("workspace-a", "run-a");
     let directory = TestDirectory::new();
     let launcher = FakeBrowserLauncher::new();
     let clockless = BrowserBroker::new(
@@ -477,6 +489,7 @@ fn broker_and_auth_dependency_failures_deny_without_launching() {
         keys(),
         FailingClock,
         Arc::new(MemoryBrowserAuditSink::new()),
+        leases(),
         BrowserLimits::default(),
     );
     let error = clockless
