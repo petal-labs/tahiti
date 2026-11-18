@@ -385,6 +385,8 @@ jobs:
         run: cargo test -p tahiti-browser --test browser_actions
       - name: Test broker-held autofill binding, grants, and secret non-disclosure
         run: cargo test -p tahiti-browser --test browser_autofill
+      - name: Test exclusive takeover, expiry, and controller races
+        run: cargo test -p tahiti-browser --test browser_takeover
       - name: Test real pipe-only Chromium isolation
         env:
           TAHITI_CHROMIUM: /opt/google/chrome/chrome
@@ -403,6 +405,11 @@ jobs:
           TAHITI_CHROMIUM: /opt/google/chrome/chrome
           TAHITI_REQUIRE_CHROMIUM: "1"
         run: cargo test -p tahiti-browser --test autofill_live -- --test-threads=1
+      - name: Test real Chromium operator takeover and hand-back
+        env:
+          TAHITI_CHROMIUM: /opt/google/chrome/chrome
+          TAHITI_REQUIRE_CHROMIUM: "1"
+        run: cargo test -p tahiti-browser --test takeover_live -- --test-threads=1
 
   guest-channel:
     name: Authenticated guest channel

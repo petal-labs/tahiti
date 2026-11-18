@@ -287,6 +287,14 @@ pub(crate) fn valid_digest(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
+pub(crate) fn valid_prefixed(value: &str, prefix: &str) -> bool {
+    valid_prefixed_digest(value, prefix)
+}
+
+pub(crate) fn digest_fields(domain: &str, fields: &[&str]) -> String {
+    digest(domain, fields)
+}
+
 fn valid_prefixed_digest(value: &str, prefix: &str) -> bool {
     value.strip_prefix(prefix).is_some_and(valid_digest)
 }

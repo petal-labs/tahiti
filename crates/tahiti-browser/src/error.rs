@@ -26,6 +26,10 @@ pub enum BrowserErrorCode {
     AutofillDenied,
     AutofillUnavailable,
     CredentialUnavailable,
+    ControlHeldByUser,
+    ControlInvalid,
+    ControlConflict,
+    TakeoverDenied,
     Cancelled,
 }
 
@@ -256,6 +260,38 @@ impl BrowserError {
             BrowserErrorCode::CredentialUnavailable,
             BrowserRetrySafety::Safe,
             "browser autofill credential is unavailable",
+        )
+    }
+
+    pub(crate) const fn control_held_by_user() -> Self {
+        Self::new(
+            BrowserErrorCode::ControlHeldByUser,
+            BrowserRetrySafety::Safe,
+            "a user controls this browser session",
+        )
+    }
+
+    pub(crate) const fn control_invalid() -> Self {
+        Self::new(
+            BrowserErrorCode::ControlInvalid,
+            BrowserRetrySafety::Never,
+            "browser control lease is not active for this caller",
+        )
+    }
+
+    pub(crate) const fn control_conflict() -> Self {
+        Self::new(
+            BrowserErrorCode::ControlConflict,
+            BrowserRetrySafety::Never,
+            "another user controls this browser session",
+        )
+    }
+
+    pub(crate) const fn takeover_denied() -> Self {
+        Self::new(
+            BrowserErrorCode::TakeoverDenied,
+            BrowserRetrySafety::Never,
+            "browser takeover is not authorized",
         )
     }
 

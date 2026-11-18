@@ -30,6 +30,7 @@ use crate::{
     egress_bridge::{EgressBridge, Refusal},
     model::{ProfileScope, SessionOwner},
     snapshot::{self, ElementTarget, SnapshotBuildError},
+    takeover::{BrowserControlId, TakeoverPolicy, UserAction},
 };
 
 const DEFAULT_MAX_SESSIONS: usize = 16;
@@ -37,6 +38,9 @@ const MAX_SESSIONS: usize = 256;
 const DEFAULT_SNAPSHOT_TTL_MS: u64 = 30_000;
 const MIN_SNAPSHOT_TTL_MS: u64 = 1_000;
 const MAX_SNAPSHOT_TTL_MS: u64 = 300_000;
+const DEFAULT_CONTROL_TTL_MS: u64 = 60_000;
+const MIN_CONTROL_TTL_MS: u64 = 10_000;
+const MAX_CONTROL_TTL_MS: u64 = 600_000;
 #[cfg(feature = "test-fixtures")]
 const MAX_FIXTURE_BYTES: usize = 64 * 1024;
 /// Egress routes are refreshed this long before their identity expires.
@@ -48,6 +52,7 @@ const SELECTABLE_ROLES: [&str; 2] = ["combobox", "listbox"];
 pub struct BrowserLimits {
     max_sessions: usize,
     snapshot_ttl_ms: u64,
+    control_ttl_ms: u64,
 }
 
 impl BrowserLimits {
@@ -63,6 +68,7 @@ impl BrowserLimits {
         Ok(Self {
             max_sessions,
             snapshot_ttl_ms: DEFAULT_SNAPSHOT_TTL_MS,
+            control_ttl_ms: DEFAULT_CONTROL_TTL_MS,
         })
     }
 
@@ -80,6 +86,21 @@ impl BrowserLimits {
             ..self
         })
     }
+
+    /// Sets how long a user's control lease lasts without renewal.
+    ///
+    /// # Errors
+    ///
+    /// Rejects lifetimes outside ten seconds through ten minutes.
+    pub fn with_control_ttl_ms(self, control_ttl_ms: u64) -> Result<Self, BrowserError> {
+        if !(MIN_CONTROL_TTL_MS..=MAX_CONTROL_TTL_MS).contains(&control_ttl_ms) {
+            return Err(BrowserError::invalid_request());
+        }
+        Ok(Self {
+            control_ttl_ms,
+            ..self
+        })
+    }
 }
 
 impl Default for BrowserLimits {
@@ -87,17 +108,65 @@ impl Default for BrowserLimits {
         Self {
             max_sessions: DEFAULT_MAX_SESSIONS,
             snapshot_ttl_ms: DEFAULT_SNAPSHOT_TTL_MS,
+            control_ttl_ms: DEFAULT_CONTROL_TTL_MS,
         }
     }
 }
 
 /// Element IDs from the most recent snapshot and everything they are bound to.
+/// Who a snapshot's element IDs belong to.
+#[derive(Clone, Eq, PartialEq)]
+enum SnapshotBinding {
+    /// The agent, through its sandbox lease.
+    Lease {
+        lease_id: String,
+        sandbox_id: String,
+    },
+    /// A controlling user, through its control lease.
+    Control(BrowserControlId),
+}
+
+impl SnapshotBinding {
+    fn lease(target: &LeaseTarget) -> Self {
+        Self::Lease {
+            lease_id: target.lease_id().to_owned(),
+            sandbox_id: target.sandbox_id().to_owned(),
+        }
+    }
+
+    fn key(&self) -> &str {
+        match self {
+            Self::Lease { lease_id, .. } => lease_id,
+            Self::Control(control) => control.as_str(),
+        }
+    }
+}
+
 struct SnapshotState {
-    lease_id: String,
-    sandbox_id: String,
+    binding: SnapshotBinding,
+    /// Control epoch the IDs were issued in; any transfer invalidates them.
+    epoch: u64,
     document_id: String,
     expires_at_unix_ms: u64,
     elements: BTreeMap<BrowserElementId, ElementTarget>,
+}
+
+/// A user's exclusive, expiring control lease.
+#[derive(Clone)]
+pub(crate) struct UserControl {
+    owner: SessionOwner,
+    principal: String,
+    control_id: BrowserControlId,
+    expires_at_unix_ms: u64,
+}
+
+/// Who may act on the session. The agent controls it unless a user holds
+/// an unexpired control lease.
+#[derive(Clone, Default)]
+pub(crate) enum Controller {
+    #[default]
+    Agent,
+    User(UserControl),
 }
 
 pub(crate) struct LiveSession {
@@ -105,6 +174,16 @@ pub(crate) struct LiveSession {
     bridge: EgressBridge,
     generation: u64,
     snapshot: Option<SnapshotState>,
+    pub(crate) controller: Controller,
+    /// Increments on every control transfer.
+    pub(crate) epoch: u64,
+}
+
+/// Who is acting, and with which authority.
+#[derive(Clone, Copy)]
+enum Actor<'a> {
+    Agent(&'a LeaseTarget),
+    User(&'a BrowserControlId),
 }
 
 /// Which element, if any, an action targets and which roles may receive it.
@@ -173,6 +252,7 @@ where
     leases: Arc<dyn BrowserLeaseVerifier>,
     egress: Option<Arc<dyn BrowserEgressProvider>>,
     autofill: Option<Arc<dyn AutofillAuthority>>,
+    takeover: Option<TakeoverPolicy>,
     limits: BrowserLimits,
     sessions: Sessions,
     sequence: AtomicU64,
@@ -204,10 +284,19 @@ where
             leases,
             egress: None,
             autofill: None,
+            takeover: None,
             limits,
             sessions: Mutex::new(BTreeMap::new()),
             sequence: AtomicU64::new(0),
         }
+    }
+
+    /// Lets the listed users take exclusive control of their workspace's
+    /// browser sessions. Without a policy every takeover is denied.
+    #[must_use]
+    pub fn with_takeover(mut self, policy: TakeoverPolicy) -> Self {
+        self.takeover = Some(policy);
+        self
     }
 
     /// Lets sessions fill broker-held credentials through the credential
@@ -268,6 +357,38 @@ where
                     )?,
                 })
             }
+            BrowserRequest::TakeControl { session_id } => {
+                let (control_id, expires_at_unix_ms, snapshot) =
+                    self.take_control(authorization, session_id, cancellation)?;
+                Ok(BrowserResponse::ControlTaken {
+                    control_id,
+                    expires_at_unix_ms,
+                    snapshot,
+                })
+            }
+            BrowserRequest::RenewControl {
+                session_id,
+                control_id,
+            } => Ok(BrowserResponse::ControlRenewed {
+                expires_at_unix_ms: self.renew_control(
+                    authorization,
+                    session_id,
+                    control_id,
+                    cancellation,
+                )?,
+            }),
+            BrowserRequest::ReleaseControl {
+                session_id,
+                control_id,
+            } => {
+                self.release_control(authorization, session_id, control_id, cancellation)?;
+                Ok(BrowserResponse::ControlReleased {})
+            }
+            BrowserRequest::UserAction {
+                session_id,
+                control_id,
+                action,
+            } => self.user_action(authorization, session_id, control_id, action, cancellation),
             action => self.handle_action(authorization, action, cancellation),
         }
     }
@@ -369,7 +490,11 @@ where
             BrowserRequest::StartBlankPage {}
             | BrowserRequest::PageMetadata { .. }
             | BrowserRequest::StopSession { .. }
-            | BrowserRequest::AccessibilitySnapshot { .. } => Err(BrowserError::invalid_request()),
+            | BrowserRequest::AccessibilitySnapshot { .. }
+            | BrowserRequest::TakeControl { .. }
+            | BrowserRequest::RenewControl { .. }
+            | BrowserRequest::ReleaseControl { .. }
+            | BrowserRequest::UserAction { .. } => Err(BrowserError::invalid_request()),
         }
     }
 
@@ -475,15 +600,16 @@ where
     ) -> Result<PageMetadata, BrowserError> {
         let (owner, now) = self.authorized(authorization, cancellation)?;
         let (profile_id, live) = self.owned_session(&owner, session_id, now)?;
+        let mut live = live
+            .lock()
+            .map_err(|_error| BrowserError::browser_unavailable())?;
+        self.agent_gate(&mut live, &owner, &profile_id, now)?;
         self.record(
             BrowserAuditDecision::MetadataAuthorized,
             &owner,
             &profile_id,
             now,
         )?;
-        let mut live = live
-            .lock()
-            .map_err(|_error| BrowserError::browser_unavailable())?;
         live.process
             .page_metadata(cancellation)
             .map_err(|_error| cancelled_or(cancellation, BrowserError::browser_unavailable()))
@@ -503,6 +629,10 @@ where
     ) -> Result<(), BrowserError> {
         let (owner, now) = self.authorized(authorization, cancellation)?;
         let (profile_id, live) = self.owned_session(&owner, session_id, now)?;
+        let mut live = live
+            .lock()
+            .map_err(|_error| BrowserError::browser_unavailable())?;
+        self.agent_gate(&mut live, &owner, &profile_id, now)?;
         self.record(
             BrowserAuditDecision::StopAuthorized,
             &owner,
@@ -513,15 +643,12 @@ where
             .lock()
             .map_err(|_error| BrowserError::browser_unavailable())?
             .remove(session_id);
+        live.snapshot = None;
         let terminated = live
-            .lock()
-            .map_err(|_error| BrowserError::browser_unavailable())
-            .and_then(|mut live| {
-                live.snapshot = None;
-                live.process
-                    .terminate()
-                    .map_err(|_error| BrowserError::browser_unavailable())
-            });
+            .process
+            .terminate()
+            .map_err(|_error| BrowserError::browser_unavailable());
+        drop(live);
         self.store
             .release(&profile_id, session_id.as_str())
             .map_err(|_error| BrowserError::profile_unavailable())?;
@@ -547,15 +674,44 @@ where
         let (owner, now) = self.authorized(authorization, cancellation)?;
         let (profile_id, live) = self.owned_session(&owner, session_id, now)?;
         let lease = self.verified_lease(authorization, lease_target, &owner, &profile_id, now)?;
+        let mut live = live
+            .lock()
+            .map_err(|_error| BrowserError::browser_unavailable())?;
+        self.agent_gate(&mut live, &owner, &profile_id, now)?;
         self.record(
             BrowserAuditDecision::SnapshotAuthorized,
             &owner,
             &profile_id,
             now,
         )?;
-        let mut live = live
-            .lock()
-            .map_err(|_error| BrowserError::browser_unavailable())?;
+        let epoch = live.epoch;
+        let (snapshot, state, generation) = self.prepare_snapshot(
+            &mut live,
+            session_id,
+            SnapshotBinding::lease(lease_target),
+            epoch,
+            now,
+            lease.expires_at_unix_ms,
+            cancellation,
+        )?;
+        live.generation = generation;
+        live.snapshot = Some(state);
+        Ok(snapshot)
+    }
+
+    /// Reads and redacts the page's tree into a snapshot bound to `binding`
+    /// and `epoch`, without committing it.
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_snapshot(
+        &self,
+        live: &mut LiveSession,
+        session_id: &BrowserSessionId,
+        binding: SnapshotBinding,
+        epoch: u64,
+        now: u64,
+        authority_expires_at: u64,
+        cancellation: &CancellationToken,
+    ) -> Result<(AccessibilitySnapshot, SnapshotState, u64), BrowserError> {
         let tree = live
             .process
             .accessibility_tree(cancellation)
@@ -563,11 +719,13 @@ where
         let generation = live.generation + 1;
         let sequence = self.sequence.fetch_add(1, Ordering::Relaxed).to_string();
         let generation_text = generation.to_string();
+        let epoch_text = epoch.to_string();
         let built = snapshot::build(&tree, |ordinal| {
             BrowserElementId::derive(&[
                 session_id.as_str(),
-                lease_target.lease_id(),
+                binding.key(),
                 tree.document_id(),
+                &epoch_text,
                 &generation_text,
                 &sequence,
                 &ordinal.to_string(),
@@ -579,17 +737,19 @@ where
         })?;
         let expires_at_unix_ms = now
             .saturating_add(self.limits.snapshot_ttl_ms)
-            .min(lease.expires_at_unix_ms);
-        let elements = built.elements.iter().cloned().collect();
-        live.generation = generation;
-        live.snapshot = Some(SnapshotState {
-            lease_id: lease_target.lease_id().to_owned(),
-            sandbox_id: lease_target.sandbox_id().to_owned(),
+            .min(authority_expires_at);
+        let state = SnapshotState {
+            binding,
+            epoch,
             document_id: tree.document_id().to_owned(),
             expires_at_unix_ms,
-            elements,
-        });
-        Ok(built.into_snapshot(generation, expires_at_unix_ms))
+            elements: built.elements.iter().cloned().collect(),
+        };
+        Ok((
+            built.into_snapshot(generation, expires_at_unix_ms),
+            state,
+            generation,
+        ))
     }
 
     /// Resolves an element ID from the session's latest snapshot.
@@ -612,9 +772,10 @@ where
         let mut live = live
             .lock()
             .map_err(|_error| BrowserError::browser_unavailable())?;
+        self.agent_gate(&mut live, &owner, &profile_id, now)?;
         let target = self.resolve_locked(
             &mut live,
-            lease_target,
+            &SnapshotBinding::lease(lease_target),
             element_id,
             &owner,
             &profile_id,
@@ -654,7 +815,7 @@ where
         self.act(
             authorization,
             session_id,
-            lease_target,
+            Actor::Agent(lease_target),
             None,
             (
                 BrowserAuditDecision::NavigateAuthorized,
@@ -682,7 +843,7 @@ where
         self.act(
             authorization,
             session_id,
-            lease_target,
+            Actor::Agent(lease_target),
             Some(ElementAction {
                 element_id,
                 roles: None,
@@ -717,7 +878,7 @@ where
         self.act(
             authorization,
             session_id,
-            lease_target,
+            Actor::Agent(lease_target),
             Some(ElementAction {
                 element_id,
                 roles: Some(&TYPEABLE_ROLES),
@@ -752,7 +913,7 @@ where
         self.act(
             authorization,
             session_id,
-            lease_target,
+            Actor::Agent(lease_target),
             Some(ElementAction {
                 element_id,
                 roles: Some(&SELECTABLE_ROLES),
@@ -796,7 +957,7 @@ where
             self.record(BrowserAuditDecision::Denied, &owner, &profile_id, now)?;
             return Err(BrowserError::autofill_unavailable());
         };
-        let (backend_node_id, document_id, origin) = self.autofill_target(
+        let (backend_node_id, document_id, origin, epoch) = self.autofill_target(
             &shared,
             lease_target,
             element_id,
@@ -849,6 +1010,7 @@ where
             document_id,
             origin,
             field,
+            epoch,
         }));
         if let Err(error) = authority.execute(approved, connector.clone(), &broker_cancellation) {
             let mapped = autofill_error(&error, connector.rejection());
@@ -875,13 +1037,14 @@ where
         profile_id: &str,
         now: u64,
         cancellation: &CancellationToken,
-    ) -> Result<(i64, String, String), BrowserError> {
+    ) -> Result<(i64, String, String, u64), BrowserError> {
         let mut live = shared
             .lock()
             .map_err(|_error| BrowserError::browser_unavailable())?;
+        self.agent_gate(&mut live, owner, profile_id, now)?;
         let target = self.resolve_locked(
             &mut live,
-            lease_target,
+            &SnapshotBinding::lease(lease_target),
             element_id,
             owner,
             profile_id,
@@ -906,7 +1069,382 @@ where
             .process
             .document_id(cancellation)
             .map_err(|_error| cancelled_or(cancellation, BrowserError::browser_unavailable()))?;
-        Ok((target.backend_node_id, document_id, origin))
+        Ok((target.backend_node_id, document_id, origin, live.epoch))
+    }
+
+    /// A policy-listed user takes exclusive control of a session in their
+    /// workspace. Waits for any in-flight agent action, invalidates every
+    /// element ID issued before, and returns a fresh snapshot bound to the
+    /// new control lease.
+    ///
+    /// # Errors
+    ///
+    /// `takeover_denied` for users the policy does not list, `not_found` for
+    /// sessions outside their workspace, and `control_conflict` while another
+    /// user holds control.
+    pub fn take_control(
+        &self,
+        authorization: &AuthorizationContext,
+        session_id: &BrowserSessionId,
+        cancellation: &CancellationToken,
+    ) -> Result<(BrowserControlId, u64, AccessibilitySnapshot), BrowserError> {
+        let (owner, now) = self.authorized(authorization, cancellation)?;
+        let (profile_id, shared) = self.takeover_session(authorization, &owner, session_id, now)?;
+        let mut live = shared
+            .lock()
+            .map_err(|_error| BrowserError::browser_unavailable())?;
+        self.expire_control(&mut live, &profile_id, now)?;
+        if matches!(live.controller, Controller::User(_)) {
+            self.record(BrowserAuditDecision::Denied, &owner, &profile_id, now)?;
+            return Err(BrowserError::control_conflict());
+        }
+        let expires_at_unix_ms = self.control_expiry(authorization, now);
+        let epoch = live.epoch + 1;
+        let control_id = BrowserControlId::derive(&[
+            session_id.as_str(),
+            authorization.principal(),
+            &epoch.to_string(),
+            &now.to_string(),
+            &self.sequence.fetch_add(1, Ordering::Relaxed).to_string(),
+        ]);
+        let (snapshot, state, generation) = self.prepare_snapshot(
+            &mut live,
+            session_id,
+            SnapshotBinding::Control(control_id.clone()),
+            epoch,
+            now,
+            expires_at_unix_ms,
+            cancellation,
+        )?;
+        // Recorded before the transfer: without audit the agent keeps control.
+        self.record(BrowserAuditDecision::ControlTaken, &owner, &profile_id, now)?;
+        live.controller = Controller::User(UserControl {
+            owner,
+            principal: authorization.principal().to_owned(),
+            control_id: control_id.clone(),
+            expires_at_unix_ms,
+        });
+        live.epoch = epoch;
+        live.generation = generation;
+        live.snapshot = Some(state);
+        Ok((control_id, expires_at_unix_ms, snapshot))
+    }
+
+    /// Extends the caller's unexpired control lease.
+    ///
+    /// # Errors
+    ///
+    /// `control_invalid` once the lease is expired, released, or not theirs.
+    pub fn renew_control(
+        &self,
+        authorization: &AuthorizationContext,
+        session_id: &BrowserSessionId,
+        control_id: &BrowserControlId,
+        cancellation: &CancellationToken,
+    ) -> Result<u64, BrowserError> {
+        let (owner, now) = self.authorized(authorization, cancellation)?;
+        let (profile_id, shared) = self.takeover_session(authorization, &owner, session_id, now)?;
+        let mut live = shared
+            .lock()
+            .map_err(|_error| BrowserError::browser_unavailable())?;
+        self.user_gate(
+            &mut live,
+            authorization,
+            control_id,
+            &owner,
+            &profile_id,
+            now,
+        )?;
+        let expires_at_unix_ms = self.control_expiry(authorization, now);
+        self.record(
+            BrowserAuditDecision::ControlRenewed,
+            &owner,
+            &profile_id,
+            now,
+        )?;
+        if let Controller::User(control) = &mut live.controller {
+            control.expires_at_unix_ms = expires_at_unix_ms;
+        }
+        Ok(expires_at_unix_ms)
+    }
+
+    /// Hands control back to the agent. The agent must take a new snapshot:
+    /// every element ID issued before is invalid.
+    ///
+    /// # Errors
+    ///
+    /// `control_invalid` once the lease is expired, released, or not theirs.
+    pub fn release_control(
+        &self,
+        authorization: &AuthorizationContext,
+        session_id: &BrowserSessionId,
+        control_id: &BrowserControlId,
+        cancellation: &CancellationToken,
+    ) -> Result<(), BrowserError> {
+        let (owner, now) = self.authorized(authorization, cancellation)?;
+        let (profile_id, shared) = self.takeover_session(authorization, &owner, session_id, now)?;
+        let mut live = shared
+            .lock()
+            .map_err(|_error| BrowserError::browser_unavailable())?;
+        self.user_gate(
+            &mut live,
+            authorization,
+            control_id,
+            &owner,
+            &profile_id,
+            now,
+        )?;
+        self.record(
+            BrowserAuditDecision::ControlReleased,
+            &owner,
+            &profile_id,
+            now,
+        )?;
+        return_to_agent(&mut live);
+        Ok(())
+    }
+
+    /// Runs one action for the controlling user.
+    ///
+    /// # Errors
+    ///
+    /// `control_invalid` unless the caller holds the session's live control
+    /// lease, plus the usual action errors.
+    pub fn user_action(
+        &self,
+        authorization: &AuthorizationContext,
+        session_id: &BrowserSessionId,
+        control_id: &BrowserControlId,
+        action: &UserAction,
+        cancellation: &CancellationToken,
+    ) -> Result<BrowserResponse, BrowserError> {
+        if !action.valid() {
+            return Err(BrowserError::invalid_request());
+        }
+        let actor = Actor::User(control_id);
+        let page = match action {
+            UserAction::Snapshot {} => {
+                let snapshot =
+                    self.user_snapshot(authorization, session_id, control_id, cancellation)?;
+                return Ok(BrowserResponse::AccessibilitySnapshot { snapshot });
+            }
+            UserAction::Navigate { url } => {
+                let url = NavigationUrl::parse(url)?;
+                self.act(
+                    authorization,
+                    session_id,
+                    actor,
+                    None,
+                    (
+                        BrowserAuditDecision::NavigateAuthorized,
+                        ActionKind::Navigation,
+                    ),
+                    cancellation,
+                    |process, _target| process.navigate(&url, cancellation),
+                )?
+            }
+            UserAction::Click { element_id } => self.act(
+                authorization,
+                session_id,
+                actor,
+                Some(ElementAction {
+                    element_id,
+                    roles: None,
+                }),
+                (
+                    BrowserAuditDecision::ClickAuthorized,
+                    ActionKind::Interaction,
+                ),
+                cancellation,
+                |process, target| process.click(target, cancellation),
+            )?,
+            UserAction::TypeText { element_id, text } => self.act(
+                authorization,
+                session_id,
+                actor,
+                Some(ElementAction {
+                    element_id,
+                    roles: Some(&TYPEABLE_ROLES),
+                }),
+                (
+                    BrowserAuditDecision::TypeAuthorized,
+                    ActionKind::Interaction,
+                ),
+                cancellation,
+                |process, target| process.type_text(target, text, cancellation),
+            )?,
+            UserAction::SelectOption { element_id, option } => self.act(
+                authorization,
+                session_id,
+                actor,
+                Some(ElementAction {
+                    element_id,
+                    roles: Some(&SELECTABLE_ROLES),
+                }),
+                (
+                    BrowserAuditDecision::SelectAuthorized,
+                    ActionKind::Interaction,
+                ),
+                cancellation,
+                |process, target| process.select_option(target, option, cancellation),
+            )?,
+        };
+        Ok(BrowserResponse::ActionCompleted { page })
+    }
+
+    fn user_snapshot(
+        &self,
+        authorization: &AuthorizationContext,
+        session_id: &BrowserSessionId,
+        control_id: &BrowserControlId,
+        cancellation: &CancellationToken,
+    ) -> Result<AccessibilitySnapshot, BrowserError> {
+        let (owner, now) = self.authorized(authorization, cancellation)?;
+        let (profile_id, shared) = self.takeover_session(authorization, &owner, session_id, now)?;
+        let mut live = shared
+            .lock()
+            .map_err(|_error| BrowserError::browser_unavailable())?;
+        let expires = self.user_gate(
+            &mut live,
+            authorization,
+            control_id,
+            &owner,
+            &profile_id,
+            now,
+        )?;
+        self.record(
+            BrowserAuditDecision::SnapshotAuthorized,
+            &owner,
+            &profile_id,
+            now,
+        )?;
+        let epoch = live.epoch;
+        let (snapshot, state, generation) = self.prepare_snapshot(
+            &mut live,
+            session_id,
+            SnapshotBinding::Control(control_id.clone()),
+            epoch,
+            now,
+            expires,
+            cancellation,
+        )?;
+        live.generation = generation;
+        live.snapshot = Some(state);
+        Ok(snapshot)
+    }
+
+    /// A user's control lasts the configured TTL and never outlives the
+    /// user's own credential.
+    fn control_expiry(&self, authorization: &AuthorizationContext, now: u64) -> u64 {
+        now.saturating_add(self.limits.control_ttl_ms)
+            .min(authorization.credential_expires_at_unix_ms().unwrap_or(now))
+    }
+
+    /// Finds a session in a policy-listed user's workspace. The user need
+    /// not be the session's run; tenant and workspace must match.
+    fn takeover_session(
+        &self,
+        authorization: &AuthorizationContext,
+        owner: &SessionOwner,
+        session_id: &BrowserSessionId,
+        now: u64,
+    ) -> Result<(String, SharedSession), BrowserError> {
+        let own_profile = owner.profile_scope().profile_id();
+        if !self
+            .takeover
+            .as_ref()
+            .is_some_and(|policy| policy.permits(authorization))
+        {
+            self.record(BrowserAuditDecision::Denied, owner, &own_profile, now)?;
+            return Err(BrowserError::takeover_denied());
+        }
+        let found = {
+            let sessions = self
+                .sessions
+                .lock()
+                .map_err(|_error| BrowserError::browser_unavailable())?;
+            sessions
+                .get(session_id)
+                .filter(|session| {
+                    session.owner.tenant() == owner.tenant()
+                        && session.owner.workspace() == owner.workspace()
+                })
+                .map(|session| (session.profile_id.clone(), session.live.clone()))
+        };
+        match found {
+            Some((profile_id, Some(live))) => Ok((profile_id, live)),
+            Some((_profile_id, None)) => Err(BrowserError::conflict()),
+            None => {
+                self.record(BrowserAuditDecision::Denied, owner, &own_profile, now)?;
+                Err(BrowserError::not_found())
+            }
+        }
+    }
+
+    /// Reverts an expired user lease to the agent, auditing the expiry first.
+    fn expire_control(
+        &self,
+        live: &mut LiveSession,
+        profile_id: &str,
+        now: u64,
+    ) -> Result<(), BrowserError> {
+        if let Controller::User(control) = &live.controller
+            && now >= control.expires_at_unix_ms
+        {
+            let owner = control.owner.clone();
+            self.record(
+                BrowserAuditDecision::ControlExpired,
+                &owner,
+                profile_id,
+                now,
+            )?;
+            return_to_agent(live);
+        }
+        Ok(())
+    }
+
+    /// The agent may act only while no user holds an unexpired lease.
+    fn agent_gate(
+        &self,
+        live: &mut LiveSession,
+        owner: &SessionOwner,
+        profile_id: &str,
+        now: u64,
+    ) -> Result<(), BrowserError> {
+        self.expire_control(live, profile_id, now)?;
+        if matches!(live.controller, Controller::User(_)) {
+            self.record(BrowserAuditDecision::Denied, owner, profile_id, now)?;
+            return Err(BrowserError::control_held_by_user());
+        }
+        Ok(())
+    }
+
+    /// The caller must hold the session's live control lease, as the same
+    /// principal, tenant, and workspace. Returns the lease expiry.
+    fn user_gate(
+        &self,
+        live: &mut LiveSession,
+        authorization: &AuthorizationContext,
+        control_id: &BrowserControlId,
+        owner: &SessionOwner,
+        profile_id: &str,
+        now: u64,
+    ) -> Result<u64, BrowserError> {
+        self.expire_control(live, profile_id, now)?;
+        match &live.controller {
+            Controller::User(control)
+                if control.control_id == *control_id
+                    && control.principal == authorization.principal()
+                    && control.owner.tenant() == owner.tenant()
+                    && control.owner.workspace() == owner.workspace() =>
+            {
+                Ok(control.expires_at_unix_ms)
+            }
+            _ => {
+                self.record(BrowserAuditDecision::Denied, owner, profile_id, now)?;
+                Err(BrowserError::control_invalid())
+            }
+        }
     }
 
     /// The shared action pipeline: identity, session ownership, live lease,
@@ -916,23 +1454,44 @@ where
         &self,
         authorization: &AuthorizationContext,
         session_id: &BrowserSessionId,
-        lease_target: &LeaseTarget,
+        actor: Actor<'_>,
         element: Option<ElementAction<'_>>,
         (decision, kind): (BrowserAuditDecision, ActionKind),
         cancellation: &CancellationToken,
         action: impl FnOnce(&mut dyn BrowserProcess, i64) -> Result<ActionReport, BrowserActionError>,
     ) -> Result<PageMetadata, BrowserError> {
         let (owner, now) = self.authorized(authorization, cancellation)?;
-        let (profile_id, live) = self.owned_session(&owner, session_id, now)?;
-        let lease = self.verified_lease(authorization, lease_target, &owner, &profile_id, now)?;
-        let mut live = live
+        let (profile_id, shared, lease) = match actor {
+            Actor::Agent(lease_target) => {
+                let (profile_id, shared) = self.owned_session(&owner, session_id, now)?;
+                let lease =
+                    self.verified_lease(authorization, lease_target, &owner, &profile_id, now)?;
+                (profile_id, shared, Some(lease))
+            }
+            Actor::User(_control) => {
+                let (profile_id, shared) =
+                    self.takeover_session(authorization, &owner, session_id, now)?;
+                (profile_id, shared, None)
+            }
+        };
+        let mut live = shared
             .lock()
             .map_err(|_error| BrowserError::browser_unavailable())?;
+        let binding = match actor {
+            Actor::Agent(lease_target) => {
+                self.agent_gate(&mut live, &owner, &profile_id, now)?;
+                SnapshotBinding::lease(lease_target)
+            }
+            Actor::User(control) => {
+                self.user_gate(&mut live, authorization, control, &owner, &profile_id, now)?;
+                SnapshotBinding::Control(control.clone())
+            }
+        };
         let mut backend_node_id = 0;
         if let Some(element) = element {
             let target = self.resolve_locked(
                 &mut live,
-                lease_target,
+                &binding,
                 element.element_id,
                 &owner,
                 &profile_id,
@@ -948,8 +1507,12 @@ where
             }
             backend_node_id = target.backend_node_id;
         }
-        if let Err(error) =
-            self.ensure_route(&live.bridge, authorization, lease_target, &lease, now)
+        // The agent installs its lease's egress route; a controlling user
+        // uses whatever route the session already has, and its traffic fails
+        // closed at the bridge when there is none.
+        if let (Actor::Agent(lease_target), Some(lease)) = (actor, lease.as_ref())
+            && let Err(error) =
+                self.ensure_route(&live.bridge, authorization, lease_target, lease, now)
         {
             self.record(BrowserAuditDecision::Denied, &owner, &profile_id, now)?;
             return Err(error);
@@ -1031,7 +1594,7 @@ where
     fn resolve_locked(
         &self,
         live: &mut LiveSession,
-        lease_target: &LeaseTarget,
+        binding: &SnapshotBinding,
         element_id: &BrowserElementId,
         owner: &SessionOwner,
         profile_id: &str,
@@ -1042,8 +1605,8 @@ where
             .snapshot
             .as_ref()
             .filter(|state| {
-                state.lease_id == lease_target.lease_id()
-                    && state.sandbox_id == lease_target.sandbox_id()
+                state.binding == *binding
+                    && state.epoch == live.epoch
                     && now < state.expires_at_unix_ms
             })
             .and_then(|state| {
@@ -1282,6 +1845,8 @@ impl Reservation<'_> {
             bridge,
             generation: 0,
             snapshot: None,
+            controller: Controller::Agent,
+            epoch: 0,
         })));
         self.armed = false;
         Ok(())
@@ -1359,6 +1924,13 @@ fn autofill_error(
         _ if error.retry_safety() == BrokerRetrySafety::Unsafe => BrowserError::action_uncertain(),
         _ => BrowserError::autofill_unavailable(),
     }
+}
+
+/// Control returns to the agent with a new epoch and no live element IDs.
+fn return_to_agent(live: &mut LiveSession) {
+    live.controller = Controller::Agent;
+    live.epoch += 1;
+    live.snapshot = None;
 }
 
 fn lease_target(lease_id: &str, sandbox_id: &str) -> Result<LeaseTarget, BrowserError> {
