@@ -69,6 +69,8 @@ cargo test -p tahiti-threat-harness --all-targets
 cargo run --quiet -p tahiti-threat-harness --bin threat-harness -- security/probes.json
 cargo test -p tahiti-driver-k8s-spike --all-targets
 (cd protocol/go && go generate ./... && go test ./...)
+./tests/petalflow_lifecycle_contract.sh
+(cd integrations/petalflow && go vet ./... && go test -race ./...)
 ```
 
 Bootstrap conventions are recorded in
@@ -81,6 +83,9 @@ The public protocol and its format decision are documented in
 The Go and Rust protocol clients and their shared golden exchanges are
 recorded in
 [`docs/adr/038-protocol-clients.md`](docs/adr/038-protocol-clients.md).
+PetalFlow sandbox lifecycle nodes, the run guard, and protocol 1.5's
+`releaseSandbox` are recorded in
+[`docs/adr/039-petalflow-lifecycle-nodes.md`](docs/adr/039-petalflow-lifecycle-nodes.md).
 Workload authentication and immutable authorization context decisions are in
 [`docs/adr/002-workload-authentication.md`](docs/adr/002-workload-authentication.md)
 and [`docs/adr/003-authorization-context.md`](docs/adr/003-authorization-context.md).

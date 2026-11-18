@@ -33,8 +33,9 @@ use crate::{
 };
 
 /// Published `operationId`s and the client method that implements each.
-pub const OPERATIONS: [(&str, &str); 7] = [
+pub const OPERATIONS: [(&str, &str); 8] = [
     ("createSandbox", "create_sandbox"),
+    ("releaseSandbox", "release_sandbox"),
     ("execSandbox", "exec"),
     ("readFile", "read_file"),
     ("listFiles", "list_files"),
@@ -163,6 +164,27 @@ impl Client {
         spec: &SandboxSpec,
     ) -> Result<SandboxStatus, ClientError> {
         let mut request = self.json_request("/v1/sandboxes", spec)?;
+        let key = HeaderValue::from_str(&key.0).map_err(|_error| ClientError::invalid_request())?;
+        request.headers_mut().insert(IDEMPOTENCY_HEADER, key);
+        self.call(request).await
+    }
+
+    /// `releaseSandbox`: releases the claim made by
+    /// [`Client::create_sandbox`] with the same `key`. Release is idempotent:
+    /// a claim that is already released, has expired, or never existed
+    /// reports `stopped`.
+    ///
+    /// # Errors
+    ///
+    /// Any [`ClientErrorKind`]; `InvalidRequest` means nothing was sent.
+    pub async fn release_sandbox(
+        &self,
+        key: &IdempotencyKey,
+        sandbox_id: &str,
+    ) -> Result<SandboxStatus, ClientError> {
+        validate_identifier(sandbox_id).map_err(|_error| ClientError::invalid_request())?;
+        let path = format!("/v1/sandboxes/{sandbox_id}/release");
+        let mut request = self.request(Method::POST, &path, Bytes::new())?;
         let key = HeaderValue::from_str(&key.0).map_err(|_error| ClientError::invalid_request())?;
         request.headers_mut().insert(IDEMPOTENCY_HEADER, key);
         self.call(request).await

@@ -33,6 +33,14 @@ async fn call(client: &Client, operation: &str, input: &Value) -> Result<Value, 
                 .await
                 .map(|value| json(&value))
         }
+        "release_sandbox" => {
+            let key = IdempotencyKey::new(input["idempotency_key"].as_str().expect("key"))?;
+            let sandbox_id = input["sandbox_id"].as_str().expect("sandbox id");
+            client
+                .release_sandbox(&key, sandbox_id)
+                .await
+                .map(|value| json(&value))
+        }
         "exec" => {
             let exec: ExecRequest = typed(request)?;
             client.exec(&exec).await.map(|()| Value::Null)

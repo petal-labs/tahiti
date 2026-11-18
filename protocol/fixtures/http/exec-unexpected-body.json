@@ -23,7 +23,7 @@
     "method": "POST",
     "path": "/v1/exec",
     "headers": {
-      "tahiti-protocol-version": "1.4",
+      "tahiti-protocol-version": "1.5",
       "content-type": "application/json"
     },
     "json": {
@@ -46,7 +46,7 @@
   "response": {
     "status": 202,
     "headers": {
-      "tahiti-protocol-version": "1.4",
+      "tahiti-protocol-version": "1.5",
       "content-type": "application/json"
     },
     "text": "{\"stream\": \"secret-token-value\"}"

@@ -318,7 +318,16 @@ type CreateSandboxParams struct {
 	// TahitiProtocolVersion Requested major and minor protocol version.
 	TahitiProtocolVersion RequestedProtocolVersion `json:"Tahiti-Protocol-Version"`
 
-	// IdempotencyKey Workspace-scoped key for durable acquisition deduplication.
+	// IdempotencyKey Workspace-scoped key for durable acquisition deduplication; release names the acquisition by the same key.
+	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
+}
+
+// ReleaseSandboxParams defines parameters for ReleaseSandbox.
+type ReleaseSandboxParams struct {
+	// TahitiProtocolVersion Requested major and minor protocol version.
+	TahitiProtocolVersion RequestedProtocolVersion `json:"Tahiti-Protocol-Version"`
+
+	// IdempotencyKey Workspace-scoped key for durable acquisition deduplication; release names the acquisition by the same key.
 	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
 }
 

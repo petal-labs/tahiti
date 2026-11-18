@@ -34,7 +34,7 @@ import (
 // The protocol version this client requests.
 const (
 	ProtocolMajor = 1
-	ProtocolMinor = 4
+	ProtocolMinor = 5
 )
 
 // DefaultTimeout bounds one call, from connect to the last response byte.
@@ -44,6 +44,7 @@ const DefaultTimeout = 30 * time.Second
 // implements it.
 var Operations = map[string]string{
 	"createSandbox":   "CreateSandbox",
+	"releaseSandbox":  "ReleaseSandbox",
 	"execSandbox":     "Exec",
 	"readFile":        "ReadFile",
 	"listFiles":       "ListFiles",
@@ -124,6 +125,20 @@ func (c *Client) CreateSandbox(ctx context.Context, idempotencyKey string, spec 
 	params := &api.CreateSandboxParams{TahitiProtocolVersion: versionHeader, IdempotencyKey: idempotencyKey}
 	return status, decodeJSON(ctx, &status, validSandboxStatus, func() (*http.Response, error) {
 		return c.api.CreateSandboxWithBody(ctx, params, "application/json", bytes.NewReader(body))
+	})
+}
+
+// ReleaseSandbox releases the claim made by CreateSandbox with the same
+// idempotencyKey (releaseSandbox). Release is idempotent: a claim that is
+// already released, has expired, or never existed reports stopped.
+func (c *Client) ReleaseSandbox(ctx context.Context, idempotencyKey, sandboxID string) (SandboxStatus, error) {
+	var status SandboxStatus
+	if !validIdempotencyKey(idempotencyKey) || !validIdentifier(sandboxID) {
+		return status, invalidRequest()
+	}
+	params := &api.ReleaseSandboxParams{TahitiProtocolVersion: versionHeader, IdempotencyKey: idempotencyKey}
+	return status, decodeJSON(ctx, &status, validSandboxStatus, func() (*http.Response, error) {
+		return c.api.ReleaseSandbox(ctx, sandboxID, params)
 	})
 }
 

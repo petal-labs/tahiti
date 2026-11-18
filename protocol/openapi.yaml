@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: Tahiti Sandbox Protocol
-  version: 1.4.0
+  version: 1.5.0
   description: |
     Versioned control-plane models for Tahiti sandboxes. Tenant identity is
     derived from authenticated transport context and is never accepted in a
@@ -39,6 +39,40 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "413":
           $ref: "#/components/responses/MessageTooLarge"
+        "426":
+          $ref: "#/components/responses/IncompatibleVersion"
+  /v1/sandboxes/{sandbox_id}/release:
+    post:
+      operationId: releaseSandbox
+      description: |
+        Releases the claim made by the createSandbox call with the same
+        Idempotency-Key for this sandbox. Release is idempotent: a claim that
+        is already released, has expired, or never existed reports `stopped`,
+        so retries and crash recovery can always release.
+      parameters:
+        - $ref: "#/components/parameters/RequestedProtocolVersion"
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - name: sandbox_id
+          in: path
+          required: true
+          schema:
+            $ref: "#/components/schemas/Identifier"
+      responses:
+        "200":
+          description: Sandbox status after release
+          headers:
+            Tahiti-Protocol-Version:
+              $ref: "#/components/headers/NegotiatedProtocolVersion"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SandboxStatus"
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "426":
           $ref: "#/components/responses/IncompatibleVersion"
   /v1/exec:
@@ -240,7 +274,9 @@ components:
       name: Idempotency-Key
       in: header
       required: true
-      description: Workspace-scoped key for durable acquisition deduplication.
+      description: >-
+        Workspace-scoped key for durable acquisition deduplication; release
+        names the acquisition by the same key.
       schema:
         type: string
         minLength: 1

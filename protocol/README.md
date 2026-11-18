@@ -1,4 +1,4 @@
-# Tahiti protocol 1.4
+# Tahiti protocol 1.5
 
 The public schema is [`openapi.yaml`](openapi.yaml). JSON request bodies are
 limited to 65,536 bytes and use closed object schemas. Tenant identity is never
@@ -25,6 +25,12 @@ most 16 MiB with its declared size and lowercase hex SHA-256; it replaces an
 existing regular file only when `overwrite` is true. On `/v1/files/write` the
 request travels as JSON in the `Tahiti-File-Write` header and the body is the
 raw content (ADR-016).
+
+Version 1.5 adds `releaseSandbox` (`POST /v1/sandboxes/{sandbox_id}/release`).
+It names the claim by the `Idempotency-Key` used to acquire it, has no body,
+and is idempotent: a claim that is already released, has expired, or never
+existed reports `stopped`. PetalFlow's lifecycle guard relies on this to
+release on every terminal path and after a crash (ADR-039).
 
 Clients send `Tahiti-Protocol-Version: <major>.<minor>`. A server accepts the
 current major and selects the lower supported minor. A different major fails
