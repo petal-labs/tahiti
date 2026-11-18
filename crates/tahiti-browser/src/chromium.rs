@@ -1,6 +1,6 @@
 use std::{
     fmt, fs,
-    io::{BufRead, BufReader, PipeReader, PipeWriter, Read, Write},
+    io::{BufRead, BufReader, PipeWriter, Read, Write},
     os::unix::{fs::PermissionsExt, process::CommandExt},
     path::PathBuf,
     process::{Child, Command, Stdio},
@@ -16,13 +16,17 @@ use tahiti_driver::CancellationToken;
 
 use crate::{
     BrowserError, BrowserLauncher, BrowserProcess, BrowserProcessError, LaunchSpec, PageMetadata,
-    model::MAX_TITLE_BYTES,
+    RawAccessibilityTree, model::MAX_TITLE_BYTES, snapshot::valid_document_id,
 };
 
 /// Chromium reads CDP commands from fd 3 and writes replies to fd 4.
 const CDP_COMMAND_FD: i32 = 3;
 const CDP_REPLY_FD: i32 = 4;
-const MAX_CDP_MESSAGE_BYTES: u64 = 1024 * 1024;
+/// Bounds every CDP reply, including accessibility trees of hostile pages.
+const MAX_CDP_MESSAGE_BYTES: u64 = 4 * 1024 * 1024;
+/// CDP traversal depth; deeper than the snapshot limit because ignored
+/// wrapper nodes are hoisted through before depth is counted.
+const MAX_AX_FETCH_DEPTH: u64 = 128;
 const MAX_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_TARGETS: usize = 64;
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -106,6 +110,7 @@ impl BrowserLauncher for ChromiumLauncher {
             messages,
             next_id: 1,
             timeout: self.timeout,
+            page_session: None,
         };
         if reader.is_err() {
             let _ignored = process.terminate();
@@ -121,6 +126,8 @@ struct ChromiumProcess {
     messages: Receiver<Result<Vec<u8>, BrowserProcessError>>,
     next_id: u64,
     timeout: Duration,
+    /// Flattened CDP session attached to the page target.
+    page_session: Option<String>,
 }
 
 impl ChromiumProcess {
@@ -130,10 +137,24 @@ impl ChromiumProcess {
         deadline: Instant,
         cancellation: &CancellationToken,
     ) -> Result<Value, BrowserProcessError> {
+        self.call_with(method, &json!({}), None, deadline, cancellation)
+    }
+
+    fn call_with(
+        &mut self,
+        method: &str,
+        params: &Value,
+        session: Option<&str>,
+        deadline: Instant,
+        cancellation: &CancellationToken,
+    ) -> Result<Value, BrowserProcessError> {
         let id = self.next_id;
         self.next_id += 1;
-        let mut message = serde_json::to_vec(&json!({"id": id, "method": method, "params": {}}))
-            .map_err(|_error| BrowserProcessError)?;
+        let mut request = json!({"id": id, "method": method, "params": params});
+        if let Some(session) = session {
+            request["sessionId"] = json!(session);
+        }
+        let mut message = serde_json::to_vec(&request).map_err(|_error| BrowserProcessError)?;
         message.push(0);
         let commands = self.commands.as_mut().ok_or(BrowserProcessError)?;
         commands
@@ -165,6 +186,60 @@ impl ChromiumProcess {
                 Err(RecvTimeoutError::Disconnected) => return Err(BrowserProcessError),
             }
         }
+    }
+
+    /// Attaches once to the page target; page domains are unavailable on the
+    /// browser endpoint the pipe connects to.
+    fn page_session(
+        &mut self,
+        deadline: Instant,
+        cancellation: &CancellationToken,
+    ) -> Result<String, BrowserProcessError> {
+        if let Some(session) = &self.page_session {
+            return Ok(session.clone());
+        }
+        let result = self.call("Target.getTargets", deadline, cancellation)?;
+        let target_id = result["targetInfos"]
+            .as_array()
+            .filter(|targets| targets.len() <= MAX_TARGETS)
+            .and_then(|targets| targets.iter().find(|target| target["type"] == "page"))
+            .and_then(|page| page["targetId"].as_str())
+            .ok_or(BrowserProcessError)?
+            .to_owned();
+        let attached = self.call_with(
+            "Target.attachToTarget",
+            &json!({"targetId": target_id, "flatten": true}),
+            None,
+            deadline,
+            cancellation,
+        )?;
+        let session = attached["sessionId"]
+            .as_str()
+            .filter(|session| valid_document_id(session))
+            .ok_or(BrowserProcessError)?
+            .to_owned();
+        self.page_session = Some(session.clone());
+        Ok(session)
+    }
+
+    fn loader_id(
+        &mut self,
+        session: &str,
+        deadline: Instant,
+        cancellation: &CancellationToken,
+    ) -> Result<String, BrowserProcessError> {
+        let tree = self.call_with(
+            "Page.getFrameTree",
+            &json!({}),
+            Some(session),
+            deadline,
+            cancellation,
+        )?;
+        tree["frameTree"]["frame"]["loaderId"]
+            .as_str()
+            .filter(|loader| valid_document_id(loader))
+            .map(str::to_owned)
+            .ok_or(BrowserProcessError)
     }
 
     fn kill_group(&mut self) {
@@ -199,6 +274,77 @@ impl BrowserProcess for ChromiumProcess {
                 let url = page["url"].as_str().ok_or(BrowserProcessError)?;
                 let title = bounded_title(page["title"].as_str().unwrap_or_default());
                 return PageMetadata::new(url, title).map_err(|_error| BrowserProcessError);
+            }
+            thread::sleep(POLL_INTERVAL);
+        }
+    }
+
+    fn accessibility_tree(
+        &mut self,
+        cancellation: &CancellationToken,
+    ) -> Result<RawAccessibilityTree, BrowserProcessError> {
+        let deadline = Instant::now() + self.timeout;
+        let session = self.page_session(deadline, cancellation)?;
+        let before = self.loader_id(&session, deadline, cancellation)?;
+        let result = self.call_with(
+            "Accessibility.getFullAXTree",
+            &json!({"depth": MAX_AX_FETCH_DEPTH}),
+            Some(&session),
+            deadline,
+            cancellation,
+        )?;
+        let after = self.loader_id(&session, deadline, cancellation)?;
+        if before != after {
+            return Err(BrowserProcessError);
+        }
+        let nodes = result.get("nodes").cloned().ok_or(BrowserProcessError)?;
+        RawAccessibilityTree::new(after, nodes)
+    }
+
+    fn document_id(
+        &mut self,
+        cancellation: &CancellationToken,
+    ) -> Result<String, BrowserProcessError> {
+        let deadline = Instant::now() + self.timeout;
+        let session = self.page_session(deadline, cancellation)?;
+        self.loader_id(&session, deadline, cancellation)
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    fn load_fixture_document(
+        &mut self,
+        html: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<(), BrowserProcessError> {
+        let deadline = Instant::now() + self.timeout;
+        let session = self.page_session(deadline, cancellation)?;
+        let url = format!("data:text/html;charset=utf-8,{}", percent_encode(html));
+        let navigated = self.call_with(
+            "Page.navigate",
+            &json!({"url": url}),
+            Some(&session),
+            deadline,
+            cancellation,
+        )?;
+        if navigated.get("errorText").is_some() {
+            return Err(BrowserProcessError);
+        }
+        let loader = navigated["loaderId"]
+            .as_str()
+            .ok_or(BrowserProcessError)?
+            .to_owned();
+        loop {
+            let state = self.call_with(
+                "Runtime.evaluate",
+                &json!({"expression": "document.readyState", "returnByValue": true}),
+                Some(&session),
+                deadline,
+                cancellation,
+            )?;
+            if state["result"]["value"] == "complete"
+                && self.loader_id(&session, deadline, cancellation)? == loader
+            {
+                return Ok(());
             }
             thread::sleep(POLL_INTERVAL);
         }
@@ -240,7 +386,9 @@ impl Drop for ChromiumProcess {
     }
 }
 
-fn read_messages(replies: PipeReader, sender: &SyncSender<Result<Vec<u8>, BrowserProcessError>>) {
+/// Splits NUL-delimited CDP messages. An oversized message is discarded and
+/// reported as an error, and reading continues with the next message.
+fn read_messages(replies: impl Read, sender: &SyncSender<Result<Vec<u8>, BrowserProcessError>>) {
     let mut reader = BufReader::new(replies);
     loop {
         let mut message = Vec::new();
@@ -250,8 +398,12 @@ fn read_messages(replies: PipeReader, sender: &SyncSender<Result<Vec<u8>, Browse
         match read {
             Ok(0) | Err(_) => return,
             Ok(_) if message.last() != Some(&0) => {
-                let _ignored = sender.send(Err(BrowserProcessError));
-                return;
+                drop(message);
+                if sender.send(Err(BrowserProcessError)).is_err()
+                    || !matches!(reader.skip_until(0), Ok(skipped) if skipped > 0)
+                {
+                    return;
+                }
             }
             Ok(_) => {
                 message.pop();
@@ -263,6 +415,21 @@ fn read_messages(replies: PipeReader, sender: &SyncSender<Result<Vec<u8>, Browse
     }
 }
 
+#[cfg(feature = "test-fixtures")]
+fn percent_encode(text: &str) -> String {
+    use std::fmt::Write as _;
+
+    let mut encoded = String::with_capacity(text.len() * 3);
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() {
+            encoded.push(char::from(byte));
+        } else {
+            let _infallible = write!(encoded, "%{byte:02X}");
+        }
+    }
+    encoded
+}
+
 fn bounded_title(title: &str) -> &str {
     if title.len() <= MAX_TITLE_BYTES {
         return title;
@@ -272,4 +439,26 @@ fn bounded_title(title: &str) -> &str {
         end -= 1;
     }
     &title[..end]
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use super::{MAX_CDP_MESSAGE_BYTES, read_messages};
+
+    #[test]
+    fn oversized_cdp_message_is_skipped_without_stopping_the_reader() {
+        let oversized = usize::try_from(MAX_CDP_MESSAGE_BYTES).expect("fits") + 10;
+        let mut stream = vec![b'x'; oversized];
+        stream.push(0);
+        stream.extend_from_slice(b"{\"id\":2}\0");
+        let (sender, receiver) = mpsc::sync_channel(4);
+        read_messages(stream.as_slice(), &sender);
+        drop(sender);
+        let messages: Vec<_> = receiver.into_iter().collect();
+        assert_eq!(messages.len(), 2);
+        assert!(messages[0].is_err());
+        assert_eq!(messages[1].as_deref().ok(), Some(&b"{\"id\":2}"[..]));
+    }
 }

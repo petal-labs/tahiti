@@ -14,6 +14,10 @@ pub enum BrowserErrorCode {
     BrowserUnavailable,
     AuditUnavailable,
     ClockUnavailable,
+    LeaseInvalid,
+    LeaseUnavailable,
+    ElementExpired,
+    SnapshotTooLarge,
     Cancelled,
 }
 
@@ -146,6 +150,38 @@ impl BrowserError {
             BrowserErrorCode::ClockUnavailable,
             BrowserRetrySafety::Safe,
             "trusted browser broker time is unavailable",
+        )
+    }
+
+    pub(crate) const fn lease_invalid() -> Self {
+        Self::new(
+            BrowserErrorCode::LeaseInvalid,
+            BrowserRetrySafety::Never,
+            "sandbox lease is not active for this caller",
+        )
+    }
+
+    pub(crate) const fn lease_unavailable() -> Self {
+        Self::new(
+            BrowserErrorCode::LeaseUnavailable,
+            BrowserRetrySafety::Safe,
+            "sandbox lease state is unavailable",
+        )
+    }
+
+    pub(crate) const fn element_expired() -> Self {
+        Self::new(
+            BrowserErrorCode::ElementExpired,
+            BrowserRetrySafety::Never,
+            "browser element reference is expired",
+        )
+    }
+
+    pub(crate) const fn snapshot_too_large() -> Self {
+        Self::new(
+            BrowserErrorCode::SnapshotTooLarge,
+            BrowserRetrySafety::Never,
+            "browser accessibility tree exceeds broker limits",
         )
     }
 

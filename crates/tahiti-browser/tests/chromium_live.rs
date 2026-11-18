@@ -20,7 +20,7 @@ use tahiti_browser::{
     MemoryBrowserAuditSink, MemoryBrowserProfileKeyProvider,
 };
 use tahiti_driver::CancellationToken;
-use tahiti_manager::SystemClock;
+use tahiti_manager::{LeaseManager, MemoryStateStore, SystemClock};
 
 static NEXT_DIRECTORY: AtomicUsize = AtomicUsize::new(0);
 
@@ -90,6 +90,7 @@ fn real_chromium_broker_starts_blank_page_over_pipe_and_retains_private_profile(
         keys,
         SystemClock,
         Arc::new(MemoryBrowserAuditSink::new()),
+        Arc::new(LeaseManager::open(MemoryStateStore::new(), SystemClock).expect("leases")),
         BrowserLimits::default(),
     );
 
@@ -308,4 +309,186 @@ fn chromium_launcher_rejects_untrusted_configuration() {
     assert!(ChromiumLauncher::new(PathBuf::from("/bin/sh"), Duration::from_secs(600)).is_err());
     assert!(LaunchSpec::new(Path::new("relative/profile")).is_err());
     assert!(LaunchSpec::new(Path::new("/tmp/not-a-profile")).is_err());
+}
+
+/// Sign-in fixture rendered by real Chromium. It carries secrets in a
+/// password value, a token-valued text field, a hidden CSRF input, visible
+/// cookie text, an `aria-hidden` subtree, and a reset-link query string.
+#[cfg(feature = "test-fixtures")]
+const SIGN_IN_FIXTURE: &str = r#"<!doctype html>
+<html><head><title>Tahiti fixture</title></head><body>
+<main>
+<h1>Sign in</h1>
+<form aria-label="Login">
+<label>Email <input type="email" value="user@example.test"></label>
+<label>Password <input type="password" value="hunter2-super-secret-value"></label>
+<input type="hidden" name="csrf" value="csrf-9f8e7d6c5b4a39281706f5e4d3c2b1a0">
+<label>API token <input type="text" value="sk-live-4f3c2a1b9e8d7c6b5a4f3e2d1c0b9a8f"></label>
+<button type="button">Sign in</button>
+</form>
+<p>Session cookie: sid=AbCdEf0123456789AbCdEf0123456789</p>
+<div aria-hidden="true">ghp_0123456789abcdefABCDEF0123456789abcd</div>
+<div style="display:none">hidden-csrf-9f8e7d6c5b4a39281706f5e4d3c2b1a0</div>
+<a href="https://example.test/reset?token=resettoken0123456789abcdef0123">Forgot password</a>
+</main>
+</body></html>"#;
+
+#[cfg(feature = "test-fixtures")]
+fn find<'a>(
+    node: &'a tahiti_browser::SnapshotNode,
+    role: &str,
+    name: &str,
+) -> Option<&'a tahiti_browser::SnapshotNode> {
+    if node.role() == role && node.name() == name {
+        return Some(node);
+    }
+    node.children()
+        .iter()
+        .find_map(|child| find(child, role, name))
+}
+
+#[cfg(feature = "test-fixtures")]
+type LiveBroker = BrowserBroker<
+    ChromiumLauncher,
+    LocalBrowserProfileStore,
+    MemoryBrowserProfileKeyProvider,
+    SystemClock,
+>;
+
+/// Real-Chromium broker with one active sandbox lease for the live owner.
+#[cfg(feature = "test-fixtures")]
+fn leased_live_broker(
+    executable: PathBuf,
+    directory: &TestDirectory,
+) -> (
+    LiveBroker,
+    tahiti_auth::AuthorizationContext,
+    tahiti_manager::LeaseTarget,
+) {
+    use tahiti_manager::{LeaseRequest, LeaseTarget};
+
+    let owner = IdentityBinding::new(
+        "spiffe://tahiti.test/workload/browser-snapshot",
+        "tenant-live",
+        "workspace-live",
+        "run-live",
+    )
+    .expect("identity")
+    .bind_verified_credential(u64::MAX / 2)
+    .expect("credential");
+    let keys = MemoryBrowserProfileKeyProvider::try_new([(
+        ("tenant-live", "workspace-live"),
+        BrowserProfileKeyReference::new("keyref_browser_live_0123456789abcdef").expect("key"),
+    )])
+    .expect("keys");
+    let leases =
+        Arc::new(LeaseManager::open(MemoryStateStore::new(), SystemClock).expect("leases"));
+    leases
+        .acquire(
+            &owner,
+            &LeaseRequest::new("lease-live", "sandbox-live", 300_000).expect("lease request"),
+        )
+        .expect("lease");
+    let lease = LeaseTarget::new("lease-live", "sandbox-live").expect("target");
+    let broker = BrowserBroker::new(
+        launcher(executable),
+        LocalBrowserProfileStore::new(&directory.0).expect("store"),
+        keys,
+        SystemClock,
+        Arc::new(MemoryBrowserAuditSink::new()),
+        leases,
+        BrowserLimits::default(),
+    );
+    (broker, owner, lease)
+}
+
+#[cfg(feature = "test-fixtures")]
+#[test]
+fn real_chromium_snapshot_exposes_roles_and_never_renders_secrets() {
+    let Some(executable) = chromium() else {
+        return;
+    };
+    let directory = TestDirectory::new();
+    let (broker, owner, lease) = leased_live_broker(executable, &directory);
+    let (session_id, _page) = broker
+        .start_blank_page(&owner, &CancellationToken::new())
+        .expect("start");
+    broker
+        .load_fixture_document(
+            &owner,
+            &session_id,
+            SIGN_IN_FIXTURE,
+            &CancellationToken::new(),
+        )
+        .expect("load fixture page");
+
+    let snapshot = broker
+        .accessibility_snapshot(&owner, &session_id, &lease, &CancellationToken::new())
+        .expect("real snapshot");
+    let root = snapshot.root();
+    assert_eq!(root.role(), "RootWebArea");
+    assert_eq!(root.name(), "Tahiti fixture");
+    let main = find(root, "main", "").expect("main landmark");
+    assert!(find(main, "heading", "Sign in").is_some());
+    let form = find(main, "form", "Login").expect("form inside main");
+    for field in ["Email", "Password", "API token"] {
+        let textbox = find(form, "textbox", field).expect("labelled textbox");
+        assert!(textbox.has_value());
+        assert!(
+            textbox.children().is_empty(),
+            "field contents never rendered"
+        );
+        assert!(textbox.element_id().is_some());
+    }
+    let button = find(form, "button", "Sign in").expect("button inside form");
+    let button_id = button.element_id().expect("button id").clone();
+    assert!(find(main, "link", "Forgot password").is_some());
+
+    let rendered = serde_json::to_string(&snapshot).expect("serialize");
+    for secret in [
+        "hunter2-super-secret-value",
+        "sk-live-4f3c2a1b9e8d7c6b5a4f3e2d1c0b9a8f",
+        "AbCdEf0123456789AbCdEf0123456789",
+        "ghp_0123456789abcdefABCDEF0123456789abcd",
+        "csrf-9f8e7d6c5b4a39281706f5e4d3c2b1a0",
+        "user@example.test",
+        "resettoken0123456789abcdef0123",
+        "https://",
+        "data:",
+    ] {
+        assert!(!rendered.contains(secret), "real snapshot leaked {secret}");
+    }
+
+    let resolved = broker
+        .resolve_element(
+            &owner,
+            &session_id,
+            &lease,
+            &button_id,
+            &CancellationToken::new(),
+        )
+        .expect("resolve on unchanged page");
+    assert_eq!(resolved.role(), "button");
+
+    broker
+        .load_fixture_document(
+            &owner,
+            &session_id,
+            "<!doctype html><title>Next</title><p>next page</p>",
+            &CancellationToken::new(),
+        )
+        .expect("load second page");
+    let error = broker
+        .resolve_element(
+            &owner,
+            &session_id,
+            &lease,
+            &button_id,
+            &CancellationToken::new(),
+        )
+        .expect_err("element from previous document");
+    assert_eq!(
+        error.code(),
+        tahiti_browser::BrowserErrorCode::ElementExpired
+    );
 }

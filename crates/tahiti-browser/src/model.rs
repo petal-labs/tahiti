@@ -62,6 +62,51 @@ impl fmt::Debug for BrowserSessionId {
     }
 }
 
+/// Short-lived element reference from one snapshot generation.
+///
+/// It is meaningful only inside its session, lease, and page document, and
+/// never encodes DOM or CDP node identifiers.
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct BrowserElementId(String);
+
+impl BrowserElementId {
+    pub(crate) fn derive(fields: &[&str]) -> Self {
+        Self(format!(
+            "bel_{}",
+            digest("tahiti-browser-element-v1", fields)
+        ))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for BrowserElementId {
+    type Error = BrowserError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        if !valid_prefixed_digest(&value, "bel_") {
+            return Err(BrowserError::invalid_request());
+        }
+        Ok(Self(value))
+    }
+}
+
+impl From<BrowserElementId> for String {
+    fn from(value: BrowserElementId) -> Self {
+        value.0
+    }
+}
+
+impl fmt::Debug for BrowserElementId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("BrowserElementId { redacted: true }")
+    }
+}
+
 /// Bounded, non-sensitive description of the active page.
 #[derive(Clone, Eq, PartialEq, Serialize)]
 pub struct PageMetadata {

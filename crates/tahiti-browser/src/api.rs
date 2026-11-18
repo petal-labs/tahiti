@@ -1,8 +1,9 @@
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
+use tahiti_manager::LeaseTarget;
 
-use crate::{BrowserError, BrowserSessionId, PageMetadata};
+use crate::{AccessibilitySnapshot, BrowserError, BrowserSessionId, PageMetadata};
 
 pub const MAX_REQUEST_BYTES: usize = 1_024;
 
@@ -14,8 +15,17 @@ pub const MAX_REQUEST_BYTES: usize = 1_024;
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum BrowserRequest {
     StartBlankPage {},
-    PageMetadata { session_id: BrowserSessionId },
-    StopSession { session_id: BrowserSessionId },
+    PageMetadata {
+        session_id: BrowserSessionId,
+    },
+    StopSession {
+        session_id: BrowserSessionId,
+    },
+    AccessibilitySnapshot {
+        session_id: BrowserSessionId,
+        lease_id: String,
+        sandbox_id: String,
+    },
 }
 
 impl BrowserRequest {
@@ -28,7 +38,18 @@ impl BrowserRequest {
         if bytes.is_empty() || bytes.len() > MAX_REQUEST_BYTES {
             return Err(BrowserError::invalid_request());
         }
-        serde_json::from_slice(bytes).map_err(|_error| BrowserError::invalid_request())
+        let request: Self =
+            serde_json::from_slice(bytes).map_err(|_error| BrowserError::invalid_request())?;
+        if let Self::AccessibilitySnapshot {
+            lease_id,
+            sandbox_id,
+            ..
+        } = &request
+        {
+            LeaseTarget::new(lease_id, sandbox_id)
+                .map_err(|_error| BrowserError::invalid_request())?;
+        }
+        Ok(request)
     }
 }
 
@@ -38,6 +59,7 @@ impl fmt::Debug for BrowserRequest {
             Self::StartBlankPage {} => "start_blank_page",
             Self::PageMetadata { .. } => "page_metadata",
             Self::StopSession { .. } => "stop_session",
+            Self::AccessibilitySnapshot { .. } => "accessibility_snapshot",
         };
         write!(formatter, "BrowserRequest {{ operation: {operation} }}")
     }
@@ -56,6 +78,9 @@ pub enum BrowserResponse {
     SessionStopped {
         session_id: BrowserSessionId,
     },
+    AccessibilitySnapshot {
+        snapshot: AccessibilitySnapshot,
+    },
 }
 
 impl fmt::Debug for BrowserResponse {
@@ -64,6 +89,7 @@ impl fmt::Debug for BrowserResponse {
             Self::SessionStarted { .. } => "session_started",
             Self::PageMetadata { .. } => "page_metadata",
             Self::SessionStopped { .. } => "session_stopped",
+            Self::AccessibilitySnapshot { .. } => "accessibility_snapshot",
         };
         write!(formatter, "BrowserResponse {{ result: {result} }}")
     }

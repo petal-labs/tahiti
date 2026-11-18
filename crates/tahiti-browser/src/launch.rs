@@ -4,13 +4,14 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
+use serde_json::{Value, json};
 use tahiti_driver::CancellationToken;
 
-use crate::{BrowserError, PageMetadata, model::valid_profile_id};
+use crate::{BrowserError, PageMetadata, RawAccessibilityTree, model::valid_profile_id};
 
 /// Fixed, non-inherited search path for Chromium wrapper scripts.
 const BROWSER_PATH: &str = "/usr/bin:/bin";
@@ -131,6 +132,41 @@ pub trait BrowserProcess: Send {
         cancellation: &CancellationToken,
     ) -> Result<PageMetadata, BrowserProcessError>;
 
+    /// Reads the current page's accessibility tree and its document identity.
+    ///
+    /// The tree is untrusted page-derived data; the broker parses and redacts it.
+    ///
+    /// # Errors
+    ///
+    /// Fails on timeout, cancellation, protocol errors, oversized replies, or a
+    /// document change while the tree was being read.
+    fn accessibility_tree(
+        &mut self,
+        cancellation: &CancellationToken,
+    ) -> Result<RawAccessibilityTree, BrowserProcessError>;
+
+    /// Returns an identifier that changes whenever the page's document changes.
+    ///
+    /// # Errors
+    ///
+    /// Fails on timeout, cancellation, protocol errors, or process exit.
+    fn document_id(
+        &mut self,
+        cancellation: &CancellationToken,
+    ) -> Result<String, BrowserProcessError>;
+
+    /// Loads a trusted, broker-supplied fixture document for contract tests.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the document cannot be loaded and settled.
+    #[cfg(feature = "test-fixtures")]
+    fn load_fixture_document(
+        &mut self,
+        html: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<(), BrowserProcessError>;
+
     /// Stops the process and every child it started.
     ///
     /// # Errors
@@ -163,8 +199,15 @@ enum FakeMode {
     Page(String, String),
 }
 
+struct FakePage {
+    document_id: String,
+    tree: Value,
+}
+
 struct FakeState {
     mode: Mutex<FakeMode>,
+    page: Mutex<FakePage>,
+    snapshot_failing: AtomicBool,
     specs: Mutex<Vec<LaunchSpec>>,
     launches: AtomicUsize,
     live: Arc<AtomicUsize>,
@@ -182,6 +225,17 @@ impl FakeBrowserLauncher {
         Self {
             state: Arc::new(FakeState {
                 mode: Mutex::new(FakeMode::Healthy),
+                page: Mutex::new(FakePage {
+                    document_id: "doc-initial".to_owned(),
+                    tree: json!([{
+                        "nodeId": "1",
+                        "role": {"type": "role", "value": "RootWebArea"},
+                        "name": {"type": "computedString", "value": ""},
+                        "childIds": [],
+                        "backendDOMNodeId": 1,
+                    }]),
+                }),
+                snapshot_failing: AtomicBool::new(false),
                 specs: Mutex::new(Vec::new()),
                 launches: AtomicUsize::new(0),
                 live: Arc::new(AtomicUsize::new(0)),
@@ -202,8 +256,28 @@ impl FakeBrowserLauncher {
         self.set_mode(FakeMode::Page(url.to_owned(), title.to_owned()));
     }
 
+    /// Makes accessibility reads fail for every live and future process.
+    pub fn fail_snapshots(&self) {
+        self.state.snapshot_failing.store(true, Ordering::Release);
+    }
+
+    /// Replaces the CDP-shaped node list every process reports.
+    pub fn set_accessibility_tree(&self, tree: Value) {
+        if let Ok(mut page) = self.state.page.lock() {
+            page.tree = tree;
+        }
+    }
+
+    /// Simulates a navigation: every process reports a new document identity.
+    pub fn change_document(&self, document_id: &str) {
+        if let Ok(mut page) = self.state.page.lock() {
+            document_id.clone_into(&mut page.document_id);
+        }
+    }
+
     pub fn recover(&self) {
         self.set_mode(FakeMode::Healthy);
+        self.state.snapshot_failing.store(false, Ordering::Release);
     }
 
     #[must_use]
@@ -271,6 +345,7 @@ impl BrowserLauncher for FakeBrowserLauncher {
         self.state.live.fetch_add(1, Ordering::AcqRel);
         Ok(Box::new(FakeBrowserProcess {
             mode,
+            state: self.state.clone(),
             live: Some(self.state.live.clone()),
         }))
     }
@@ -278,7 +353,17 @@ impl BrowserLauncher for FakeBrowserLauncher {
 
 struct FakeBrowserProcess {
     mode: FakeMode,
+    state: Arc<FakeState>,
     live: Option<Arc<AtomicUsize>>,
+}
+
+impl FakeBrowserProcess {
+    fn available(&self, cancellation: &CancellationToken) -> Result<(), BrowserProcessError> {
+        if cancellation.is_cancelled() || self.live.is_none() {
+            return Err(BrowserProcessError);
+        }
+        Ok(())
+    }
 }
 
 impl BrowserProcess for FakeBrowserProcess {
@@ -298,6 +383,50 @@ impl BrowserProcess for FakeBrowserProcess {
                 PageMetadata::new(url.clone(), title.clone()).map_err(|_error| BrowserProcessError)
             }
         }
+    }
+
+    fn accessibility_tree(
+        &mut self,
+        cancellation: &CancellationToken,
+    ) -> Result<RawAccessibilityTree, BrowserProcessError> {
+        self.available(cancellation)?;
+        if self.state.snapshot_failing.load(Ordering::Acquire) {
+            return Err(BrowserProcessError);
+        }
+        let page = self
+            .state
+            .page
+            .lock()
+            .map_err(|_error| BrowserProcessError)?;
+        RawAccessibilityTree::new(page.document_id.clone(), page.tree.clone())
+    }
+
+    fn document_id(
+        &mut self,
+        cancellation: &CancellationToken,
+    ) -> Result<String, BrowserProcessError> {
+        self.available(cancellation)?;
+        self.state
+            .page
+            .lock()
+            .map(|page| page.document_id.clone())
+            .map_err(|_error| BrowserProcessError)
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    fn load_fixture_document(
+        &mut self,
+        _html: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<(), BrowserProcessError> {
+        self.available(cancellation)?;
+        let mut page = self
+            .state
+            .page
+            .lock()
+            .map_err(|_error| BrowserProcessError)?;
+        page.document_id.push_str("-fixture");
+        Ok(())
     }
 
     fn terminate(&mut self) -> Result<(), BrowserProcessError> {

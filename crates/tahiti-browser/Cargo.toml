@@ -16,6 +16,11 @@ sha2 = "0.10.9"
 tahiti-auth = { version = "0.1.0", path = "../tahiti-auth" }
 tahiti-driver = { version = "0.1.0", path = "../tahiti-driver" }
 tahiti-manager = { version = "0.1.0", path = "../tahiti-manager" }
+tahiti-protocol = { version = "0.1.0", path = "../tahiti-protocol" }
+
+[features]
+# Trusted, non-guest fixture page loading for live browser contract tests.
+test-fixtures = []
 
 [lints]
 workspace = true
