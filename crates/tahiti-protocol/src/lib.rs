@@ -14,5 +14,5 @@ pub use model::{
     FileWriteResult, Lease, MAX_LIST_ENTRIES, MAX_READ_BYTES, MAX_WRITE_BYTES, SandboxSpec,
     SandboxState, SandboxStatus,
 };
-pub use validation::Validate;
+pub use validation::{Validate, validate_identifier};
 pub use version::{PROTOCOL_MAJOR, PROTOCOL_MINOR, ProtocolVersion, negotiate};

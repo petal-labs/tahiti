@@ -1,0 +1,61 @@
+{
+  "description": "Creates a directory.",
+  "operation": "create_directory",
+  "input": {
+    "request": {
+      "version": {
+        "major": 1,
+        "minor": 0
+      },
+      "sandbox_id": "sbx_01",
+      "path": "src/nested",
+      "parents": true,
+      "scopes": [
+        "fs.write"
+      ]
+    }
+  },
+  "request": {
+    "method": "POST",
+    "path": "/v1/files/mkdir",
+    "headers": {
+      "tahiti-protocol-version": "1.4",
+      "content-type": "application/json"
+    },
+    "json": {
+      "version": {
+        "major": 1,
+        "minor": 0
+      },
+      "sandbox_id": "sbx_01",
+      "path": "src/nested",
+      "parents": true,
+      "scopes": [
+        "fs.write"
+      ]
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "tahiti-protocol-version": "1.4",
+      "content-type": "application/json"
+    },
+    "json": {
+      "version": {
+        "major": 1,
+        "minor": 0
+      },
+      "created": true
+    }
+  },
+  "expect": {
+    "result": {
+      "version": {
+        "major": 1,
+        "minor": 0
+      },
+      "created": true
+    }
+  }
+}

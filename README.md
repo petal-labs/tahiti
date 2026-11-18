@@ -53,6 +53,7 @@ TAHITI_CHROMIUM=<absolute chromium binary> ./scripts/verify-phase6-gate.sh
 ./scripts/test-security-gates.sh unsafe
 ./scripts/test-security-gates.sh dependency
 cargo test -p tahiti-protocol --test protocol_contract
+cargo test -p tahiti-client --test conformance
 cargo test -p tahiti-auth --all-targets
 cargo test -p tahiti-driver --all-targets
 cargo test -p tahiti-manager --all-targets
@@ -77,6 +78,9 @@ Supply-chain and cache policy is recorded in
 The public protocol and its format decision are documented in
 [`protocol/README.md`](protocol/README.md) and
 [`docs/adr/009-control-protocol.md`](docs/adr/009-control-protocol.md).
+The Go and Rust protocol clients and their shared golden exchanges are
+recorded in
+[`docs/adr/038-protocol-clients.md`](docs/adr/038-protocol-clients.md).
 Workload authentication and immutable authorization context decisions are in
 [`docs/adr/002-workload-authentication.md`](docs/adr/002-workload-authentication.md)
 and [`docs/adr/003-authorization-context.md`](docs/adr/003-authorization-context.md).

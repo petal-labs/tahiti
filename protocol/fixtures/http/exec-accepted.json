@@ -1,0 +1,55 @@
+{
+  "description": "Execution is unary: 202 with no body and no stream.",
+  "operation": "exec",
+  "input": {
+    "request": {
+      "version": {
+        "major": 1,
+        "minor": 0
+      },
+      "sandbox_id": "sbx_01",
+      "argv": [
+        "echo",
+        "hello"
+      ],
+      "cwd": "src",
+      "timeout_ms": 5000,
+      "scopes": [
+        "fs.read"
+      ]
+    }
+  },
+  "request": {
+    "method": "POST",
+    "path": "/v1/exec",
+    "headers": {
+      "tahiti-protocol-version": "1.4",
+      "content-type": "application/json"
+    },
+    "json": {
+      "version": {
+        "major": 1,
+        "minor": 0
+      },
+      "sandbox_id": "sbx_01",
+      "argv": [
+        "echo",
+        "hello"
+      ],
+      "cwd": "src",
+      "timeout_ms": 5000,
+      "scopes": [
+        "fs.read"
+      ]
+    }
+  },
+  "response": {
+    "status": 202,
+    "headers": {
+      "tahiti-protocol-version": "1.4"
+    }
+  },
+  "expect": {
+    "result": null
+  }
+}

@@ -193,17 +193,19 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
       - name: Run Rust protocol contract
         run: cargo test -p tahiti-protocol --test protocol_contract
+      - name: Run Rust client conformance
+        run: cargo test -p tahiti-client --test conformance
       - name: Download locked Go modules
         working-directory: protocol/go
         run: |
           go mod download
           go mod verify
-      - name: Regenerate Go protocol models
+      - name: Regenerate Go protocol models and client
         working-directory: protocol/go
         run: go generate ./...
-      - name: Reject generated model drift
-        run: git diff --exit-code -- protocol/go/model.gen.go
-      - name: Run Go fixture tests
+      - name: Reject generated model and client drift
+        run: git diff --exit-code -- protocol/go/model.gen.go protocol/go/client/internal/api/api.gen.go
+      - name: Run Go fixture and client conformance tests
         working-directory: protocol/go
         run: go test ./...
 

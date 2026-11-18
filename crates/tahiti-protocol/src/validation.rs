@@ -11,7 +11,13 @@ pub trait Validate {
     fn validate(&self) -> Result<(), ProtocolError>;
 }
 
-pub(crate) fn validate_identifier(value: &str) -> Result<(), ProtocolError> {
+/// Accepts a protocol identifier: 1 to 64 lowercase letters, digits, `_`,
+/// or `-`.
+///
+/// # Errors
+///
+/// Returns an invalid-request error for any other value.
+pub fn validate_identifier(value: &str) -> Result<(), ProtocolError> {
     let valid_length = !value.is_empty() && value.len() <= 64;
     let valid_chars = value
         .bytes()
