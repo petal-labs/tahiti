@@ -1544,6 +1544,17 @@ name = "tahiti"
 version = "0.1.0"
 
 [[package]]
+name = "tahiti-artifacts"
+version = "0.1.0"
+dependencies = [
+ "rustix",
+ "sha2",
+ "tahiti-auth",
+ "tahiti-driver",
+ "tahiti-manager",
+]
+
+[[package]]
 name = "tahiti-auth"
 version = "0.1.0"
 dependencies = [

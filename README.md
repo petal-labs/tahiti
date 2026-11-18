@@ -125,3 +125,6 @@ semantics are recorded in
 Strict, authenticated disk-only snapshot manifests and secret-free restore
 semantics are recorded in
 [`docs/adr/030-secret-free-disk-snapshot-manifests.md`](docs/adr/030-secret-free-disk-snapshot-manifests.md).
+Descriptor-relative quarantine, exact-byte malware scanning, and immutable
+checksum-addressed artifact publication are recorded in
+[`docs/adr/031-quarantined-immutable-artifact-publication.md`](docs/adr/031-quarantined-immutable-artifact-publication.md).
