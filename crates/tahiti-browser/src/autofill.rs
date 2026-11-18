@@ -52,12 +52,17 @@ impl AutofillField {
         }
     }
 
+    /// The `<input type>` values that may receive this field.
+    pub(crate) const fn input_types(self) -> &'static [&'static str] {
+        match self {
+            Self::Password => &["password"],
+            Self::Username => &["text", "email", "tel"],
+        }
+    }
+
     /// Whether an `<input>` of `input_type` may receive this field.
     pub(crate) fn accepts(self, input_type: &str) -> bool {
-        match self {
-            Self::Password => input_type == "password",
-            Self::Username => matches!(input_type, "text" | "email" | "tel"),
-        }
+        self.input_types().contains(&input_type)
     }
 }
 

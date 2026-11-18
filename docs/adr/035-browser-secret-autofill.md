@@ -77,10 +77,24 @@ pipeline unchanged:
   printable characters fit the bounded token charset without changing Phase 4.
   The connector decodes only the requested half, into zeroizing memory, inside
   its callback.
-- **Typing.** The value crosses only the broker's private CDP pipe: the
-  connector focuses the element, selects its contents with a fixed function,
-  and calls `Input.insertText`. It is never placed in an argument,
-  environment, log, error, audit record, or response.
+- **Setting the value.** The value is never typed into "the focused
+  element". The connector resolves the node in a fresh isolated world on the
+  main frame (`Page.createIsolatedWorld`), where page script cannot patch
+  prototypes or the native setter. In one `Runtime.callFunctionOn` on that
+  verified object it:
+  - checks that it is a connected `<input>` of an allowed type, enabled and
+    writable, in the main frame (`window.top === window`);
+  - sets the value through the native `value` setter;
+  - dispatches `input` and `change`.
+
+  The secret is a call argument and crosses only the broker's private CDP
+  pipe. It is never placed in a process argument, environment, log, error,
+  audit record, or response.
+
+  An earlier version focused the element and used `Input.insertText`. A
+  security review flagged it, and a live regression test confirmed the
+  attack: a page whose password field moved focus into a cross-origin iframe
+  on `focus` received the secret in that frame.
 - **Snapshots.** They show the field as `has_value` with no children
   (ADR-033).
 - **Profile persistence.** Before every launch the broker enforces profile
@@ -137,7 +151,10 @@ credential broker or approval ledger when it decided.
     any response, snapshot, or browser, broker, approval, or egress audit;
   - finds the password in no profile file, and the username not in
     `Login Data`;
-  - on Linux, finds the secret in no process's `cmdline` or `environ`.
+  - on Linux, finds the secret in no process's `cmdline` or `environ`;
+  - on a page whose password field moves focus into a cross-origin iframe,
+    fills the approved main-frame field, while the iframe, which reports
+    every keystroke, receives nothing.
 
 ## Consequences
 

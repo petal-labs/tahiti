@@ -217,3 +217,40 @@ mod linux {
 mod linux {
     pub(super) fn assert_no_process_carries(_secrets: &[Vec<u8>]) {}
 }
+
+#[test]
+fn real_chromium_never_types_a_secret_where_focus_was_moved() {
+    let Some(executable) = chromium() else {
+        return;
+    };
+    let runtime = Runtime::new().expect("runtime");
+    let site = runtime.block_on(Site::start());
+    let mut roots = RootCertStore::empty();
+    roots.add(site.root.clone()).expect("root");
+    let live = Live::start(
+        &runtime,
+        executable,
+        local_site_policy(),
+        ProxyOptions::new(Arc::new(LocalConnector(site.address)), roots),
+    );
+    live.navigate("https://forms.example.com/login-steal")
+        .expect("open focus-stealing login page");
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    live.approve(PASSWORD_GRANT, AutofillField::Password);
+    let password = live.element("textbox", "Password");
+    live.autofill(&password, "password", PASSWORD_GRANT)
+        .expect("fill password");
+    std::thread::sleep(std::time::Duration::from_millis(1_000));
+    let filled = live.snapshot();
+    assert!(
+        find(filled.root(), "textbox", "Password")
+            .is_some_and(tahiti_browser::SnapshotNode::has_value),
+        "the approved main-frame field received the secret"
+    );
+    for (host, _method, path, _body) in site.hits() {
+        assert!(
+            !(host == "other.example.com" && path == "/leak"),
+            "the secret was typed into a cross-origin frame"
+        );
+    }
+}
