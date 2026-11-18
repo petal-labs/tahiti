@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/petal-labs/petalflow/core"
@@ -79,6 +80,7 @@ func (g Guard) Run(ctx context.Context, rt runtime.Runtime, gr graph.Graph, env 
 		}
 		opts.RunID = id
 	}
+	correlate(&opts)
 	return g.guard(ctx, gr, opts.RunID, opts.EventHandler, func() (*core.Envelope, error) {
 		return rt.Run(ctx, gr, env, opts)
 	})
@@ -86,6 +88,8 @@ func (g Guard) Run(ctx context.Context, rt runtime.Runtime, gr graph.Graph, env 
 
 // Resume continues a durable run and then releases its claims.
 func (g Guard) Resume(ctx context.Context, rt runtime.Runtime, gr graph.Graph, runID string, opts runtime.RunOptions) (*core.Envelope, error) {
+	opts.RunID = runID
+	correlate(&opts)
 	return g.guard(ctx, gr, runID, opts.EventHandler, func() (*core.Envelope, error) {
 		return rt.Resume(ctx, gr, runID, opts)
 	})
@@ -183,6 +187,24 @@ func retryable(err error) bool {
 		return failure.Status >= 500
 	}
 	return false
+}
+
+// correlate stamps the run ID on Tahiti events emitted without one, such as
+// the computer tool's audit events: PetalFlow tools do not see their run.
+// It wraps, rather than replaces, any decorator the caller set.
+func correlate(opts *runtime.RunOptions) {
+	runID, previous := opts.RunID, opts.EventEmitterDecorator
+	opts.EventEmitterDecorator = func(next runtime.EventEmitter) runtime.EventEmitter {
+		if previous != nil {
+			next = previous(next)
+		}
+		return func(event runtime.Event) {
+			if event.RunID == "" && strings.HasPrefix(string(event.Kind), "tahiti.") {
+				event.RunID = runID
+			}
+			next(event)
+		}
+	}
 }
 
 func notify(events runtime.EventHandler, event runtime.Event) {

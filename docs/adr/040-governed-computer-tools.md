@@ -1,0 +1,157 @@
+# ADR-040: Governed PetalFlow exec and file tools
+
+- Status: Accepted
+- Date: 2026-11-18
+
+## Context
+
+PetalFlow agents need to run commands and use files in their Tahiti
+sandbox. Model output is untrusted, so it must never be able to:
+- choose an arbitrary program, a shell, a sandbox, a scope, or a tenant;
+- escape the workspace;
+- reuse an approval.
+
+PetalFlow already governs tools with manifests, tool policy, and approval
+grants. Three gaps remain:
+- **Policy is opt-in.** When no policy evaluator is installed, a tool
+  invocation proceeds.
+- **Grants are weak.** A grant names only the tool and an approval ID; it is
+  not bound to arguments or to single use.
+- **Tools don't see their run.** A tool invocation does not receive its run
+  ID.
+
+The Tahiti protocol (ADR-009, version 1.5) and its clients (ADR-038) already
+validate every request, and Tahiti authorizes each one by the client's
+mutual-TLS identity and lease.
+
+## Decision
+
+The package `computer` in `integrations/petalflow` provides one PetalFlow
+native tool, `computer`, with five actions:
+
+| Action | Protocol operation | Scope | Classification |
+| --- | --- | --- | --- |
+| `exec` | `execSandbox` | `process.exec` | `side_effect` |
+| `read_file` | `readFile` | `fs.read` | `readonly` |
+| `list_files` | `listFiles` | `fs.read` | `readonly` |
+| `write_file` | `writeFile` | `fs.write` | `side_effect` |
+| `create_directory` | `createDirectory` | `fs.write` | `side_effect` |
+
+`Tool.Manifest()` is a valid native-transport manifest, and
+`Tool.PetalTools()` gives one `computer.<action>` tool per enabled action for
+LLM and tool nodes. Both paths run the same governed invocation.
+
+### Operator configuration
+
+`ParseConfig` reads the registration config, which only the operator
+controls:
+- `sandbox_id`;
+- `actions`, the enabled actions;
+- `commands`, the allowed programs;
+- `max_timeout_ms`, the exec timeout ceiling (at most 300,000; 60,000 by
+  default).
+
+The keys are closed, so nobody can configure scopes, runtimes, tenants, or
+policy here.
+
+Broad exec is refused when the configuration is parsed:
+- exec needs at least one command;
+- each command is an exact, clean, absolute path with no wildcard and at most
+  127 arguments;
+- shells, `env`, `sudo`, language runtimes, and other interpreters run
+  arbitrary code, so each must be marked `interpreter: true` to be allowed.
+
+Configuration passed with a single invocation is refused, so a registration
+cannot widen what the operator set.
+
+### One invocation, in order
+
+Each step below runs before anything reaches Tahiti:
+1. **Action.** It must be known and enabled.
+2. **Inputs.** Each action has a closed input schema. Any undeclared key is
+   refused, including `tenant_id`, `workspace_id`, `sandbox_id`, `scopes`,
+   `version`, `env`, and `shell`. Paths must be workspace-relative normal
+   components. Exec's `argv[0]` must exactly match an allowed program, within
+   its argument limit. The timeout may not exceed the ceiling.
+3. **Policy.** A PetalFlow policy evaluator must be in the context; without
+   one the tool fails closed with `policy_unavailable`. The evaluator is
+   classification-aware when it supports that, so `side_effect` actions can
+   require approval. `allow` proceeds, and `deny` or an unknown decision
+   refuses.
+4. **Approval.** For `needs_approval`, a grant for the `computer` tool must
+   be present. The approval ledger then records its approval ID, together
+   with the digest of the invocation's arguments, before the call. An
+   approval ID is used once, whatever its arguments; reuse is
+   `approval_replayed`.
+5. **Protocol.** The Tahiti client validates the request again and sends it.
+   Tahiti authorizes it by mutual TLS and lease.
+
+The sandbox comes from configuration, and the scope from the action, never
+from the model. The adapter imports no HTTP or process package; a contract
+check enforces that, so the Tahiti client is its only way out.
+
+### Approval ledger
+
+`MemoryLedger` is bounded. When full, it refuses new approvals rather than
+forgetting old ones, which would allow replay. A deployment that resumes
+runs across workers supplies a durable `ApprovalLedger` backed by its
+approval store.
+
+If an invocation crashes after its grant is consumed, the grant cannot be
+used again, so the action needs a fresh approval. That fails closed.
+
+### Results and limits
+
+- **exec** returns `accepted: true` only. Protocol 1.5's exec is unary and
+  has no output stream, so programs report through workspace files.
+- **read_file** returns at most 32,768 bytes per call: `text` for UTF-8,
+  otherwise `data_base64`, with the offset, size, and end-of-file flag.
+- **list_files** returns at most 1,000 entries.
+- **write_file** sends at most 16 MiB of text. The adapter computes the size
+  and SHA-256 itself.
+- **create_directory** reports whether it created the directory.
+
+### Errors and audit
+
+Errors carry a stable code:
+- `action_disabled`
+- `invalid_input`
+- `command_not_allowed`
+- `policy_unavailable`
+- `policy_denied`
+- `approval_required`
+- `approval_replayed`
+- `approval_unavailable`
+- `tahiti_error`
+
+A `tahiti_error` also carries the client's stable kind, such as
+`server:forbidden`. Policy refusals unwrap to PetalFlow's
+`ErrToolPolicyDenied` and `ErrToolApprovalRequired`.
+
+Every invocation emits one event: `tahiti.computer.denied`, `completed`, or
+`failed`. The event carries:
+- the action and sandbox;
+- the policy decision;
+- the approval ID, when there is one;
+- a SHA-256 digest of the arguments;
+- the error code, for refusals and failures.
+
+Events never carry the arguments or Tahiti's error text. Tools do not see
+their run, so the lifecycle Guard (ADR-039) wraps the run's event emitter
+and stamps the run ID on `tahiti.*` events that lack one. It keeps any
+decorator the caller set.
+
+## Consequences
+
+An agent can run operator-approved programs and use its workspace through
+PetalFlow's governance. A model cannot widen what it may run, where it may
+write, or which sandbox and identity it acts as. Missing policy, a replayed
+approval, and a denied command all stop before Tahiti.
+
+Exec results come back only through files until a later ADR defines
+streaming output.
+
+The command allowlist matches programs, not arguments, so an allowed
+program's own flags must be safe for the operator's purpose. For example,
+`git` with `-c` can run configured commands. Operators should allow narrow
+programs, or wrap them in a fixed script.

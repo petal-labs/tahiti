@@ -109,7 +109,10 @@ Each lifecycle event carries the PetalFlow run ID and node ID:
 
 The nodes emit through the runtime's emitter, so their events pass through
 PetalFlow's sanitizer, event bus, and handlers. The Guard's release events go
-to the run's `EventHandler` with `source: guard`.
+to the run's `EventHandler` with `source: guard`. The Guard also stamps
+the run ID on any `tahiti.*` event emitted without one, such as the
+`computer` tool's audit events (ADR-040), which run where the run ID is not
+visible.
 
 Events carry only the sandbox ID, its state, and, for failures, the client's
 stable error kind. They never carry error text or claim keys.

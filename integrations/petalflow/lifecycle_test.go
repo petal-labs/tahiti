@@ -440,3 +440,34 @@ func TestAReleaseOutsideAGuardFailsClosed(t *testing.T) {
 		t.Fatal("an unchecked release reached Tahiti")
 	}
 }
+
+func TestTheGuardCorrelatesTahitiEventsWithTheRun(t *testing.T) {
+	fake := newFake()
+	g := lifecycleGraph(t, fake, func(ctx context.Context, env *core.Envelope) (*core.Envelope, error) {
+		// A tool invocation sees no run ID, so its audit event has none.
+		emit := runtime.EmitterFromContext(ctx)
+		emit(runtime.NewEvent("tahiti.computer.completed", ""))
+		emit(runtime.NewEvent("other.event", ""))
+		return env, nil
+	})
+	events := &recorder{}
+	opts := options("run-correlated", events)
+	var decorated bool
+	opts.EventEmitterDecorator = func(next runtime.EventEmitter) runtime.EventEmitter {
+		decorated = true
+		return next
+	}
+	if _, err := (Guard{Sandboxes: fake}).Run(context.Background(), runtime.NewRuntime(), g, nil, opts); err != nil {
+		t.Fatal(err)
+	}
+	if !decorated {
+		t.Fatal("the caller's emitter decorator was replaced")
+	}
+	computer := events.kinds("tahiti.computer.")
+	if len(computer) != 1 || computer[0].RunID != "run-correlated" {
+		t.Fatalf("tool audit events: %+v", computer)
+	}
+	if other := events.kinds("other."); len(other) != 1 || other[0].RunID != "" {
+		t.Fatalf("non-Tahiti events must be left alone: %+v", other)
+	}
+}
