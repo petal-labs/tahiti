@@ -58,16 +58,23 @@ Broad exec is refused when the configuration is parsed:
 - exec needs at least one command;
 - each command is an exact, clean, absolute path with no wildcard and at most
   127 arguments;
-- some programs count as broad exec, so each must be marked
-  `interpreter: true` to be allowed:
-  - shells, `env`, `sudo`, and language runtimes run arbitrary code from
-    their arguments;
+- every command declares `interpreter: true` or `false`, meaning whether it
+  can run arbitrary code;
+- with `write_file` or `create_directory` enabled, every command must be
+  `interpreter: true`. Files the agent writes can steer any program through
+  its configuration, scripts, or hooks, so the operator acknowledges that
+  instead of relying on a list of names;
+- without workspace writes, known code runners still cannot be `false`:
+  - shells, `env`, `sudo`, and language runtimes run code from their
+    arguments;
   - build tools such as `cargo`, `make`, `go`, `npm`, and compilers run code
-    from workspace files the agent can write, such as build scripts,
-    Makefiles, and package scripts;
-  - `git` runs commands named in `.git/config` (for example
-    `core.fsmonitor`, which `git status` runs) and in hooks, so it counts
-    only when `write_file` or `create_directory` is enabled.
+    from workspace files, and so does `hg`;
+  - names are matched by family after stripping version suffixes, so
+    `python3.12`, `gcc-13`, and `x86_64-linux-gnu-gcc` count;
+- `git` can be `false` only when its `subcommands` are limited to read-only
+  ones: `status`, `diff`, `log`, `show`, `ls-files`, `rev-parse`, `blame`,
+  and `grep`. Otherwise `git config` could name a command, such as
+  `core.fsmonitor` or a hook, that a later git command runs.
 
 Each command can also restrict its arguments:
 - `subcommands` lists the only values allowed as `argv[1]`, and may not
@@ -208,8 +215,9 @@ streaming output.
 
 An allowed program can still run code the agent controls. For example,
 `cargo build` runs build scripts the agent may have just written with
-`write_file`. That is why such tools need `interpreter: true`. That code
-runs inside the sandbox, which is the isolation boundary. The allowlist, subcommands, and denied options limit which entry
+`write_file`. That is why such tools, and every tool once workspace writes
+are enabled, need `interpreter: true`. That code runs inside the sandbox,
+which is the isolation boundary. The allowlist, subcommands, and denied options limit which entry
 points the model can use, not what code those entry points run.
 
 Operators who need more should do one or more of these:

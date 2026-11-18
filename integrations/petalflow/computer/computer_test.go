@@ -478,11 +478,37 @@ func TestBroadExecConfigurationIsRefused(t *testing.T) {
 			t.Errorf("%s was accepted", name)
 		}
 	}
-	readOnlyGit := operatorConfig()
-	readOnlyGit["actions"] = []any{"exec", "read_file", "list_files"}
-	readOnlyGit["commands"] = []any{map[string]any{"program": "/usr/bin/git", "max_args": 2}}
-	if _, err := ParseConfig(readOnlyGit); err != nil {
-		t.Errorf("git without workspace writes needs no acknowledgement: %v", err)
+	readOnly := func(command map[string]any) map[string]any {
+		config := operatorConfig()
+		config["actions"] = []any{"exec", "read_file", "list_files"}
+		config["commands"] = []any{command}
+		return config
+	}
+	if _, err := ParseConfig(readOnly(map[string]any{
+		"program": "/usr/bin/git", "max_args": 2, "interpreter": false, "subcommands": []any{"status", "diff"},
+	})); err != nil {
+		t.Errorf("read-only git subcommands without workspace writes: %v", err)
+	}
+	if _, err := ParseConfig(readOnly(map[string]any{"program": "/bin/ls", "max_args": 2, "interpreter": false})); err != nil {
+		t.Errorf("a plain program without workspace writes: %v", err)
+	}
+	for name, command := range map[string]map[string]any{
+		"undeclared":           {"program": "/bin/ls"},
+		"versioned python":     {"program": "/usr/bin/python3.12", "interpreter": false},
+		"versioned gcc":        {"program": "/usr/bin/gcc-13", "interpreter": false},
+		"mercurial":            {"program": "/usr/bin/hg", "interpreter": false},
+		"git, any subcommand":  {"program": "/usr/bin/git", "interpreter": false},
+		"git config":           {"program": "/usr/bin/git", "interpreter": false, "subcommands": []any{"status", "config"}},
+		"git submodule update": {"program": "/usr/bin/git", "interpreter": false, "subcommands": []any{"submodule"}},
+	} {
+		if _, err := ParseConfig(readOnly(command)); err == nil {
+			t.Errorf("read-only %s was accepted", name)
+		}
+	}
+	writable := operatorConfig()
+	writable["commands"] = []any{map[string]any{"program": "/bin/ls", "max_args": 2, "interpreter": false}}
+	if _, err := ParseConfig(writable); err == nil {
+		t.Error("with workspace writes, every program must acknowledge it can run written code")
 	}
 	explicit := operatorConfig()
 	explicit["commands"] = []any{map[string]any{"program": "/bin/sh", "max_args": 2, "interpreter": true}}

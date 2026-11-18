@@ -20,14 +20,15 @@ var interpreters = []string{
 	"mksh", "nice", "node", "nodejs", "nohup", "perl", "php", "python", "python2", "python3",
 	"ruby", "script", "setsid", "sh", "su", "sudo", "tcsh", "timeout", "xargs", "zsh",
 	"bazel", "bundle", "cargo", "cc", "clang", "cmake", "composer", "dotnet", "gcc", "gmake",
-	"go", "gradle", "gradlew", "make", "mvn", "ninja", "npm", "npx", "pip", "pip3", "pnpm",
+	"go", "gradle", "gradlew", "hg", "make", "mvn", "ninja", "npm", "npx", "pip", "pnpm",
 	"poetry", "rake", "rustc", "uv", "yarn",
 }
 
-// writeConfigured are programs that run commands named in workspace
-// configuration (git's .git/config, such as core.fsmonitor or hooks), so
-// they are broad exec when the agent can also write the workspace.
-var writeConfigured = []string{"git"}
+// readOnlyGit are git subcommands that neither write git's configuration nor
+// fetch code; git can only be declared interpreter: false when its
+// subcommands are limited to these, because `git config` can name commands
+// (core.fsmonitor, hooks) that later git commands run.
+var readOnlyGit = []string{"blame", "diff", "grep", "log", "ls-files", "rev-parse", "show", "status"}
 
 // builtinDeniedArgs are options that make a common tool run configured or
 // arbitrary programs, or work outside the workspace. They are refused as
@@ -47,7 +48,8 @@ type Command struct {
 	Program string
 	// MaxArgs bounds the arguments after the program, at most 127.
 	MaxArgs int
-	// Interpreter acknowledges that Program runs arbitrary code.
+	// Interpreter declares whether Program can run arbitrary code. Every
+	// command declares it; see ParseConfig for when false is refused.
 	Interpreter bool
 	// Subcommands, when set, lists the only values allowed as argv[1].
 	Subcommands []string
@@ -112,10 +114,14 @@ func ParseConfig(raw map[string]any) (Config, error) {
 	if slices.Contains(config.Actions, "exec") && len(commands) == 0 {
 		return Config{}, errors.New("exec needs at least one allowed command")
 	}
-	writes := config.enabled("write_file") || config.enabled("create_directory")
-	for _, command := range commands {
-		if writes && slices.Contains(writeConfigured, path.Base(command.Program)) && !command.Interpreter {
-			return Config{}, fmt.Errorf("%s runs commands from workspace config the agent can write; allow it with interpreter: true", path.Base(command.Program))
+	// Files the agent writes can steer any program (configuration, scripts,
+	// hooks), so with workspace writes every program is acknowledged as able
+	// to run code, rather than trusting a list of names.
+	if config.enabled("write_file") || config.enabled("create_directory") {
+		for _, command := range commands {
+			if !command.Interpreter {
+				return Config{}, fmt.Errorf("with workspace writes, %s must declare interpreter: true", path.Base(command.Program))
+			}
 		}
 	}
 	config.Commands = commands
@@ -154,10 +160,8 @@ func parseCommands(raw any) ([]Command, error) {
 			}
 			command.MaxArgs = int(count)
 		}
-		if value, present := fields["interpreter"]; present {
-			if command.Interpreter, ok = value.(bool); !ok {
-				return nil, errors.New("interpreter must be a boolean")
-			}
+		if command.Interpreter, ok = fields["interpreter"].(bool); !ok {
+			return nil, errors.New("every command must declare interpreter: true or false")
 		}
 		if command.Subcommands, err = argumentList(fields, "subcommands", true); err != nil {
 			return nil, err
@@ -172,8 +176,8 @@ func parseCommands(raw any) ([]Command, error) {
 			return nil, err
 		}
 		command.DenyArgs = append(command.DenyArgs, builtinDeniedArgs[path.Base(command.Program)]...)
-		if slices.Contains(interpreters, path.Base(command.Program)) && !command.Interpreter {
-			return nil, fmt.Errorf("%s runs arbitrary code; allow it with interpreter: true", path.Base(command.Program))
+		if !command.Interpreter && runsCode(command) {
+			return nil, fmt.Errorf("%s can run arbitrary code; declare interpreter: true", path.Base(command.Program))
 		}
 		commands = append(commands, command)
 	}
@@ -238,4 +242,32 @@ func (c Config) allows(argv []string) bool {
 func (c Command) allowsOption(argument string) bool {
 	name, _, _ := strings.Cut(argument, "=")
 	return slices.Contains(c.Options, argument) || strings.HasPrefix(argument, "--") && slices.Contains(c.Options, name)
+}
+
+// runsCode reports whether a program is known to run code from its
+// arguments or from workspace files, matching the program family so that
+// versioned names (python3.12, gcc-13, x86_64-linux-gnu-gcc) count too.
+func runsCode(command Command) bool {
+	base := strings.ToLower(path.Base(command.Program))
+	families := []string{family(base)}
+	if index := strings.LastIndex(base, "-"); index >= 0 {
+		families = append(families, family(base[index+1:]))
+	}
+	for _, name := range families {
+		if slices.Contains(interpreters, name) {
+			return true
+		}
+		if name == "git" {
+			readOnly := len(command.Subcommands) > 0 && !slices.ContainsFunc(command.Subcommands, func(subcommand string) bool {
+				return !slices.Contains(readOnlyGit, subcommand)
+			})
+			return !readOnly
+		}
+	}
+	return false
+}
+
+// family strips a version suffix: python3.12 is python, gcc-13 is gcc.
+func family(name string) string {
+	return strings.TrimRight(name, "0123456789.-_")
 }
