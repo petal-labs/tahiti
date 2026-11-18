@@ -223,6 +223,8 @@ jobs:
           cache: false
       - name: Check PetalFlow lifecycle contract
         run: ./tests/petalflow_lifecycle_contract.sh
+      - name: Check PetalFlow computer tool contract
+        run: ./tests/petalflow_computer_contract.sh
       - name: Download locked Go modules
         working-directory: integrations/petalflow
         run: |
@@ -231,7 +233,7 @@ jobs:
       - name: Vet lifecycle nodes
         working-directory: integrations/petalflow
         run: go vet ./...
-      - name: Test lifecycle nodes and guard
+      - name: Test lifecycle nodes, guard, and computer tool
         working-directory: integrations/petalflow
         run: go test -race ./...
 
