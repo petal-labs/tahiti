@@ -12,6 +12,8 @@ pub enum VolumeAuditDecision {
     ClaimAuthorized,
     AttachAuthorized,
     DetachAuthorized,
+    SnapshotCreated,
+    RestoreAuthorized,
     Denied,
 }
 
