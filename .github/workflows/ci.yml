@@ -387,6 +387,8 @@ jobs:
         run: cargo test -p tahiti-browser --test browser_autofill
       - name: Test exclusive takeover, expiry, and controller races
         run: cargo test -p tahiti-browser --test browser_takeover
+      - name: Test download quarantine, scanning, limits, and residue
+        run: cargo test -p tahiti-browser --test browser_downloads
       - name: Test real pipe-only Chromium isolation
         env:
           TAHITI_CHROMIUM: /opt/google/chrome/chrome
@@ -410,6 +412,11 @@ jobs:
           TAHITI_CHROMIUM: /opt/google/chrome/chrome
           TAHITI_REQUIRE_CHROMIUM: "1"
         run: cargo test -p tahiti-browser --test takeover_live -- --test-threads=1
+      - name: Test real Chromium download quarantine and publication
+        env:
+          TAHITI_CHROMIUM: /opt/google/chrome/chrome
+          TAHITI_REQUIRE_CHROMIUM: "1"
+        run: cargo test -p tahiti-browser --test downloads_live -- --test-threads=1
 
   guest-channel:
     name: Authenticated guest channel

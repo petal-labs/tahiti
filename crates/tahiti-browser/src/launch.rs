@@ -16,8 +16,8 @@ use tahiti_driver::CancellationToken;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    AutofillField, BrowserError, NavigationUrl, PageMetadata, RawAccessibilityTree,
-    model::valid_profile_id, navigation::NavigationPolicy,
+    AutofillField, BrowserError, DownloadBlock, DownloadEvent, DownloadGate, NavigationUrl,
+    PageMetadata, RawAccessibilityTree, model::valid_profile_id, navigation::NavigationPolicy,
 };
 
 /// Fixed, non-inherited search path for Chromium wrapper scripts.
@@ -309,6 +309,21 @@ pub trait BrowserProcess: Send {
         cancellation: &CancellationToken,
     ) -> Result<ActionReport, BrowserActionError>;
 
+    /// Points downloads at the session's private directory under `gate`, or
+    /// denies them outright with `None`. Must be called before any page loads.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the browser cannot apply the download behavior.
+    fn configure_downloads(
+        &mut self,
+        gate: Option<&DownloadGate>,
+        cancellation: &CancellationToken,
+    ) -> Result<(), BrowserProcessError>;
+
+    /// Returns and clears the download events observed so far.
+    fn take_download_events(&mut self, cancellation: &CancellationToken) -> Vec<DownloadEvent>;
+
     /// Stops the process and every child it started.
     ///
     /// # Errors
@@ -375,6 +390,24 @@ pub enum FakeClickEffect {
     Navigate(String),
     /// Tries to open a new window.
     Popup,
+    /// Starts a download of `bytes` from `url`.
+    Download {
+        guid: String,
+        url: String,
+        bytes: Vec<u8>,
+    },
+    /// Starts a download from `url` that breaks off after `bytes`.
+    InterruptedDownload {
+        guid: String,
+        url: String,
+        bytes: Vec<u8>,
+    },
+    /// Completes a "download" that is a symbolic link to `target`.
+    SymlinkDownload {
+        guid: String,
+        url: String,
+        target: PathBuf,
+    },
 }
 
 #[derive(Default)]
@@ -395,6 +428,7 @@ struct FakeState {
     actions_failing: AtomicBool,
     behavior: Mutex<FakeBehavior>,
     specs: Mutex<Vec<LaunchSpec>>,
+    download_configurations: Mutex<Vec<Option<DownloadGate>>>,
     launches: AtomicUsize,
     live: Arc<AtomicUsize>,
 }
@@ -427,6 +461,7 @@ impl FakeBrowserLauncher {
                 snapshot_failing: AtomicBool::new(false),
                 actions_failing: AtomicBool::new(false),
                 behavior: Mutex::new(FakeBehavior::default()),
+                download_configurations: Mutex::new(Vec::new()),
                 specs: Mutex::new(Vec::new()),
                 launches: AtomicUsize::new(0),
                 live: Arc::new(AtomicUsize::new(0)),
@@ -522,6 +557,15 @@ impl FakeBrowserLauncher {
         self.state.actions_failing.store(true, Ordering::Release);
     }
 
+    /// Every download configuration a fake browser received, in order.
+    #[must_use]
+    pub fn download_configurations(&self) -> Vec<Option<DownloadGate>> {
+        self.state
+            .download_configurations
+            .lock()
+            .map_or_else(|_error| Vec::new(), |configurations| configurations.clone())
+    }
+
     /// Every action the fake browser performed successfully, in order.
     #[must_use]
     pub fn actions(&self) -> Vec<FakeAction> {
@@ -610,6 +654,8 @@ impl BrowserLauncher for FakeBrowserLauncher {
             mode,
             state: self.state.clone(),
             live: Some(self.state.live.clone()),
+            gate: None,
+            download_events: Vec::new(),
         }))
     }
 }
@@ -618,9 +664,67 @@ struct FakeBrowserProcess {
     mode: FakeMode,
     state: Arc<FakeState>,
     live: Option<Arc<AtomicUsize>>,
+    gate: Option<DownloadGate>,
+    download_events: Vec<DownloadEvent>,
 }
 
 impl FakeBrowserProcess {
+    /// Simulates Chromium's download behavior under the configured gate:
+    /// nothing at all when denied, origin refusal before any byte, and a
+    /// partial file left behind for over-size or interrupted transfers.
+    fn simulate_download(&mut self, effect: &FakeClickEffect) {
+        let Some(gate) = self.gate.clone() else {
+            return;
+        };
+        let (guid, url) = match effect {
+            FakeClickEffect::Download { guid, url, .. }
+            | FakeClickEffect::InterruptedDownload { guid, url, .. }
+            | FakeClickEffect::SymlinkDownload { guid, url, .. } => (guid.clone(), url.clone()),
+            FakeClickEffect::Navigate(_) | FakeClickEffect::Popup => return,
+        };
+        let origin = DownloadGate::origin_of(&url);
+        self.download_events.push(DownloadEvent::Started {
+            guid: guid.clone(),
+            origin: origin.clone(),
+        });
+        if !gate.admits(origin.as_deref()) {
+            self.download_events.push(DownloadEvent::Blocked {
+                guid,
+                reason: DownloadBlock::UnapprovedOrigin,
+            });
+            return;
+        }
+        let directory = gate.directory();
+        let partial = directory.join(format!("{guid}.crdownload"));
+        let event = match effect {
+            FakeClickEffect::Download { bytes, .. } if bytes.len() as u64 > gate.max_bytes() => {
+                let cut = usize::try_from(gate.max_bytes() + 1).unwrap_or(bytes.len());
+                let _written = std::fs::write(&partial, &bytes[..cut.min(bytes.len())]);
+                DownloadEvent::Blocked {
+                    guid,
+                    reason: DownloadBlock::TooLarge,
+                }
+            }
+            FakeClickEffect::Download { bytes, .. } => {
+                let _written = std::fs::write(directory.join(&guid), bytes);
+                DownloadEvent::Completed { guid }
+            }
+            FakeClickEffect::InterruptedDownload { bytes, .. } => {
+                let _written = std::fs::write(&partial, bytes);
+                DownloadEvent::Blocked {
+                    guid,
+                    reason: DownloadBlock::Interrupted,
+                }
+            }
+            FakeClickEffect::SymlinkDownload { target, .. } => {
+                let _linked = std::os::unix::fs::symlink(target, directory.join(&guid));
+                DownloadEvent::Completed { guid }
+            }
+            FakeClickEffect::Navigate(_) | FakeClickEffect::Popup => return,
+        };
+        self.download_events.push(event);
+    }
+
     fn available(&self, cancellation: &CancellationToken) -> Result<(), BrowserProcessError> {
         if cancellation.is_cancelled() || self.live.is_none() {
             return Err(BrowserProcessError);
@@ -755,8 +859,10 @@ impl BrowserProcess for FakeBrowserProcess {
         backend_node_id: i64,
         cancellation: &CancellationToken,
     ) -> Result<ActionReport, BrowserActionError> {
-        self.act(cancellation, |page, behavior| {
-            let report = match behavior.clicks.get(&backend_node_id).cloned() {
+        let mut effect = None;
+        let report = self.act(cancellation, |page, behavior| {
+            effect = behavior.clicks.get(&backend_node_id).cloned();
+            let report = match effect.clone() {
                 Some(FakeClickEffect::Navigate(target)) => {
                     let policy = page
                         .policy
@@ -766,11 +872,15 @@ impl BrowserProcess for FakeBrowserProcess {
                     ActionReport::default()
                 }
                 Some(FakeClickEffect::Popup) => ActionReport::new(1),
-                None => ActionReport::default(),
+                _ => ActionReport::default(),
             };
             behavior.actions.push(FakeAction::Click(backend_node_id));
             Ok(report)
-        })
+        })?;
+        if let Some(effect) = effect {
+            self.simulate_download(&effect);
+        }
+        Ok(report)
     }
 
     fn type_text(
@@ -825,6 +935,25 @@ impl BrowserProcess for FakeBrowserProcess {
                 .push(FakeAction::Fill(backend_node_id, digest));
             Ok(ActionReport::default())
         })
+    }
+
+    fn configure_downloads(
+        &mut self,
+        gate: Option<&DownloadGate>,
+        cancellation: &CancellationToken,
+    ) -> Result<(), BrowserProcessError> {
+        self.available(cancellation)?;
+        self.gate = gate.cloned();
+        self.state
+            .download_configurations
+            .lock()
+            .map_err(|_error| BrowserProcessError)?
+            .push(gate.cloned());
+        Ok(())
+    }
+
+    fn take_download_events(&mut self, _cancellation: &CancellationToken) -> Vec<DownloadEvent> {
+        std::mem::take(&mut self.download_events)
     }
 
     #[cfg(feature = "test-fixtures")]

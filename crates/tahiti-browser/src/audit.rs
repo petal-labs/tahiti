@@ -25,6 +25,10 @@ pub enum BrowserAuditDecision {
     ControlRenewed,
     ControlReleased,
     ControlExpired,
+    DownloadStarted,
+    DownloadBlocked,
+    DownloadQuarantined,
+    DownloadPublished,
     Denied,
 }
 
@@ -36,6 +40,8 @@ pub struct BrowserAuditEvent {
     run: String,
     profile_id: String,
     at_unix_ms: u64,
+    download_id: Option<String>,
+    artifact_id: Option<String>,
 }
 
 impl BrowserAuditEvent {
@@ -52,7 +58,28 @@ impl BrowserAuditEvent {
             run: owner.run().to_owned(),
             profile_id: profile_id.to_owned(),
             at_unix_ms,
+            download_id: None,
+            artifact_id: None,
         }
+    }
+
+    /// Correlates the event with a download and, once published, with the
+    /// artifact audit's checksum-addressed `artifact_id`.
+    #[must_use]
+    pub(crate) fn with_download(mut self, download_id: &str, artifact_id: Option<&str>) -> Self {
+        self.download_id = Some(download_id.to_owned());
+        self.artifact_id = artifact_id.map(str::to_owned);
+        self
+    }
+
+    #[must_use]
+    pub fn download_id(&self) -> Option<&str> {
+        self.download_id.as_deref()
+    }
+
+    #[must_use]
+    pub fn artifact_id(&self) -> Option<&str> {
+        self.artifact_id.as_deref()
     }
 
     #[must_use]

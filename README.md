@@ -61,6 +61,7 @@ TAHITI_REQUIRE_CHROMIUM=1 TAHITI_CHROMIUM=<absolute chromium binary> cargo test 
 TAHITI_REQUIRE_CHROMIUM=1 TAHITI_CHROMIUM=<absolute chromium binary> cargo test -p tahiti-browser --test navigation_live
 TAHITI_REQUIRE_CHROMIUM=1 TAHITI_CHROMIUM=<absolute chromium binary> cargo test -p tahiti-browser --test autofill_live
 TAHITI_REQUIRE_CHROMIUM=1 TAHITI_CHROMIUM=<absolute chromium binary> cargo test -p tahiti-browser --test takeover_live
+TAHITI_REQUIRE_CHROMIUM=1 TAHITI_CHROMIUM=<absolute chromium binary> cargo test -p tahiti-browser --test downloads_live
 cargo test -p tahiti-threat-harness --all-targets
 cargo run --quiet -p tahiti-threat-harness --bin threat-harness -- security/probes.json
 cargo test -p tahiti-driver-k8s-spike --all-targets
@@ -156,3 +157,7 @@ credential saving, is recorded in
 Policy-bound, exclusive, expiring user takeover of a browser session, with
 epoch-invalidated element IDs and audited transfers, is recorded in
 [`docs/adr/036-exclusive-browser-takeover.md`](docs/adr/036-exclusive-browser-takeover.md).
+Origin- and size-gated browser downloads into a broker-only quarantine,
+published only as scanned, immutable, checksum-addressed artifacts, are
+recorded in
+[`docs/adr/037-quarantined-browser-downloads.md`](docs/adr/037-quarantined-browser-downloads.md).

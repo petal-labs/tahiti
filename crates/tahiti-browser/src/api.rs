@@ -5,7 +5,7 @@ use tahiti_manager::LeaseTarget;
 
 use crate::{
     AccessibilitySnapshot, AutofillAuthorityRef, AutofillField, BrowserControlId, BrowserElementId,
-    BrowserError, BrowserSessionId, NavigationUrl, PageMetadata, UserAction,
+    BrowserError, BrowserSessionId, DownloadSummary, NavigationUrl, PageMetadata, UserAction,
 };
 
 pub const MAX_REQUEST_BYTES: usize = 8 * 1_024;
@@ -72,6 +72,12 @@ pub enum BrowserRequest {
         credential_id: String,
         grant_id: String,
     },
+    /// Reports the session's downloads and their quarantine state.
+    ListDownloads {
+        session_id: BrowserSessionId,
+        lease_id: String,
+        sandbox_id: String,
+    },
     /// A policy-listed user takes exclusive control of the session.
     TakeControl {
         session_id: BrowserSessionId,
@@ -132,6 +138,11 @@ impl BrowserRequest {
                 sandbox_id,
                 ..
             }
+            | Self::ListDownloads {
+                lease_id,
+                sandbox_id,
+                ..
+            }
             | Self::Click {
                 lease_id,
                 sandbox_id,
@@ -188,6 +199,7 @@ impl fmt::Debug for BrowserRequest {
             Self::TypeText { .. } => "type_text",
             Self::SelectOption { .. } => "select_option",
             Self::Autofill { .. } => "autofill",
+            Self::ListDownloads { .. } => "list_downloads",
             Self::TakeControl { .. } => "take_control",
             Self::RenewControl { .. } => "renew_control",
             Self::ReleaseControl { .. } => "release_control",
@@ -215,6 +227,12 @@ pub enum BrowserResponse {
     },
     ActionCompleted {
         page: PageMetadata,
+        /// Downloads this action started or changed.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        downloads: Vec<DownloadSummary>,
+    },
+    Downloads {
+        downloads: Vec<DownloadSummary>,
     },
     ControlTaken {
         control_id: BrowserControlId,
@@ -235,6 +253,7 @@ impl fmt::Debug for BrowserResponse {
             Self::SessionStopped { .. } => "session_stopped",
             Self::AccessibilitySnapshot { .. } => "accessibility_snapshot",
             Self::ActionCompleted { .. } => "action_completed",
+            Self::Downloads { .. } => "downloads",
             Self::ControlTaken { .. } => "control_taken",
             Self::ControlRenewed { .. } => "control_renewed",
             Self::ControlReleased {} => "control_released",
