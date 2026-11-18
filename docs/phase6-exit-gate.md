@@ -125,23 +125,24 @@ run. It measures the following, from the DG-03 plan in ADR-032:
 Recorded results, with `TAHITI_BENCH_RUNS=10` and the local directory profile
 store:
 
-| Metric | macOS 15 (Apple M1 Pro), Chrome 157 | Linux (Debian bookworm container, non-root), Chromium 156 |
-| --- | --- | --- |
-| `bare_launch` p50 / p95 | 342 / 348 ms | 119 / 123 ms |
-| `cold_start` p50 / p95 | 350 / 370 ms | 130 / 176 ms |
-| `broker_cold_overhead` p50 | 8 ms | 11 ms |
-| `warm_start` p50 / p95 | 350 / 357 ms | 126 / 130 ms |
-| `idle_rss` | 757 MiB | 935 MiB |
-| `idle_pss` | not available | 385 MiB |
-| `profile_growth` | 3.1 MiB after 1, 8.4 MiB after 11 sessions | 2.5 MiB after 1, 2.6 MiB after 11 sessions |
-| `navigate` p50 / p95 | 29 / 41 ms | 36 / 44 ms |
-| `snapshot` p50 / p95 | 5 / 11 ms | 6 / 8 ms |
-| `action` p50 / p95 | 426 / 467 ms | 429 / 468 ms |
-| `login_retention` | 10 of 10 | 10 of 10 |
+| Metric | macOS 15 (Apple M1 Pro), Chrome 157 | Linux (Debian bookworm container, non-root), Chromium 156 | CI (`ubuntu-24.04` runner), Chrome 157 |
+| --- | --- | --- | --- |
+| `bare_launch` p50 / p95 | 342 / 348 ms | 119 / 123 ms | 280 / 681 ms |
+| `cold_start` p50 / p95 | 350 / 370 ms | 130 / 176 ms | 312 / 317 ms |
+| `broker_cold_overhead` p50 | 8 ms | 11 ms | 31 ms |
+| `warm_start` p50 / p95 | 350 / 357 ms | 126 / 130 ms | 266 / 665 ms |
+| `idle_rss` | 757 MiB | 935 MiB | 1185 MiB |
+| `idle_pss` | not available | 385 MiB | 342 MiB |
+| `profile_growth` | 3.1 MiB after 1, 8.4 MiB after 11 sessions | 2.5 MiB after 1, 2.6 MiB after 11 sessions | 2.6 MiB after 1, 2.9 MiB after 11 sessions |
+| `navigate` p50 / p95 | 29 / 41 ms | 36 / 44 ms | 34 / 38 ms |
+| `snapshot` p50 / p95 | 5 / 11 ms | 6 / 8 ms | 6 / 8 ms |
+| `action` p50 / p95 | 426 / 467 ms | 429 / 468 ms | 410 / 411 ms |
+| `login_retention` | 10 of 10 | 10 of 10 | 10 of 10 |
 
 How to read these numbers:
-- **The broker adds little to startup.** It adds about 10 ms to a cold start
-  over bare Chromium; nearly all start time is the browser itself.
+- **The broker adds little to startup.** It adds about 10 to 30 ms to a cold
+  start over bare Chromium; nearly all start time is the browser itself.
+  Shared CI runners show occasional slow launches in the p95.
 - **Action latency is the settle window.** It is dominated by the broker's
   bounded wait for a navigation an action may trigger (ADR-034), not by
   input dispatch.
