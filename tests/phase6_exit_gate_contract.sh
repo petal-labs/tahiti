@@ -65,7 +65,7 @@ for issue in '#37' '#38' '#39' '#40' '#41' '#42'; do
   assert_contains docs/phase6-exit-gate.md "${issue}"
 done
 
-for metric in cold_start bare_launch warm_start snapshot action idle_rss login_retention profile_growth; do
+for metric in cold_start bare_launch warm_start snapshot action idle_rss idle_pss login_retention profile_growth; do
   assert_contains docs/phase6-exit-gate.md "${metric}"
 done
 

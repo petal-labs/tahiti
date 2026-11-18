@@ -116,7 +116,8 @@ run. It measures the following, from the DG-03 plan in ADR-032:
 | `cold_start` | broker `start_blank_page` for a workspace whose profile does not exist yet |
 | `broker_cold_overhead` | `cold_start` p50 minus `bare_launch` p50: profile claim, preference enforcement, egress and popup containment setup |
 | `warm_start` | broker `start_blank_page` on a profile retained from earlier sessions |
-| `idle_rss` | summed RSS of the browser's process group on `about:blank`, after 2 s idle |
+| `idle_rss` | summed RSS of the browser's process group on `about:blank`, after 2 s idle; an upper bound |
+| `idle_pss` | summed proportional set size (`Pss` in `/proc/<pid>/smaps_rollup`) of the same processes; Linux only |
 | `profile_growth` | profile bytes after the first session and after `runs + 1` sessions |
 | `navigate`, `snapshot`, `action` | typed navigation, redacted snapshot, and `type_text` latency on an authenticated session |
 | `login_retention` | sign in once, then stop, start, and check the account page `runs` times |
@@ -131,6 +132,7 @@ store:
 | `broker_cold_overhead` p50 | 8 ms | 11 ms |
 | `warm_start` p50 / p95 | 350 / 357 ms | 126 / 130 ms |
 | `idle_rss` | 757 MiB | 935 MiB |
+| `idle_pss` | not available | 385 MiB |
 | `profile_growth` | 3.1 MiB after 1, 8.4 MiB after 11 sessions | 2.5 MiB after 1, 2.6 MiB after 11 sessions |
 | `navigate` p50 / p95 | 29 / 41 ms | 36 / 44 ms |
 | `snapshot` p50 / p95 | 5 / 11 ms | 6 / 8 ms |
@@ -143,8 +145,11 @@ How to read these numbers:
 - **Action latency is the settle window.** It is dominated by the broker's
   bounded wait for a navigation an action may trigger (ADR-034), not by
   input dispatch.
-- **Memory is an upper bound.** Summed RSS counts pages shared between
-  Chromium processes once per process, so it overstates real memory use.
+- **Proportional memory is the real cost.** Summed RSS counts a page shared
+  between Chromium processes once per process, so it overstates real use.
+  PSS splits each shared page between the processes that map it, so the
+  group's PSS is what one more browser actually costs. Linux must report it;
+  macOS has no `/proc`, so only the RSS upper bound is available there.
 - **Login retention is exact.** It must be 100%; anything less is a
   correctness failure, not a tuning issue.
 
@@ -152,7 +157,8 @@ The test enforces loose ceilings that catch gross regressions:
 - bare, cold, and warm start p95 under 15 s;
 - snapshot p50 under 2 s;
 - action p50 under 5 s;
-- idle RSS under 1.5 GiB;
+- idle memory under 1.5 GiB: PSS on Linux, where the gate fails if PSS
+  cannot be read, and summed RSS elsewhere;
 - a profile under 256 MiB;
 - every restart keeps the login.
 
