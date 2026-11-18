@@ -122,3 +122,6 @@ attachment, and fail-closed audit semantics are recorded in
 Persisted pause state, compute reclamation, and fresh-authorization resume
 semantics are recorded in
 [`docs/adr/029-safe-workspace-pause-resume.md`](docs/adr/029-safe-workspace-pause-resume.md).
+Strict, authenticated disk-only snapshot manifests and secret-free restore
+semantics are recorded in
+[`docs/adr/030-secret-free-disk-snapshot-manifests.md`](docs/adr/030-secret-free-disk-snapshot-manifests.md).

@@ -154,6 +154,28 @@ pub trait WorkspaceVolumeBackend: Send + Sync {
     /// Returns a sanitized storage error.
     fn inspect(&self, volume_id: &str) -> Result<WorkspaceVolumeRecord, VolumeBackendError>;
 
+    /// Computes the durable content checksum only while the volume is detached.
+    ///
+    /// Implementations must compute this from disk state without returning file
+    /// bytes, process memory, browser state, credentials, or other runtime state.
+    ///
+    /// # Errors
+    ///
+    /// Returns a conflict when a writer remains attached.
+    fn snapshot_checksum(&self, volume_id: &str) -> Result<String, VolumeBackendError>;
+
+    /// Atomically verifies detached disk contents and attaches replacement compute.
+    ///
+    /// # Errors
+    ///
+    /// Returns a conflict when the checksum changed or another writer is attached.
+    fn attach_snapshot(
+        &self,
+        volume_id: &str,
+        compute_id: &str,
+        expected_checksum: &str,
+    ) -> Result<(), VolumeBackendError>;
+
     /// Exclusively attaches a volume to one compute identity.
     ///
     /// # Errors
@@ -300,6 +322,7 @@ impl MemoryWorkspaceVolumeBackend {
                     .map_err(|_error| VolumeBackendError::conflict())?;
             }
             "encryption" => volume.record.encrypted_at_rest = false,
+            "payload" => {}
             _ => return Err(VolumeBackendError::conflict()),
         }
         volume.payload = payload.to_vec();
@@ -344,6 +367,47 @@ impl WorkspaceVolumeBackend for MemoryWorkspaceVolumeBackend {
             .get(volume_id)
             .map(|volume| volume.record.clone())
             .ok_or_else(VolumeBackendError::not_found)
+    }
+
+    fn snapshot_checksum(&self, volume_id: &str) -> Result<String, VolumeBackendError> {
+        self.available()?;
+        let state = self
+            .state
+            .lock()
+            .map_err(|_error| VolumeBackendError::unavailable())?;
+        let volume = state
+            .volumes
+            .get(volume_id)
+            .ok_or_else(VolumeBackendError::not_found)?;
+        if volume.attached_compute.is_some() {
+            return Err(VolumeBackendError::conflict());
+        }
+        self.payload_reads.fetch_add(1, Ordering::AcqRel);
+        Ok(format!("{:x}", Sha256::digest(&volume.payload)))
+    }
+
+    fn attach_snapshot(
+        &self,
+        volume_id: &str,
+        compute_id: &str,
+        expected_checksum: &str,
+    ) -> Result<(), VolumeBackendError> {
+        self.available()?;
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_error| VolumeBackendError::unavailable())?;
+        let volume = state
+            .volumes
+            .get_mut(volume_id)
+            .ok_or_else(VolumeBackendError::not_found)?;
+        let checksum = format!("{:x}", Sha256::digest(&volume.payload));
+        if volume.attached_compute.is_some() || checksum != expected_checksum {
+            return Err(VolumeBackendError::conflict());
+        }
+        volume.attached_compute = Some(compute_id.to_owned());
+        self.attach_calls.fetch_add(1, Ordering::AcqRel);
+        Ok(())
     }
 
     fn attach(&self, volume_id: &str, compute_id: &str) -> Result<(), VolumeBackendError> {

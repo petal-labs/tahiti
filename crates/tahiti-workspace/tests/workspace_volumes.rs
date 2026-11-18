@@ -251,6 +251,20 @@ impl WorkspaceVolumeBackend for FailingAttachBackend {
         self.inner.inspect(volume_id)
     }
 
+    fn snapshot_checksum(&self, volume_id: &str) -> Result<String, VolumeBackendError> {
+        self.inner.snapshot_checksum(volume_id)
+    }
+
+    fn attach_snapshot(
+        &self,
+        volume_id: &str,
+        compute_id: &str,
+        expected_checksum: &str,
+    ) -> Result<(), VolumeBackendError> {
+        self.inner
+            .attach_snapshot(volume_id, compute_id, expected_checksum)
+    }
+
     fn attach(&self, _volume_id: &str, _compute_id: &str) -> Result<(), VolumeBackendError> {
         Err(VolumeBackendError::unavailable())
     }
