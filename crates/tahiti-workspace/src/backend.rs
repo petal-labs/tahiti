@@ -1,0 +1,408 @@
+use std::{
+    collections::BTreeMap,
+    error::Error,
+    fmt,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+};
+
+use sha2::{Digest, Sha256};
+
+use crate::{KeyReference, WorkspaceVolumeAttachment, WorkspaceVolumeError, WorkspaceVolumeTarget};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VolumeBackendErrorCode {
+    NotFound,
+    Conflict,
+    Unavailable,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VolumeBackendError {
+    code: VolumeBackendErrorCode,
+}
+
+impl VolumeBackendError {
+    const fn new(code: VolumeBackendErrorCode) -> Self {
+        Self { code }
+    }
+
+    #[must_use]
+    pub const fn not_found() -> Self {
+        Self::new(VolumeBackendErrorCode::NotFound)
+    }
+
+    #[must_use]
+    pub const fn conflict() -> Self {
+        Self::new(VolumeBackendErrorCode::Conflict)
+    }
+
+    #[must_use]
+    pub const fn unavailable() -> Self {
+        Self::new(VolumeBackendErrorCode::Unavailable)
+    }
+
+    #[must_use]
+    pub const fn code(&self) -> VolumeBackendErrorCode {
+        self.code
+    }
+}
+
+impl fmt::Display for VolumeBackendError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("workspace volume backend operation failed")
+    }
+}
+
+impl Error for VolumeBackendError {}
+
+#[derive(Clone, Eq, PartialEq)]
+pub struct WorkspaceVolumeRecord {
+    volume_id: String,
+    owner_binding: String,
+    key_reference: KeyReference,
+    encrypted_at_rest: bool,
+    abandoned: bool,
+}
+
+impl WorkspaceVolumeRecord {
+    pub(crate) fn new(volume_id: &str, owner_binding: &str, key_reference: KeyReference) -> Self {
+        Self {
+            volume_id: volume_id.to_owned(),
+            owner_binding: owner_binding.to_owned(),
+            key_reference,
+            encrypted_at_rest: true,
+            abandoned: false,
+        }
+    }
+
+    /// Reconstructs validated metadata returned by a durable backend adapter.
+    ///
+    /// # Errors
+    ///
+    /// Rejects malformed opaque identifiers before manager integrity checks.
+    pub fn from_metadata(
+        volume_id: impl Into<String>,
+        owner_binding: impl Into<String>,
+        key_reference: KeyReference,
+        encrypted_at_rest: bool,
+        abandoned: bool,
+    ) -> Result<Self, WorkspaceVolumeError> {
+        let volume_id = volume_id.into();
+        let owner_binding = owner_binding.into();
+        if !valid_volume_id(&volume_id) || !valid_digest(&owner_binding) {
+            return Err(WorkspaceVolumeError::invalid_request());
+        }
+        Ok(Self {
+            volume_id,
+            owner_binding,
+            key_reference,
+            encrypted_at_rest,
+            abandoned,
+        })
+    }
+
+    #[must_use]
+    pub fn volume_id(&self) -> &str {
+        &self.volume_id
+    }
+
+    #[must_use]
+    pub fn owner_binding(&self) -> &str {
+        &self.owner_binding
+    }
+
+    #[must_use]
+    pub const fn key_reference(&self) -> &KeyReference {
+        &self.key_reference
+    }
+
+    #[must_use]
+    pub const fn encrypted_at_rest(&self) -> bool {
+        self.encrypted_at_rest
+    }
+
+    #[must_use]
+    pub const fn abandoned(&self) -> bool {
+        self.abandoned
+    }
+}
+
+impl fmt::Debug for WorkspaceVolumeRecord {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("WorkspaceVolumeRecord { redacted: true }")
+    }
+}
+
+pub trait WorkspaceVolumeBackend: Send + Sync {
+    /// Atomically creates one encrypted volume or returns the existing record.
+    ///
+    /// # Errors
+    ///
+    /// Returns a sanitized storage error without exposing volume content.
+    fn ensure(
+        &self,
+        desired: &WorkspaceVolumeRecord,
+    ) -> Result<WorkspaceVolumeRecord, VolumeBackendError>;
+
+    /// Reads metadata only; implementations must not read payload bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a sanitized storage error.
+    fn inspect(&self, volume_id: &str) -> Result<WorkspaceVolumeRecord, VolumeBackendError>;
+
+    /// Exclusively attaches a volume to one compute identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns a conflict for another live attachment.
+    fn attach(&self, volume_id: &str, compute_id: &str) -> Result<(), VolumeBackendError>;
+
+    /// Detaches only the matching compute identity and is idempotent when absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns a conflict for a different live attachment.
+    fn detach(&self, volume_id: &str, compute_id: &str) -> Result<(), VolumeBackendError>;
+}
+
+#[derive(Clone, Default)]
+pub struct MemoryWorkspaceVolumeBackend {
+    state: Arc<Mutex<MemoryState>>,
+    failing: Arc<AtomicBool>,
+    attach_calls: Arc<AtomicUsize>,
+    payload_reads: Arc<AtomicUsize>,
+}
+
+#[derive(Default)]
+struct MemoryState {
+    volumes: BTreeMap<String, MemoryVolume>,
+}
+
+struct MemoryVolume {
+    record: WorkspaceVolumeRecord,
+    attached_compute: Option<String>,
+    payload: Vec<u8>,
+}
+
+impl MemoryWorkspaceVolumeBackend {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn fail(&self) {
+        self.failing.store(true, Ordering::Release);
+    }
+
+    pub fn recover(&self) {
+        self.failing.store(false, Ordering::Release);
+    }
+
+    #[must_use]
+    pub fn attach_calls(&self) -> usize {
+        self.attach_calls.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn payload_reads(&self) -> usize {
+        self.payload_reads.load(Ordering::Acquire)
+    }
+
+    /// Returns the number of durable test volumes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a sanitized error if the backend state is unavailable.
+    pub fn volume_count(&self) -> Result<usize, VolumeBackendError> {
+        self.state
+            .lock()
+            .map(|state| state.volumes.len())
+            .map_err(|_error| VolumeBackendError::unavailable())
+    }
+
+    /// Writes a deterministic test payload through a live attachment.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the attachment is not current.
+    pub fn write_fixture(
+        &self,
+        attachment: &WorkspaceVolumeAttachment,
+        payload: &[u8],
+    ) -> Result<(), VolumeBackendError> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_error| VolumeBackendError::unavailable())?;
+        let volume = state
+            .volumes
+            .get_mut(attachment.target.volume_id())
+            .ok_or_else(VolumeBackendError::not_found)?;
+        if volume.attached_compute.as_deref() != Some(attachment.compute_id()) {
+            return Err(VolumeBackendError::conflict());
+        }
+        volume.payload = payload.to_vec();
+        Ok(())
+    }
+
+    /// Returns the payload checksum through a live attachment.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the attachment is not current.
+    pub fn checksum(
+        &self,
+        attachment: &WorkspaceVolumeAttachment,
+    ) -> Result<String, VolumeBackendError> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_error| VolumeBackendError::unavailable())?;
+        let volume = state
+            .volumes
+            .get(attachment.target.volume_id())
+            .ok_or_else(VolumeBackendError::not_found)?;
+        if volume.attached_compute.as_deref() != Some(attachment.compute_id()) {
+            return Err(VolumeBackendError::conflict());
+        }
+        self.payload_reads.fetch_add(1, Ordering::AcqRel);
+        Ok(format!("{:x}", Sha256::digest(&volume.payload)))
+    }
+
+    /// Corrupts a fixture without returning its payload, for negative tests.
+    ///
+    /// # Errors
+    ///
+    /// Rejects unknown targets or mutation classes.
+    pub fn tamper_fixture(
+        &self,
+        target: &WorkspaceVolumeTarget,
+        mutation: &str,
+        payload: &[u8],
+    ) -> Result<(), VolumeBackendError> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_error| VolumeBackendError::unavailable())?;
+        let volume = state
+            .volumes
+            .get_mut(target.volume_id())
+            .ok_or_else(VolumeBackendError::not_found)?;
+        match mutation {
+            "abandoned" => volume.record.abandoned = true,
+            "owner" => "tampered-owner".clone_into(&mut volume.record.owner_binding),
+            "key" => {
+                volume.record.key_reference = KeyReference::new("keyref_tampered_0123456789")
+                    .map_err(|_error| VolumeBackendError::conflict())?;
+            }
+            "encryption" => volume.record.encrypted_at_rest = false,
+            _ => return Err(VolumeBackendError::conflict()),
+        }
+        volume.payload = payload.to_vec();
+        Ok(())
+    }
+
+    fn available(&self) -> Result<(), VolumeBackendError> {
+        if self.failing.load(Ordering::Acquire) {
+            return Err(VolumeBackendError::unavailable());
+        }
+        Ok(())
+    }
+}
+
+impl WorkspaceVolumeBackend for MemoryWorkspaceVolumeBackend {
+    fn ensure(
+        &self,
+        desired: &WorkspaceVolumeRecord,
+    ) -> Result<WorkspaceVolumeRecord, VolumeBackendError> {
+        self.available()?;
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_error| VolumeBackendError::unavailable())?;
+        let volume = state
+            .volumes
+            .entry(desired.volume_id.clone())
+            .or_insert_with(|| MemoryVolume {
+                record: desired.clone(),
+                attached_compute: None,
+                payload: Vec::new(),
+            });
+        Ok(volume.record.clone())
+    }
+
+    fn inspect(&self, volume_id: &str) -> Result<WorkspaceVolumeRecord, VolumeBackendError> {
+        self.available()?;
+        self.state
+            .lock()
+            .map_err(|_error| VolumeBackendError::unavailable())?
+            .volumes
+            .get(volume_id)
+            .map(|volume| volume.record.clone())
+            .ok_or_else(VolumeBackendError::not_found)
+    }
+
+    fn attach(&self, volume_id: &str, compute_id: &str) -> Result<(), VolumeBackendError> {
+        self.available()?;
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_error| VolumeBackendError::unavailable())?;
+        let volume = state
+            .volumes
+            .get_mut(volume_id)
+            .ok_or_else(VolumeBackendError::not_found)?;
+        if volume
+            .attached_compute
+            .as_deref()
+            .is_some_and(|current| current != compute_id)
+        {
+            return Err(VolumeBackendError::conflict());
+        }
+        volume.attached_compute = Some(compute_id.to_owned());
+        self.attach_calls.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+
+    fn detach(&self, volume_id: &str, compute_id: &str) -> Result<(), VolumeBackendError> {
+        self.available()?;
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_error| VolumeBackendError::unavailable())?;
+        let volume = state
+            .volumes
+            .get_mut(volume_id)
+            .ok_or_else(VolumeBackendError::not_found)?;
+        if volume
+            .attached_compute
+            .as_deref()
+            .is_some_and(|current| current != compute_id)
+        {
+            return Err(VolumeBackendError::conflict());
+        }
+        volume.attached_compute = None;
+        Ok(())
+    }
+}
+
+impl fmt::Debug for MemoryWorkspaceVolumeBackend {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("MemoryWorkspaceVolumeBackend { redacted: true }")
+    }
+}
+
+fn valid_volume_id(value: &str) -> bool {
+    value.strip_prefix("vol_").is_some_and(valid_digest)
+}
+
+fn valid_digest(value: &str) -> bool {
+    value.len() == 32
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
