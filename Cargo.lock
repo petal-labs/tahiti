@@ -1611,15 +1611,28 @@ dependencies = [
 name = "tahiti-browser"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
+ "bytes",
  "command-fds",
+ "getrandom",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rcgen",
  "rustix",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "sha2",
  "tahiti-auth",
  "tahiti-driver",
+ "tahiti-egress",
+ "tahiti-guest-channel",
  "tahiti-manager",
  "tahiti-protocol",
+ "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]

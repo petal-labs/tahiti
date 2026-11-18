@@ -232,11 +232,23 @@ fn launch_exposes_no_cdp_port_inherited_environment_or_shared_profile() {
         let arguments = spec.arguments();
         assert!(arguments.iter().any(|arg| arg == "--remote-debugging-pipe"));
         assert!(arguments.iter().any(|arg| arg == "--headless=new"));
+        let proxy = arguments
+            .iter()
+            .find_map(|arg| arg.strip_prefix("--proxy-server=http://127.0.0.1:"))
+            .and_then(|port| port.parse::<u16>().ok())
+            .expect("the only proxy is the session's loopback egress bridge");
+        assert_ne!(proxy, 0);
+        let pin = arguments
+            .iter()
+            .find_map(|arg| arg.strip_prefix("--ignore-certificate-errors-spki-list="))
+            .expect("Chromium pins exactly the session authority");
+        assert_eq!(pin.len(), 44);
+        assert!(!pin.contains(','), "a single pinned authority");
         for required in [
-            "--proxy-server=http://127.0.0.1:9",
             "--proxy-bypass-list=<-loopback>",
             "--disable-quic",
             "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+            "--block-new-web-contents",
         ] {
             assert!(
                 arguments.iter().any(|arg| arg == required),
@@ -284,6 +296,15 @@ fn launch_exposes_no_cdp_port_inherited_environment_or_shared_profile() {
         }
     }
     assert_ne!(specs[0].profile_dir(), specs[1].profile_dir());
+    let proxies: Vec<&String> = specs
+        .iter()
+        .flat_map(|spec| {
+            spec.arguments()
+                .iter()
+                .filter(|arg| arg.starts_with("--proxy-server="))
+        })
+        .collect();
+    assert_ne!(proxies[0], proxies[1], "each session has its own bridge");
 }
 
 #[test]

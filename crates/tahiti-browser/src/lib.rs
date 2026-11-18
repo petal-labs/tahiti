@@ -5,26 +5,35 @@ mod api;
 mod audit;
 mod broker;
 mod chromium;
+mod egress;
+mod egress_bridge;
 mod error;
 mod launch;
 mod lease;
 mod model;
+mod navigation;
 mod profile;
 mod snapshot;
 
-pub use api::{BrowserRequest, BrowserResponse, MAX_REQUEST_BYTES};
+pub use api::{
+    BrowserRequest, BrowserResponse, MAX_OPTION_LABEL_BYTES, MAX_REQUEST_BYTES,
+    MAX_TYPED_TEXT_CHARS,
+};
 pub use audit::{
     BrowserAuditDecision, BrowserAuditError, BrowserAuditEvent, BrowserAuditSink,
     MemoryBrowserAuditSink,
 };
 pub use broker::{BrowserBroker, BrowserLimits, ResolvedElement};
 pub use chromium::ChromiumLauncher;
+pub use egress::{BrowserEgressProvider, BrowserEgressRoute, EgressRouteError};
 pub use error::{BrowserError, BrowserErrorCode, BrowserRetrySafety};
 pub use launch::{
-    BrowserLauncher, BrowserProcess, BrowserProcessError, FakeBrowserLauncher, LaunchSpec,
+    ActionReport, BrowserActionError, BrowserLauncher, BrowserProcess, BrowserProcessError,
+    FakeAction, FakeBrowserLauncher, FakeClickEffect, LaunchSpec,
 };
 pub use lease::BrowserLeaseVerifier;
 pub use model::{BrowserElementId, BrowserProfileKeyReference, BrowserSessionId, PageMetadata};
+pub use navigation::{MAX_NAVIGATION_URL_BYTES, NavigationUrl};
 pub use profile::{
     BrowserProfileKeyProvider, BrowserProfileRecord, BrowserProfileStore, LocalBrowserProfileStore,
     MemoryBrowserProfileKeyProvider, ProfileKeyError, ProfileMount, ProfileStoreError,

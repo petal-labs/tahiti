@@ -1,4 +1,5 @@
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fmt, fs,
     io::{BufRead, BufReader, PipeWriter, Read, Write},
     os::unix::{fs::PermissionsExt, process::CommandExt},
@@ -15,8 +16,9 @@ use serde_json::{Value, json};
 use tahiti_driver::CancellationToken;
 
 use crate::{
-    BrowserError, BrowserLauncher, BrowserProcess, BrowserProcessError, LaunchSpec, PageMetadata,
-    RawAccessibilityTree, model::MAX_TITLE_BYTES, snapshot::valid_document_id,
+    ActionReport, BrowserActionError, BrowserError, BrowserLauncher, BrowserProcess,
+    BrowserProcessError, LaunchSpec, NavigationUrl, PageMetadata, RawAccessibilityTree,
+    model::MAX_TITLE_BYTES, navigation::NavigationPolicy, snapshot::valid_document_id,
 };
 
 /// Chromium reads CDP commands from fd 3 and writes replies to fd 4.
@@ -31,6 +33,25 @@ const MAX_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_TARGETS: usize = 64;
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const GRACEFUL_EXIT: Duration = Duration::from_secs(5);
+/// How long an action waits for a page-initiated navigation to begin.
+const SETTLE_WINDOW: Duration = Duration::from_millis(400);
+/// Every request pauses so main-frame documents can be checked against the
+/// navigation's origin and proxy challenges answered inside the broker.
+/// Main-frame documents also pause at the response stage so an in-tunnel
+/// egress refusal (the proxy's bodyless 403, ADR-021) is classified the same
+/// way on every platform.
+const FETCH_PATTERNS: &str = r#"[{"urlPattern":"*","requestStage":"Request"},{"urlPattern":"*","resourceType":"Document","requestStage":"Response"}]"#;
+/// Broker-owned page functions; callers never supply script.
+const SELECT_CONTENTS: &str =
+    "function () { if (typeof this.select === 'function') { this.select(); } }";
+const SELECT_OPTION: &str = "function (label) { \
+    if (!(this instanceof HTMLSelectElement)) { return false; } \
+    const option = Array.from(this.options).find((o) => o.label === label || o.text === label); \
+    if (!option || option.disabled) { return false; } \
+    this.value = option.value; \
+    this.dispatchEvent(new Event('input', { bubbles: true })); \
+    this.dispatchEvent(new Event('change', { bubbles: true })); \
+    return true; }";
 
 /// Launches a real headless Chromium with CDP reachable only over pipes.
 pub struct ChromiumLauncher {
@@ -111,6 +132,17 @@ impl BrowserLauncher for ChromiumLauncher {
             next_id: 1,
             timeout: self.timeout,
             page_session: None,
+            page_target: None,
+            main_frame: None,
+            proxy_credentials: spec
+                .proxy_credentials()
+                .map(|(username, password)| (username.to_owned(), password.to_owned())),
+            policy: None,
+            flags: ActionFlags::default(),
+            fixture_loading: false,
+            popup_frames: BTreeSet::new(),
+            popups_blocked: 0,
+            pending_popups: BTreeMap::new(),
         };
         if reader.is_err() {
             let _ignored = process.terminate();
@@ -118,6 +150,18 @@ impl BrowserLauncher for ChromiumLauncher {
         }
         Ok(Box::new(process))
     }
+}
+
+/// Per-action observations about main-frame documents.
+#[derive(Clone, Copy, Default)]
+#[allow(clippy::struct_excessive_bools)]
+struct ActionFlags {
+    /// A main-frame document left the navigation's origin and was refused.
+    policy_denied: bool,
+    /// A main-frame document request was let through.
+    navigation_started: bool,
+    /// A main-frame document was answered with the egress proxy's refusal.
+    egress_refused: bool,
 }
 
 struct ChromiumProcess {
@@ -128,6 +172,22 @@ struct ChromiumProcess {
     timeout: Duration,
     /// Flattened CDP session attached to the page target.
     page_session: Option<String>,
+    page_target: Option<String>,
+    main_frame: Option<String>,
+    proxy_credentials: Option<(String, String)>,
+    /// Same-origin scope of the latest typed navigation; `None` denies all.
+    policy: Option<NavigationPolicy>,
+    /// What happened to main-frame documents since the action began.
+    flags: ActionFlags,
+    /// Lets a trusted `data:` fixture document load (`test-fixtures` only).
+    fixture_loading: bool,
+    /// Main frames of closed popups; their document requests are refused.
+    popup_frames: BTreeSet<String>,
+    /// New page targets closed while paused since the action began.
+    popups_blocked: usize,
+    /// Popups awaiting confirmation that their deny-all interception is on,
+    /// keyed by the `Fetch.enable` request id.
+    pending_popups: BTreeMap<u64, (String, String)>,
 }
 
 impl ChromiumProcess {
@@ -174,6 +234,7 @@ impl ChromiumProcess {
                     let reply: Value =
                         serde_json::from_slice(&bytes).map_err(|_error| BrowserProcessError)?;
                     if reply["id"].as_u64() != Some(id) {
+                        self.handle_event(&reply);
                         continue;
                     }
                     if reply.get("error").is_some() {
@@ -206,6 +267,9 @@ impl ChromiumProcess {
             .and_then(|page| page["targetId"].as_str())
             .ok_or(BrowserProcessError)?
             .to_owned();
+        // Recorded before attaching: the attach itself announces this target,
+        // and it must never be mistaken for a popup.
+        self.page_target = Some(target_id.clone());
         let attached = self.call_with(
             "Target.attachToTarget",
             &json!({"targetId": target_id, "flatten": true}),
@@ -218,8 +282,364 @@ impl ChromiumProcess {
             .filter(|session| valid_document_id(session))
             .ok_or(BrowserProcessError)?
             .to_owned();
+        let frame = self.call_with(
+            "Page.getFrameTree",
+            &json!({}),
+            Some(&session),
+            deadline,
+            cancellation,
+        )?;
+        let frame_id = frame["frameTree"]["frame"]["id"]
+            .as_str()
+            .filter(|frame| valid_document_id(frame))
+            .ok_or(BrowserProcessError)?
+            .to_owned();
+        let patterns: Value =
+            serde_json::from_str(FETCH_PATTERNS).map_err(|_error| BrowserProcessError)?;
+        self.call_with(
+            "Fetch.enable",
+            &json!({"patterns": patterns, "handleAuthRequests": true}),
+            Some(&session),
+            deadline,
+            cancellation,
+        )?;
+        self.main_frame = Some(frame_id);
+        // Every new target starts paused before its first request: popups are
+        // closed unrun, and related iframes and workers are resumed. Browser
+        // level covers unrelated windows; page level covers the opener's.
+        let paused = json!({"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true});
+        self.call_with(
+            "Target.setAutoAttach",
+            &paused,
+            None,
+            deadline,
+            cancellation,
+        )?;
+        // Browser-level interception sees every target's documents from the
+        // moment the target exists, including a popup's first navigation,
+        // which can start before the popup's own session is attached.
+        self.call_with(
+            "Fetch.enable",
+            &json!({"patterns": [{"urlPattern": "*", "resourceType": "Document", "requestStage": "Request"}]}),
+            None,
+            deadline,
+            cancellation,
+        )?;
+        self.call_with(
+            "Target.setAutoAttach",
+            &paused,
+            Some(&session),
+            deadline,
+            cancellation,
+        )?;
         self.page_session = Some(session.clone());
         Ok(session)
+    }
+
+    /// Sends a command whose reply is not awaited and returns its id.
+    fn send_only(&mut self, method: &str, params: &Value, session: Option<&str>) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut request = json!({"id": id, "method": method, "params": params});
+        if let Some(session) = session {
+            request["sessionId"] = json!(session);
+        }
+        if let (Ok(mut message), Some(commands)) =
+            (serde_json::to_vec(&request), self.commands.as_mut())
+        {
+            message.push(0);
+            let _ignored = commands.write_all(&message).and_then(|()| commands.flush());
+        }
+        id
+    }
+
+    /// Answers paused requests and authentication challenges.
+    fn handle_event(&mut self, event: &Value) {
+        let session = event["sessionId"].as_str().map(str::to_owned);
+        let params = &event["params"];
+        if event["method"] == "Target.attachedToTarget" {
+            self.attached(params);
+            return;
+        }
+        if let Some((child, target)) = event["id"]
+            .as_u64()
+            .and_then(|id| self.pending_popups.remove(&id))
+        {
+            // The popup's interception is now active, so resuming it lets its
+            // opener continue while every request it makes is refused.
+            self.send_only("Runtime.runIfWaitingForDebugger", &json!({}), Some(&child));
+            self.send_only("Target.closeTarget", &json!({"targetId": target}), None);
+            return;
+        }
+        let Some(request_id) = params["requestId"].as_str().map(str::to_owned) else {
+            return;
+        };
+        match event["method"].as_str() {
+            Some("Fetch.requestPaused") if session.is_none() => {
+                let frame = params["frameId"].as_str().unwrap_or_default();
+                let method = if self.popup_frames.contains(frame) {
+                    "Fetch.failRequest"
+                } else {
+                    "Fetch.continueRequest"
+                };
+                self.send_only(
+                    method,
+                    &json!({"requestId": request_id, "errorReason": "BlockedByClient"}),
+                    None,
+                );
+            }
+            Some("Fetch.requestPaused") if session != self.page_session => {
+                self.send_only(
+                    "Fetch.failRequest",
+                    &json!({"requestId": request_id, "errorReason": "BlockedByClient"}),
+                    session.as_deref(),
+                );
+            }
+            Some("Fetch.requestPaused") if params.get("responseStatusCode").is_some() => {
+                let main_document = params["resourceType"] == "Document"
+                    && params["frameId"].as_str() == self.main_frame.as_deref();
+                if main_document && bodyless_forbidden(params) {
+                    self.flags.egress_refused = true;
+                }
+                self.send_only(
+                    "Fetch.continueRequest",
+                    &json!({"requestId": request_id}),
+                    session.as_deref(),
+                );
+            }
+            Some("Fetch.requestPaused") => {
+                let main_document = params["resourceType"] == "Document"
+                    && params["frameId"].as_str() == self.main_frame.as_deref();
+                let url = params["request"]["url"].as_str().unwrap_or_default();
+                let permitted = !main_document
+                    || self
+                        .policy
+                        .as_ref()
+                        .is_some_and(|policy| policy.permits(url))
+                    || (self.fixture_loading && url.starts_with("data:"));
+                if permitted {
+                    self.flags.navigation_started |= main_document;
+                    self.send_only(
+                        "Fetch.continueRequest",
+                        &json!({"requestId": request_id}),
+                        session.as_deref(),
+                    );
+                } else {
+                    self.flags.policy_denied = true;
+                    self.send_only(
+                        "Fetch.failRequest",
+                        &json!({"requestId": request_id, "errorReason": "BlockedByClient"}),
+                        session.as_deref(),
+                    );
+                }
+            }
+            Some("Fetch.authRequired") => {
+                let response = match (
+                    &self.proxy_credentials,
+                    params["authChallenge"]["source"].as_str(),
+                ) {
+                    (Some((username, password)), Some("Proxy")) => json!({
+                        "response": "ProvideCredentials",
+                        "username": username,
+                        "password": password,
+                    }),
+                    _ => json!({"response": "CancelAuth"}),
+                };
+                self.send_only(
+                    "Fetch.continueWithAuth",
+                    &json!({"requestId": request_id, "authChallengeResponse": response}),
+                    session.as_deref(),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    /// The broker's origin policy or the egress proxy refused a document.
+    const fn refused(&self) -> bool {
+        self.flags.policy_denied || self.flags.egress_refused
+    }
+
+    /// Closes a newly attached page target before it runs; resumes others.
+    fn attached(&mut self, params: &Value) {
+        let target = params["targetInfo"]["targetId"]
+            .as_str()
+            .unwrap_or_default();
+        let child = params["sessionId"].as_str().map(str::to_owned);
+        let popup = params["targetInfo"]["type"] == "page"
+            && !target.is_empty()
+            && Some(target) != self.page_target.as_deref();
+        if popup {
+            // The opener blocks until its new window runs, so the popup is
+            // resumed, but only once a deny-everything interception on its own
+            // session is confirmed (see `handle_event`), and then closed.
+            self.popups_blocked += 1;
+            if self.popup_frames.len() >= MAX_TARGETS * 4 {
+                self.popup_frames.clear();
+            }
+            // A page target's main frame shares its target ID.
+            self.popup_frames.insert(target.to_owned());
+            let patterns = json!({"patterns": [{"urlPattern": "*", "requestStage": "Request"}]});
+            match child {
+                Some(child) if self.pending_popups.len() < MAX_TARGETS => {
+                    let enabled = self.send_only("Fetch.enable", &patterns, Some(&child));
+                    self.pending_popups
+                        .insert(enabled, (child, target.to_owned()));
+                }
+                _ => {
+                    self.send_only("Target.closeTarget", &json!({"targetId": target}), None);
+                }
+            }
+        } else if params["waitingForDebugger"] == true {
+            self.send_only(
+                "Runtime.runIfWaitingForDebugger",
+                &json!({}),
+                child.as_deref(),
+            );
+        }
+    }
+
+    /// Waits until the frame shows `loader` with a complete document.
+    fn wait_loaded(
+        &mut self,
+        session: &str,
+        loader: &str,
+        deadline: Instant,
+        cancellation: &CancellationToken,
+    ) -> Result<(), BrowserActionError> {
+        loop {
+            if self.refused() {
+                return Err(BrowserActionError::NavigationDenied);
+            }
+            let state = self
+                .call_with(
+                    "Runtime.evaluate",
+                    &json!({"expression": "document.readyState", "returnByValue": true}),
+                    Some(session),
+                    deadline,
+                    cancellation,
+                )
+                .map_err(|_error| BrowserActionError::NavigationFailed)?;
+            let current = self
+                .loader_id(session, deadline, cancellation)
+                .map_err(|_error| BrowserActionError::NavigationFailed)?;
+            if current == loader && state["result"]["value"] == "complete" {
+                return Ok(());
+            }
+            thread::sleep(POLL_INTERVAL);
+        }
+    }
+
+    /// Lets a page-initiated navigation finish after an element action.
+    fn settle(
+        &mut self,
+        session: &str,
+        before: &str,
+        deadline: Instant,
+        cancellation: &CancellationToken,
+    ) -> Result<ActionReport, BrowserActionError> {
+        let window = Instant::now() + SETTLE_WINDOW;
+        loop {
+            let current = self
+                .loader_id(session, deadline, cancellation)
+                .map_err(|_error| BrowserActionError::Unavailable)?;
+            if self.refused() {
+                return Err(BrowserActionError::NavigationDenied);
+            }
+            if current != before {
+                self.wait_loaded(session, &current, deadline, cancellation)?;
+                break;
+            }
+            if !self.flags.navigation_started && Instant::now() >= window {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err(BrowserActionError::NavigationFailed);
+            }
+            thread::sleep(POLL_INTERVAL);
+        }
+        self.sweep_popups(deadline, cancellation)
+    }
+
+    /// Closes every page target other than the session's own.
+    fn sweep_popups(
+        &mut self,
+        deadline: Instant,
+        cancellation: &CancellationToken,
+    ) -> Result<ActionReport, BrowserActionError> {
+        let targets = self
+            .call("Target.getTargets", deadline, cancellation)
+            .map_err(|_error| BrowserActionError::Unavailable)?;
+        let extra: Vec<String> =
+            targets["targetInfos"]
+                .as_array()
+                .map_or_else(Vec::new, |targets| {
+                    targets
+                        .iter()
+                        .filter(|target| target["type"] == "page")
+                        .filter_map(|target| target["targetId"].as_str())
+                        .filter(|target| Some(*target) != self.page_target.as_deref())
+                        .take(MAX_TARGETS)
+                        .map(str::to_owned)
+                        .collect()
+                });
+        for target in &extra {
+            self.send_only("Target.closeTarget", &json!({"targetId": target}), None);
+        }
+        let blocked = std::mem::take(&mut self.popups_blocked);
+        Ok(ActionReport::new(extra.len() + blocked))
+    }
+
+    /// Prepares an element action: page session, baseline document, and
+    /// fresh navigation flags.
+    fn begin_action(
+        &mut self,
+        cancellation: &CancellationToken,
+    ) -> Result<(String, String, Instant), BrowserActionError> {
+        let deadline = Instant::now() + self.timeout;
+        let session = self
+            .page_session(deadline, cancellation)
+            .map_err(|_error| BrowserActionError::Unavailable)?;
+        let before = self
+            .loader_id(&session, deadline, cancellation)
+            .map_err(|_error| BrowserActionError::Unavailable)?;
+        self.flags = ActionFlags::default();
+        self.popups_blocked = 0;
+        Ok((session, before, deadline))
+    }
+
+    fn page_call(
+        &mut self,
+        method: &str,
+        params: &Value,
+        session: &str,
+        deadline: Instant,
+        cancellation: &CancellationToken,
+        error: BrowserActionError,
+    ) -> Result<Value, BrowserActionError> {
+        self.call_with(method, params, Some(session), deadline, cancellation)
+            .map_err(|_error| error)
+    }
+
+    fn resolve_object(
+        &mut self,
+        backend_node_id: i64,
+        session: &str,
+        deadline: Instant,
+        cancellation: &CancellationToken,
+    ) -> Result<String, BrowserActionError> {
+        let resolved = self.page_call(
+            "DOM.resolveNode",
+            &json!({"backendNodeId": backend_node_id}),
+            session,
+            deadline,
+            cancellation,
+            BrowserActionError::ElementStale,
+        )?;
+        resolved["object"]["objectId"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or(BrowserActionError::ElementStale)
     }
 
     fn loader_id(
@@ -240,6 +660,46 @@ impl ChromiumProcess {
             .filter(|loader| valid_document_id(loader))
             .map(str::to_owned)
             .ok_or(BrowserProcessError)
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    fn load_fixture(
+        &mut self,
+        html: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<(), BrowserProcessError> {
+        let deadline = Instant::now() + self.timeout;
+        let session = self.page_session(deadline, cancellation)?;
+        let url = format!("data:text/html;charset=utf-8,{}", percent_encode(html));
+        let navigated = self.call_with(
+            "Page.navigate",
+            &json!({"url": url}),
+            Some(&session),
+            deadline,
+            cancellation,
+        )?;
+        if navigated.get("errorText").is_some() {
+            return Err(BrowserProcessError);
+        }
+        let loader = navigated["loaderId"]
+            .as_str()
+            .ok_or(BrowserProcessError)?
+            .to_owned();
+        loop {
+            let state = self.call_with(
+                "Runtime.evaluate",
+                &json!({"expression": "document.readyState", "returnByValue": true}),
+                Some(&session),
+                deadline,
+                cancellation,
+            )?;
+            if state["result"]["value"] == "complete"
+                && self.loader_id(&session, deadline, cancellation)? == loader
+            {
+                return Ok(());
+            }
+            thread::sleep(POLL_INTERVAL);
+        }
     }
 
     fn kill_group(&mut self) {
@@ -310,44 +770,177 @@ impl BrowserProcess for ChromiumProcess {
         self.loader_id(&session, deadline, cancellation)
     }
 
+    fn navigate(
+        &mut self,
+        url: &NavigationUrl,
+        cancellation: &CancellationToken,
+    ) -> Result<ActionReport, BrowserActionError> {
+        let (session, _before, deadline) = self.begin_action(cancellation)?;
+        self.policy = Some(NavigationPolicy::new(url));
+        let navigated = self.page_call(
+            "Page.navigate",
+            &json!({"url": url.as_str()}),
+            &session,
+            deadline,
+            cancellation,
+            BrowserActionError::NavigationFailed,
+        )?;
+        if let Some(error) = navigated.get("errorText").and_then(Value::as_str) {
+            return Err(
+                if self.refused() || error.contains("ERR_BLOCKED_BY_CLIENT") {
+                    BrowserActionError::NavigationDenied
+                } else {
+                    BrowserActionError::NavigationFailed
+                },
+            );
+        }
+        if let Some(loader) = navigated["loaderId"].as_str().map(str::to_owned) {
+            self.wait_loaded(&session, &loader, deadline, cancellation)?;
+        }
+        if self.refused() {
+            return Err(BrowserActionError::NavigationDenied);
+        }
+        self.sweep_popups(deadline, cancellation)
+    }
+
+    fn click(
+        &mut self,
+        backend_node_id: i64,
+        cancellation: &CancellationToken,
+    ) -> Result<ActionReport, BrowserActionError> {
+        let (session, before, deadline) = self.begin_action(cancellation)?;
+        let node = json!({"backendNodeId": backend_node_id});
+        self.page_call(
+            "DOM.scrollIntoViewIfNeeded",
+            &node,
+            &session,
+            deadline,
+            cancellation,
+            BrowserActionError::ElementStale,
+        )?;
+        let quads = self.page_call(
+            "DOM.getContentQuads",
+            &node,
+            &session,
+            deadline,
+            cancellation,
+            BrowserActionError::ElementStale,
+        )?;
+        let points: Vec<f64> = quads["quads"][0].as_array().map_or_else(Vec::new, |quad| {
+            quad.iter().filter_map(Value::as_f64).collect()
+        });
+        if points.len() != 8 {
+            return Err(BrowserActionError::NotActionable);
+        }
+        let x = (points[0] + points[2] + points[4] + points[6]) / 4.0;
+        let y = (points[1] + points[3] + points[5] + points[7]) / 4.0;
+        for (kind, button) in [
+            ("mouseMoved", "none"),
+            ("mousePressed", "left"),
+            ("mouseReleased", "left"),
+        ] {
+            self.page_call(
+                "Input.dispatchMouseEvent",
+                &json!({"type": kind, "x": x, "y": y, "button": button, "clickCount": 1}),
+                &session,
+                deadline,
+                cancellation,
+                BrowserActionError::Unavailable,
+            )?;
+        }
+        self.settle(&session, &before, deadline, cancellation)
+    }
+
+    fn type_text(
+        &mut self,
+        backend_node_id: i64,
+        text: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<ActionReport, BrowserActionError> {
+        let (session, before, deadline) = self.begin_action(cancellation)?;
+        self.page_call(
+            "DOM.focus",
+            &json!({"backendNodeId": backend_node_id}),
+            &session,
+            deadline,
+            cancellation,
+            BrowserActionError::ElementStale,
+        )?;
+        let object = self.resolve_object(backend_node_id, &session, deadline, cancellation)?;
+        self.page_call(
+            "Runtime.callFunctionOn",
+            &json!({"objectId": object, "functionDeclaration": SELECT_CONTENTS}),
+            &session,
+            deadline,
+            cancellation,
+            BrowserActionError::ElementStale,
+        )?;
+        let (method, params) = if text.is_empty() {
+            (
+                "Input.dispatchKeyEvent",
+                json!({"type": "keyDown", "key": "Backspace", "code": "Backspace", "windowsVirtualKeyCode": 8}),
+            )
+        } else {
+            ("Input.insertText", json!({"text": text}))
+        };
+        self.page_call(
+            method,
+            &params,
+            &session,
+            deadline,
+            cancellation,
+            BrowserActionError::Unavailable,
+        )?;
+        self.send_only(
+            "Runtime.releaseObject",
+            &json!({"objectId": object}),
+            Some(&session),
+        );
+        self.settle(&session, &before, deadline, cancellation)
+    }
+
+    fn select_option(
+        &mut self,
+        backend_node_id: i64,
+        label: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<ActionReport, BrowserActionError> {
+        let (session, before, deadline) = self.begin_action(cancellation)?;
+        let object = self.resolve_object(backend_node_id, &session, deadline, cancellation)?;
+        let selected = self.page_call(
+            "Runtime.callFunctionOn",
+            &json!({
+                "objectId": object,
+                "functionDeclaration": SELECT_OPTION,
+                "arguments": [{"value": label}],
+                "returnByValue": true,
+            }),
+            &session,
+            deadline,
+            cancellation,
+            BrowserActionError::ElementStale,
+        )?;
+        self.send_only(
+            "Runtime.releaseObject",
+            &json!({"objectId": object}),
+            Some(&session),
+        );
+        if selected["result"]["value"] != true {
+            return Err(BrowserActionError::NotActionable);
+        }
+        self.settle(&session, &before, deadline, cancellation)
+    }
+
     #[cfg(feature = "test-fixtures")]
     fn load_fixture_document(
         &mut self,
         html: &str,
         cancellation: &CancellationToken,
     ) -> Result<(), BrowserProcessError> {
-        let deadline = Instant::now() + self.timeout;
-        let session = self.page_session(deadline, cancellation)?;
-        let url = format!("data:text/html;charset=utf-8,{}", percent_encode(html));
-        let navigated = self.call_with(
-            "Page.navigate",
-            &json!({"url": url}),
-            Some(&session),
-            deadline,
-            cancellation,
-        )?;
-        if navigated.get("errorText").is_some() {
-            return Err(BrowserProcessError);
-        }
-        let loader = navigated["loaderId"]
-            .as_str()
-            .ok_or(BrowserProcessError)?
-            .to_owned();
-        loop {
-            let state = self.call_with(
-                "Runtime.evaluate",
-                &json!({"expression": "document.readyState", "returnByValue": true}),
-                Some(&session),
-                deadline,
-                cancellation,
-            )?;
-            if state["result"]["value"] == "complete"
-                && self.loader_id(&session, deadline, cancellation)? == loader
-            {
-                return Ok(());
-            }
-            thread::sleep(POLL_INTERVAL);
-        }
+        self.fixture_loading = true;
+        let loaded = self.load_fixture(html, cancellation);
+        self.fixture_loading = false;
+        loaded
     }
 
     fn terminate(&mut self) -> Result<(), BrowserProcessError> {
@@ -413,6 +1006,19 @@ fn read_messages(replies: impl Read, sender: &SyncSender<Result<Vec<u8>, Browser
             }
         }
     }
+}
+
+/// The egress proxy's in-tunnel refusal: 403 with an empty body.
+fn bodyless_forbidden(params: &Value) -> bool {
+    params["responseStatusCode"] == 403
+        && params["responseHeaders"].as_array().is_some_and(|headers| {
+            headers.iter().any(|header| {
+                header["name"]
+                    .as_str()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("content-length"))
+                    && header["value"] == "0"
+            })
+        })
 }
 
 #[cfg(feature = "test-fixtures")]

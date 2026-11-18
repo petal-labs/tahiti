@@ -18,6 +18,11 @@ pub enum BrowserErrorCode {
     LeaseUnavailable,
     ElementExpired,
     SnapshotTooLarge,
+    NavigationDenied,
+    NavigationFailed,
+    EgressUnavailable,
+    ElementNotActionable,
+    PopupDenied,
     Cancelled,
 }
 
@@ -25,6 +30,8 @@ pub enum BrowserErrorCode {
 pub enum BrowserRetrySafety {
     Safe,
     Never,
+    /// The action may have taken effect; retry only after re-observing the page.
+    Unsafe,
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -182,6 +189,54 @@ impl BrowserError {
             BrowserErrorCode::SnapshotTooLarge,
             BrowserRetrySafety::Never,
             "browser accessibility tree exceeds broker limits",
+        )
+    }
+
+    pub(crate) const fn navigation_denied() -> Self {
+        Self::new(
+            BrowserErrorCode::NavigationDenied,
+            BrowserRetrySafety::Never,
+            "browser navigation was denied",
+        )
+    }
+
+    pub(crate) const fn navigation_failed() -> Self {
+        Self::new(
+            BrowserErrorCode::NavigationFailed,
+            BrowserRetrySafety::Safe,
+            "browser navigation failed",
+        )
+    }
+
+    pub(crate) const fn egress_unavailable() -> Self {
+        Self::new(
+            BrowserErrorCode::EgressUnavailable,
+            BrowserRetrySafety::Safe,
+            "browser egress is unavailable",
+        )
+    }
+
+    pub(crate) const fn element_not_actionable() -> Self {
+        Self::new(
+            BrowserErrorCode::ElementNotActionable,
+            BrowserRetrySafety::Never,
+            "browser element does not support this action",
+        )
+    }
+
+    pub(crate) const fn popup_denied() -> Self {
+        Self::new(
+            BrowserErrorCode::PopupDenied,
+            BrowserRetrySafety::Never,
+            "browser popup was denied",
+        )
+    }
+
+    pub(crate) const fn action_uncertain() -> Self {
+        Self::new(
+            BrowserErrorCode::BrowserUnavailable,
+            BrowserRetrySafety::Unsafe,
+            "browser action outcome is unknown",
         )
     }
 

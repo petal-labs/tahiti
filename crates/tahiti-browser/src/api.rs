@@ -3,14 +3,22 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use tahiti_manager::LeaseTarget;
 
-use crate::{AccessibilitySnapshot, BrowserError, BrowserSessionId, PageMetadata};
+use crate::{
+    AccessibilitySnapshot, BrowserElementId, BrowserError, BrowserSessionId, NavigationUrl,
+    PageMetadata,
+};
 
-pub const MAX_REQUEST_BYTES: usize = 1_024;
+pub const MAX_REQUEST_BYTES: usize = 8 * 1_024;
+/// Longest text one `type_text` action may enter, in characters.
+pub const MAX_TYPED_TEXT_CHARS: usize = 1_024;
+/// Longest option label a `select_option` action may name, in bytes.
+pub const MAX_OPTION_LABEL_BYTES: usize = 256;
 
 /// The complete guest-reachable browser vocabulary for this boundary.
 ///
-/// Requests never carry identity, profile, URL, script, or CDP fields; the
-/// authenticated context supplies scope and the broker chooses every path.
+/// Requests never carry identity, profile, script, selector, coordinate, or
+/// CDP fields. The authenticated context supplies scope, element IDs come from
+/// the broker's snapshots, and navigation URLs are validated before use.
 #[derive(Clone, Eq, PartialEq, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum BrowserRequest {
@@ -26,6 +34,47 @@ pub enum BrowserRequest {
         lease_id: String,
         sandbox_id: String,
     },
+    Navigate {
+        session_id: BrowserSessionId,
+        lease_id: String,
+        sandbox_id: String,
+        url: String,
+    },
+    Click {
+        session_id: BrowserSessionId,
+        lease_id: String,
+        sandbox_id: String,
+        element_id: BrowserElementId,
+    },
+    TypeText {
+        session_id: BrowserSessionId,
+        lease_id: String,
+        sandbox_id: String,
+        element_id: BrowserElementId,
+        text: String,
+    },
+    SelectOption {
+        session_id: BrowserSessionId,
+        lease_id: String,
+        sandbox_id: String,
+        element_id: BrowserElementId,
+        option: String,
+    },
+}
+
+/// Accepts printable text of at most `MAX_TYPED_TEXT_CHARS` characters;
+/// newlines and tabs are the only control characters allowed.
+pub(crate) fn valid_typed_text(text: &str) -> bool {
+    text.chars().count() <= MAX_TYPED_TEXT_CHARS
+        && text
+            .chars()
+            .all(|character| !character.is_control() || matches!(character, '\n' | '\t'))
+}
+
+pub(crate) fn valid_option_label(option: &str) -> bool {
+    !option.is_empty()
+        && option.len() <= MAX_OPTION_LABEL_BYTES
+        && !option.chars().any(char::is_control)
 }
 
 impl BrowserRequest {
@@ -40,14 +89,41 @@ impl BrowserRequest {
         }
         let request: Self =
             serde_json::from_slice(bytes).map_err(|_error| BrowserError::invalid_request())?;
-        if let Self::AccessibilitySnapshot {
-            lease_id,
-            sandbox_id,
-            ..
-        } = &request
-        {
-            LeaseTarget::new(lease_id, sandbox_id)
-                .map_err(|_error| BrowserError::invalid_request())?;
+        let valid = match &request {
+            Self::StartBlankPage {} | Self::PageMetadata { .. } | Self::StopSession { .. } => true,
+            Self::AccessibilitySnapshot {
+                lease_id,
+                sandbox_id,
+                ..
+            }
+            | Self::Click {
+                lease_id,
+                sandbox_id,
+                ..
+            } => LeaseTarget::new(lease_id, sandbox_id).is_ok(),
+            Self::Navigate {
+                lease_id,
+                sandbox_id,
+                url,
+                ..
+            } => {
+                LeaseTarget::new(lease_id, sandbox_id).is_ok() && NavigationUrl::parse(url).is_ok()
+            }
+            Self::TypeText {
+                lease_id,
+                sandbox_id,
+                text,
+                ..
+            } => LeaseTarget::new(lease_id, sandbox_id).is_ok() && valid_typed_text(text),
+            Self::SelectOption {
+                lease_id,
+                sandbox_id,
+                option,
+                ..
+            } => LeaseTarget::new(lease_id, sandbox_id).is_ok() && valid_option_label(option),
+        };
+        if !valid {
+            return Err(BrowserError::invalid_request());
         }
         Ok(request)
     }
@@ -60,6 +136,10 @@ impl fmt::Debug for BrowserRequest {
             Self::PageMetadata { .. } => "page_metadata",
             Self::StopSession { .. } => "stop_session",
             Self::AccessibilitySnapshot { .. } => "accessibility_snapshot",
+            Self::Navigate { .. } => "navigate",
+            Self::Click { .. } => "click",
+            Self::TypeText { .. } => "type_text",
+            Self::SelectOption { .. } => "select_option",
         };
         write!(formatter, "BrowserRequest {{ operation: {operation} }}")
     }
@@ -81,6 +161,9 @@ pub enum BrowserResponse {
     AccessibilitySnapshot {
         snapshot: AccessibilitySnapshot,
     },
+    ActionCompleted {
+        page: PageMetadata,
+    },
 }
 
 impl fmt::Debug for BrowserResponse {
@@ -90,6 +173,7 @@ impl fmt::Debug for BrowserResponse {
             Self::PageMetadata { .. } => "page_metadata",
             Self::SessionStopped { .. } => "session_stopped",
             Self::AccessibilitySnapshot { .. } => "accessibility_snapshot",
+            Self::ActionCompleted { .. } => "action_completed",
         };
         write!(formatter, "BrowserResponse {{ result: {result} }}")
     }
