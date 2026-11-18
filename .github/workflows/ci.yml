@@ -361,6 +361,33 @@ jobs:
       - name: Test quarantine, scanning, immutable publication, races, and failure paths
         run: cargo test -p tahiti-artifacts --test artifact_publish
 
+  isolated-browser-broker:
+    name: Isolated browser broker
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Restore locked Cargo downloads
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+          key: ${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - name: Test typed API, profile boundary, dependency failures, and cleanup
+        run: cargo test -p tahiti-browser --test browser_broker
+      - name: Test real pipe-only Chromium isolation
+        env:
+          TAHITI_CHROMIUM: /opt/google/chrome/chrome
+          TAHITI_REQUIRE_CHROMIUM: "1"
+        run: |
+          test -x "${TAHITI_CHROMIUM}"
+          "${TAHITI_CHROMIUM}" --version
+          cargo test -p tahiti-browser --test chromium_live -- --test-threads=1
+
   guest-channel:
     name: Authenticated guest channel
     runs-on: ubuntu-24.04
