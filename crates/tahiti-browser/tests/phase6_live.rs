@@ -30,8 +30,8 @@ use tahiti_manager::{LeaseManager, MemoryStateStore, SystemClock};
 use tokio::runtime::Runtime;
 
 use support::{
-    LOGIN_PASSWORD, LOGIN_USERNAME, Live, LocalConnector, REPORT_CSV, Site, browser_rss_kib,
-    chromium, denied, directory_bytes, find, local_site_policy,
+    BrowserMemory, LOGIN_PASSWORD, LOGIN_USERNAME, Live, LocalConnector, REPORT_CSV, Site,
+    browser_memory, chromium, denied, directory_bytes, find, local_site_policy,
 };
 
 const USERNAME_GRANT: &str = "grant_0123456789abcdef0123456789abcdef";
@@ -462,6 +462,23 @@ fn report(metric: &str, samples: &mut [Duration]) -> (Duration, Duration) {
     (p50, p95)
 }
 
+/// Prints proportional memory and returns the figure the ceiling applies to.
+/// Linux must report proportional memory, so shared pages count once; other
+/// platforms fall back to the summed resident upper bound.
+fn idle_memory_kib(idle: &BrowserMemory) -> u64 {
+    assert!(
+        idle.pss_kib.is_some() || !cfg!(target_os = "linux"),
+        "Linux must report proportional browser memory"
+    );
+    if let Some(pss) = idle.pss_kib {
+        println!("phase6-overhead metric=idle_pss kib={pss}");
+        pss
+    } else {
+        println!("phase6-overhead metric=idle_pss unavailable");
+        idle.rss_kib
+    }
+}
+
 fn bench_owner(index: usize) -> AuthorizationContext {
     IdentityBinding::new(
         "spiffe://tahiti.test/workload/browser-bench",
@@ -505,7 +522,7 @@ fn bare_launches(executable: &Path, root: &Path, runs: usize) -> Vec<Duration> {
 #[allow(clippy::too_many_lines)]
 fn real_chromium_browser_overhead_is_measured_and_bounded() {
     const CEILING: Duration = Duration::from_secs(15);
-    const MAX_IDLE_RSS_KIB: u64 = 1536 * 1024;
+    const MAX_IDLE_MEMORY_KIB: u64 = 1536 * 1024;
     const MAX_PROFILE_KIB: u64 = 256 * 1024;
     let Some(executable) = chromium() else {
         return;
@@ -574,7 +591,7 @@ fn real_chromium_browser_overhead_is_measured_and_bounded() {
     // Warm: the same workspace again, on the profile it retained.
     let owner = &sessions[0];
     let mut warm = Vec::new();
-    let mut idle_rss = 0;
+    let mut idle = None;
     for _run in 0..runs {
         let started = Instant::now();
         let BrowserResponse::SessionStarted { session_id, .. } =
@@ -583,16 +600,18 @@ fn real_chromium_browser_overhead_is_measured_and_bounded() {
             panic!("session expected");
         };
         warm.push(started.elapsed());
-        if idle_rss == 0 {
+        if idle.is_none() {
             std::thread::sleep(Duration::from_secs(2));
-            idle_rss = browser_rss_kib(&broker_root.to_string_lossy());
+            idle = Some(browser_memory(&broker_root.to_string_lossy()));
         }
         broker
             .stop_session(owner, &session_id, &cancel)
             .expect("stop");
     }
     let (_warm_p50, warm_p95) = report("warm_start", &mut warm);
-    println!("phase6-overhead metric=idle_rss kib={idle_rss}");
+    let idle = idle.expect("idle memory");
+    println!("phase6-overhead metric=idle_rss kib={}", idle.rss_kib);
+    let idle_kib = idle_memory_kib(&idle);
     let grown = profiles(&broker_root)
         .iter()
         .map(|profile| directory_bytes(profile))
@@ -646,8 +665,8 @@ fn real_chromium_browser_overhead_is_measured_and_bounded() {
     assert!(snapshot_p50 < Duration::from_secs(2), "snapshot latency");
     assert!(action_p50 < Duration::from_secs(5), "action latency");
     assert!(
-        idle_rss > 0 && idle_rss < MAX_IDLE_RSS_KIB,
-        "idle browser memory {idle_rss} KiB"
+        idle_kib > 0 && idle_kib < MAX_IDLE_MEMORY_KIB,
+        "idle browser memory {idle_kib} KiB"
     );
     assert!(grown / 1024 < MAX_PROFILE_KIB, "profile growth");
     assert_eq!(retained, runs, "every restart kept the login");

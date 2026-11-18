@@ -1067,10 +1067,20 @@ pub fn local_site_policy() -> ResolvingPolicy {
     .expect("policy")
 }
 
-/// Resident memory, in KiB, of every process in the process groups of the
-/// browsers whose command line names `marker` (a profile path component).
-/// Chromium runs as its own group leader, so renderers and helpers count.
-pub fn browser_rss_kib(marker: &str) -> u64 {
+/// Idle memory of a browser and every process in its process group, in KiB.
+pub struct BrowserMemory {
+    /// Summed resident set sizes. Pages shared between processes count once
+    /// per process, so this overstates real use: an upper bound.
+    pub rss_kib: u64,
+    /// Summed proportional set sizes, which split each shared page between
+    /// the processes that map it. Only Linux reports it.
+    pub pss_kib: Option<u64>,
+}
+
+/// Memory of every process in the process groups of the browsers whose
+/// command line names `marker` (a profile path component). Chromium runs as
+/// its own group leader, so renderers and helpers count.
+pub fn browser_memory(marker: &str) -> BrowserMemory {
     let listing = std::process::Command::new("ps")
         .args(["-A", "-o", "pid=,pgid=,rss=,args="])
         .output()
@@ -1090,10 +1100,40 @@ pub fn browser_rss_kib(marker: &str) -> u64 {
         .filter(|(pid, group, _rss, args)| pid == group && args.contains(marker))
         .map(|(_pid, group, _rss, _args)| *group)
         .collect();
-    rows.iter()
+    let members: Vec<_> = rows
+        .iter()
         .filter(|(_pid, group, _rss, _args)| groups.contains(group))
-        .map(|(_pid, _group, rss, _args)| rss)
-        .sum()
+        .collect();
+    BrowserMemory {
+        rss_kib: members.iter().map(|(_pid, _group, rss, _args)| rss).sum(),
+        pss_kib: members
+            .iter()
+            .map(|(pid, _group, _rss, _args)| proportional_kib(*pid))
+            .sum(),
+    }
+}
+
+/// A process's proportional set size from `/proc/<pid>/smaps_rollup`. A
+/// process that has exited since the listing uses nothing; any other failure,
+/// including a platform without `/proc`, makes the whole sum unavailable.
+fn proportional_kib(pid: u32) -> Option<u64> {
+    match fs::read_to_string(format!("/proc/{pid}/smaps_rollup")) {
+        Ok(rollup) => rollup.lines().find_map(|line| {
+            line.strip_prefix("Pss:")?
+                .trim()
+                .strip_suffix("kB")?
+                .trim()
+                .parse()
+                .ok()
+        }),
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                && fs::metadata("/proc/self/smaps_rollup").is_ok() =>
+        {
+            Some(0)
+        }
+        Err(_) => None,
+    }
 }
 
 /// Bytes of every regular file below `root`, following no links.
