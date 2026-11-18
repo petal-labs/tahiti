@@ -169,3 +169,38 @@ fn real_chromium_blocks_downloads_from_unapproved_origins() {
         "nothing from the unapproved origin remains"
     );
 }
+
+#[test]
+fn real_chromium_cancels_oversized_downloads_while_the_broker_is_idle() {
+    let Some(executable) = chromium() else {
+        return;
+    };
+    let runtime = Runtime::new().expect("runtime");
+    let (_site, live) = start_live(&runtime, executable);
+    live.navigate("https://forms.example.com/downloads")
+        .expect("open downloads page");
+    let stream = live.element("link", "Stream");
+    live.act("click", &stream, json!({}))
+        .expect("start a slow, unbounded download");
+    // The action has returned; no broker call runs while the body streams.
+    std::thread::sleep(std::time::Duration::from_secs(5));
+    let on_disk: u64 = entries(live.downloads_root())
+        .iter()
+        .filter_map(|path| fs::symlink_metadata(path).ok())
+        .filter(std::fs::Metadata::is_file)
+        .map(|metadata| metadata.len())
+        .sum();
+    // The stream is 4 MiB; enforcement must stop it near the 64 KiB cap
+    // even though no broker call is running.
+    assert!(
+        on_disk < 1024 * 1024,
+        "an idle session let a download grow to {on_disk} bytes"
+    );
+    let downloads = live.settled_downloads();
+    assert_eq!(
+        downloads[0].state(),
+        &DownloadState::Blocked {
+            reason: "too_large".to_owned()
+        }
+    );
+}

@@ -17,7 +17,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, combinators::BoxBody};
 use hyper::{Request, Response, StatusCode, body::Incoming, service::service_fn};
 use hyper_util::rt::TokioIo;
 use rustls::ServerConfig;
@@ -170,7 +170,14 @@ impl Site {
                     let service = service_fn(move |request: Request<Incoming>| {
                         let recorded = recorded.clone();
                         let session_log = session_log.clone();
-                        async move { Ok::<_, Infallible>(route(request, &recorded, &session_log).await) }
+                        async move {
+                            if request.uri().path() == "/trickle.bin" {
+                                return Ok::<_, Infallible>(trickle());
+                            }
+                            Ok(route(request, &recorded, &session_log)
+                                .await
+                                .map(BodyExt::boxed))
+                        }
                     });
                     let _served = hyper::server::conn::http1::Builder::new()
                         .serve_connection(TokioIo::new(tls), service)
@@ -320,6 +327,7 @@ pub const DOWNLOADS_PAGE: &str = r#"<!doctype html>
 <a href="/report.csv">Quarterly report</a>
 <a href="/invoice.pdf">Invoice</a>
 <a href="/huge.bin">Archive</a>
+<a href="/trickle.bin">Stream</a>
 </main></body></html>"#;
 
 pub const REPORT_CSV: &[u8] = b"quarter,revenue\nq1,100\nq2,140\n";
@@ -343,6 +351,55 @@ fn attachment(bytes: &[u8]) -> Response<Full<Bytes>> {
         )
         .header("content-length", bytes.len().to_string())
         .body(Full::new(Bytes::from(bytes.to_vec())))
+        .expect("response")
+}
+
+/// A chunked download with no length: 64 KiB every 100 ms, 4 MiB in all.
+/// It stays under the cap while an action settles and keeps streaming after
+/// the action returns.
+struct Trickle {
+    sent: usize,
+    delay: std::pin::Pin<Box<tokio::time::Sleep>>,
+}
+
+const TRICKLE_CHUNK: usize = 64 * 1024;
+const TRICKLE_CHUNKS: usize = 64;
+
+impl hyper::body::Body for Trickle {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, Infallible>>> {
+        if self.sent >= TRICKLE_CHUNKS {
+            return std::task::Poll::Ready(None);
+        }
+        if self.delay.as_mut().poll(context).is_pending() {
+            return std::task::Poll::Pending;
+        }
+        self.sent += 1;
+        let next = tokio::time::Instant::now() + Duration::from_millis(100);
+        self.delay.as_mut().reset(next);
+        std::task::Poll::Ready(Some(Ok(hyper::body::Frame::data(Bytes::from(vec![
+            b'z';
+            TRICKLE_CHUNK
+        ])))))
+    }
+}
+
+fn trickle() -> Response<BoxBody<Bytes, Infallible>> {
+    Response::builder()
+        .header("content-type", "application/octet-stream")
+        .header("content-disposition", "attachment; filename=\"stream.bin\"")
+        .body(
+            Trickle {
+                sent: 0,
+                delay: Box::pin(tokio::time::sleep(Duration::from_millis(1))),
+            }
+            .boxed(),
+        )
         .expect("response")
 }
 

@@ -48,8 +48,27 @@ resolved here.
   the artifact maximum. Every `downloadProgress` event checks the announced
   total and the bytes received; a transfer that exceeds the limit is
   cancelled (`too_large`).
-- **Count.** At most 64 downloads per session (`limit_exceeded`).
+- **Count.** At most 64 downloads per session. The first download past the
+  limit is recorded as `limit_exceeded`; any later one is cancelled without
+  being tracked. Each tracked download records at most one start and one
+  outcome, so the outcome is never dropped and the state stays bounded.
 - **Interruption.** A transfer that stops is recorded as `interrupted`.
+- **Continuous enforcement.** The CDP reader thread applies these rules to
+  each `Browser.download*` event as it arrives, and sends
+  `Browser.cancelDownload` itself over the shared, serialized command pipe. A
+  page can start or stream a download after an action returns, and no broker
+  call needs to be running for the cap to hold. The reader never blocks on
+  undelivered replies: they queue in an unbounded channel under a 64 MiB
+  byte budget. If a page floods events past that budget while the broker is
+  idle, the session fails closed (`browser_unavailable`) and enforcement
+  continues. An idle session therefore
+  holds at most one progress interval past the cap for each download; the
+  broker collects the recorded outcomes on the next action or
+  `list_downloads`.
+- **Disk bound.** On disk, a session holds at most 64 downloads, each near the
+  cap. Deployments should still place the download root on a size-limited
+  filesystem, such as a tmpfs or a quota, as defense in depth against a
+  browser defect.
 
 The same gate drives the fake browser in contract tests, so those tests
 exercise the same rules.
@@ -125,7 +144,10 @@ A navigation that turns into a download never commits a new document, so a
   - a file twice the size limit is blocked;
   - a download from an egress-allowed origin that is not in the policy is
     blocked;
-  - no raw or partial file remains, and the audits correlate.
+  - no raw or partial file remains, and the audits correlate;
+  - a slow, chunked, unsized 4 MiB stream that continues after its action
+    returns is cancelled near the 64 KiB cap while the broker is idle, and is
+    recorded as `too_large`.
 
 ## Consequences
 
