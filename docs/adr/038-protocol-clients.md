@@ -24,9 +24,10 @@ an identity header weakens the boundary ADR-009 defines.
   generates from the contract into `client/internal/api`. CI regenerates it
   and rejects drift. The wrapper adds what generation does not provide, and
   callers cannot reach the generated client or its request editors.
-- Both clients expose the seven published operations and nothing else. A test
-  in each language compares the client's operations with every `operationId`
-  in `openapi.yaml`, so a new or renamed operation fails both suites.
+- Both clients expose the published operations and nothing else; ADR-039
+  adds `releaseSandbox`. A test in each language compares the client's
+  operations with every `operationId` in `openapi.yaml`, so a new or renamed
+  operation fails both suites.
 
 ### Shared golden exchanges
 

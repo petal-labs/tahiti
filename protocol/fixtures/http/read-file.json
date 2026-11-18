@@ -20,7 +20,7 @@
     "method": "POST",
     "path": "/v1/files/read",
     "headers": {
-      "tahiti-protocol-version": "1.4",
+      "tahiti-protocol-version": "1.5",
       "content-type": "application/json"
     },
     "json": {
@@ -40,7 +40,7 @@
   "response": {
     "status": 200,
     "headers": {
-      "tahiti-protocol-version": "1.4",
+      "tahiti-protocol-version": "1.5",
       "content-type": "application/json"
     },
     "json": {

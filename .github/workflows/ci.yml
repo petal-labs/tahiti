@@ -209,6 +209,32 @@ jobs:
         working-directory: protocol/go
         run: go test ./...
 
+  petalflow-lifecycle:
+    name: PetalFlow lifecycle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Set up pinned Go toolchain
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: .go-version
+          cache: false
+      - name: Check PetalFlow lifecycle contract
+        run: ./tests/petalflow_lifecycle_contract.sh
+      - name: Download locked Go modules
+        working-directory: integrations/petalflow
+        run: |
+          go mod download
+          go mod verify
+      - name: Vet lifecycle nodes
+        working-directory: integrations/petalflow
+        run: go vet ./...
+      - name: Test lifecycle nodes and guard
+        working-directory: integrations/petalflow
+        run: go test -race ./...
+
   authenticated-identity:
     name: Authenticated request identity
     runs-on: ubuntu-24.04

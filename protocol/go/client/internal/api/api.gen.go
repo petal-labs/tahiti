@@ -331,7 +331,16 @@ type CreateSandboxParams struct {
 	// TahitiProtocolVersion Requested major and minor protocol version.
 	TahitiProtocolVersion RequestedProtocolVersion `json:"Tahiti-Protocol-Version"`
 
-	// IdempotencyKey Workspace-scoped key for durable acquisition deduplication.
+	// IdempotencyKey Workspace-scoped key for durable acquisition deduplication; release names the acquisition by the same key.
+	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
+}
+
+// ReleaseSandboxParams defines parameters for ReleaseSandbox.
+type ReleaseSandboxParams struct {
+	// TahitiProtocolVersion Requested major and minor protocol version.
+	TahitiProtocolVersion RequestedProtocolVersion `json:"Tahiti-Protocol-Version"`
+
+	// IdempotencyKey Workspace-scoped key for durable acquisition deduplication; release names the acquisition by the same key.
 	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
 }
 
@@ -474,6 +483,14 @@ type ClientInterface interface {
 	// CreateSandbox performs a POST /v1/sandboxes (the `CreateSandbox` operationId) request.
 	// Takes a body of the `application/json` content type.
 	CreateSandbox(ctx context.Context, params *CreateSandboxParams, body CreateSandboxJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// ReleaseSandbox performs a POST /v1/sandboxes/{sandbox_id}/release (the `ReleaseSandbox` operationId) request.
+	//
+	// Releases the claim made by the createSandbox call with the same
+	// Idempotency-Key for this sandbox. Release is idempotent: a claim that
+	// is already released, has expired, or never existed reports `stopped`,
+	// so retries and crash recovery can always release.
+	ReleaseSandbox(ctx context.Context, sandboxId Identifier, params *ReleaseSandboxParams, reqEditors ...RequestEditorFn) (*http.Response, error)
 }
 
 // ExecSandboxWithBody performs a POST /v1/exec (the `ExecSandbox` operationId) request,
@@ -637,6 +654,24 @@ func (c *Client) CreateSandboxWithBody(ctx context.Context, params *CreateSandbo
 // Takes a body of the `application/json` content type.
 func (c *Client) CreateSandbox(ctx context.Context, params *CreateSandboxParams, body CreateSandboxJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewCreateSandboxRequest(c.Server, params, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// ReleaseSandbox performs a POST /v1/sandboxes/{sandbox_id}/release (the `ReleaseSandbox` operationId) request.
+//
+// Releases the claim made by the createSandbox call with the same
+// Idempotency-Key for this sandbox. Release is idempotent: a claim that
+// is already released, has expired, or never existed reports `stopped`,
+// so retries and crash recovery can always release.
+func (c *Client) ReleaseSandbox(ctx context.Context, sandboxId Identifier, params *ReleaseSandboxParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewReleaseSandboxRequest(c.Server, sandboxId, params)
 	if err != nil {
 		return nil, err
 	}
@@ -1021,6 +1056,62 @@ func NewCreateSandboxRequestWithBody(server string, params *CreateSandboxParams,
 	return req, nil
 }
 
+// NewReleaseSandboxRequest constructs an http.Request for the ReleaseSandbox method
+func NewReleaseSandboxRequest(server string, sandboxId Identifier, params *ReleaseSandboxParams) (*http.Request, error) {
+	var err error
+
+	var pathParam0 string
+
+	pathParam0, err = runtime.StyleParamWithOptions("simple", false, "sandbox_id", sandboxId, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := fmt.Sprintf("/v1/sandboxes/%s/release", pathParam0)
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodPost, queryURL.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+
+	if params != nil {
+
+		var headerParam0 string
+
+		headerParam0, err = runtime.StyleParamWithOptions("simple", false, "Tahiti-Protocol-Version", params.TahitiProtocolVersion, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationHeader, Type: "string", Format: ""})
+		if err != nil {
+			return nil, err
+		}
+
+		req.Header.Set("Tahiti-Protocol-Version", headerParam0)
+
+		var headerParam1 string
+
+		headerParam1, err = runtime.StyleParamWithOptions("simple", false, "Idempotency-Key", params.IdempotencyKey, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationHeader, Type: "string", Format: ""})
+		if err != nil {
+			return nil, err
+		}
+
+		req.Header.Set("Idempotency-Key", headerParam1)
+
+	}
+
+	return req, nil
+}
+
 func (c *Client) applyEditors(ctx context.Context, req *http.Request, additionalEditors []RequestEditorFn) error {
 	for _, r := range c.RequestEditors {
 		if err := r(ctx, req); err != nil {
@@ -1129,6 +1220,16 @@ type ClientWithResponsesInterface interface {
 	// CreateSandboxWithResponse performs a POST /v1/sandboxes (the `CreateSandbox` operationId) request.
 	// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
 	CreateSandboxWithResponse(ctx context.Context, params *CreateSandboxParams, body CreateSandboxJSONRequestBody, reqEditors ...RequestEditorFn) (*CreateSandboxResponse, error)
+
+	// ReleaseSandboxWithResponse performs a POST /v1/sandboxes/{sandbox_id}/release (the `ReleaseSandbox` operationId) request.
+	//
+	// Releases the claim made by the createSandbox call with the same
+	// Idempotency-Key for this sandbox. Release is idempotent: a claim that
+	// is already released, has expired, or never existed reports `stopped`,
+	// so retries and crash recovery can always release.
+	//
+	// Returns a wrapper object for the known response body format(s).
+	ReleaseSandboxWithResponse(ctx context.Context, sandboxId Identifier, params *ReleaseSandboxParams, reqEditors ...RequestEditorFn) (*ReleaseSandboxResponse, error)
 }
 
 // ExecSandboxResponse202Headers the declared response headers of an HTTP 202 response for ExecSandbox
@@ -1698,6 +1799,82 @@ func (r CreateSandboxResponse) ContentType() string {
 	return ""
 }
 
+// ReleaseSandboxResponse200Headers the declared response headers of an HTTP 200 response for ReleaseSandbox
+type ReleaseSandboxResponse200Headers struct {
+	TahitiProtocolVersion string
+}
+
+type ReleaseSandboxResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON200 the response for an HTTP 200 `application/json` response
+	JSON200 *SandboxStatus
+	// JSON400 the response for an HTTP 400 `application/json` response
+	JSON400 *InvalidRequest
+	// JSON401 the response for an HTTP 401 `application/json` response
+	JSON401 *Unauthenticated
+	// JSON403 the response for an HTTP 403 `application/json` response
+	JSON403 *Forbidden
+	// JSON426 the response for an HTTP 426 `application/json` response
+	JSON426 *IncompatibleVersion
+	// Headers200 the parsed response headers for an HTTP 200 response
+	Headers200 *ReleaseSandboxResponse200Headers
+}
+
+// GetJSON200 returns the response for an HTTP 200 `application/json` response
+func (r ReleaseSandboxResponse) GetJSON200() *SandboxStatus {
+	return r.JSON200
+}
+
+// GetJSON400 returns the response for an HTTP 400 `application/json` response
+func (r ReleaseSandboxResponse) GetJSON400() *InvalidRequest {
+	return r.JSON400
+}
+
+// GetJSON401 returns the response for an HTTP 401 `application/json` response
+func (r ReleaseSandboxResponse) GetJSON401() *Unauthenticated {
+	return r.JSON401
+}
+
+// GetJSON403 returns the response for an HTTP 403 `application/json` response
+func (r ReleaseSandboxResponse) GetJSON403() *Forbidden {
+	return r.JSON403
+}
+
+// GetJSON426 returns the response for an HTTP 426 `application/json` response
+func (r ReleaseSandboxResponse) GetJSON426() *IncompatibleVersion {
+	return r.JSON426
+}
+
+// GetBody returns the raw response body bytes
+func (r ReleaseSandboxResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r ReleaseSandboxResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r ReleaseSandboxResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r ReleaseSandboxResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
 // ExecSandboxWithBodyWithResponse performs a POST /v1/exec (the `ExecSandbox` operationId) request,
 // with any type of body and a specified content type.
 //
@@ -1833,6 +2010,22 @@ func (c *ClientWithResponses) CreateSandboxWithResponse(ctx context.Context, par
 		return nil, err
 	}
 	return ParseCreateSandboxResponse(rsp)
+}
+
+// ReleaseSandboxWithResponse performs a POST /v1/sandboxes/{sandbox_id}/release (the `ReleaseSandbox` operationId) request.
+//
+// Releases the claim made by the createSandbox call with the same
+// Idempotency-Key for this sandbox. Release is idempotent: a claim that
+// is already released, has expired, or never existed reports `stopped`,
+// so retries and crash recovery can always release.
+//
+// Returns a wrapper object for the known response body format(s).
+func (c *ClientWithResponses) ReleaseSandboxWithResponse(ctx context.Context, sandboxId Identifier, params *ReleaseSandboxParams, reqEditors ...RequestEditorFn) (*ReleaseSandboxResponse, error) {
+	rsp, err := c.ReleaseSandbox(ctx, sandboxId, params, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseReleaseSandboxResponse(rsp)
 }
 
 // ParseExecSandboxResponse parses an HTTP response from a ExecSandboxWithResponse call
@@ -2329,6 +2522,73 @@ func ParseCreateSandboxResponse(rsp *http.Response) (*CreateSandboxResponse, err
 	switch {
 	case rsp.StatusCode == 200:
 		var headers CreateSandboxResponse200Headers
+		if values := rsp.Header.Values("Tahiti-Protocol-Version"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "Tahiti-Protocol-Version", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: true, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.TahitiProtocolVersion = value
+		}
+		response.Headers200 = &headers
+	}
+
+	return response, nil
+}
+
+// ParseReleaseSandboxResponse parses an HTTP response from a ReleaseSandboxWithResponse call
+func ParseReleaseSandboxResponse(rsp *http.Response) (*ReleaseSandboxResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &ReleaseSandboxResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest SandboxStatus
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest InvalidRequest
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest Unauthenticated
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 403:
+		var dest Forbidden
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON403 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 426:
+		var dest IncompatibleVersion
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON426 = &dest
+
+	}
+
+	switch {
+	case rsp.StatusCode == 200:
+		var headers ReleaseSandboxResponse200Headers
 		if values := rsp.Header.Values("Tahiti-Protocol-Version"); len(values) > 0 {
 			var value string
 			if err := runtime.BindStyledParameterWithOptions("simple", "Tahiti-Protocol-Version", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: true, Type: "string", Format: ""}); err != nil {

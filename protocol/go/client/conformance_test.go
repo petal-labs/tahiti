@@ -67,6 +67,7 @@ type fixtureInput struct {
 	IdempotencyKey string          `json:"idempotency_key"`
 	Request        json.RawMessage `json:"request"`
 	LeaseID        string          `json:"lease_id"`
+	SandboxID      string          `json:"sandbox_id"`
 	Content        string          `json:"content"`
 }
 
@@ -191,6 +192,8 @@ func call(ctx context.Context, c *Client, operation string, input fixtureInput) 
 			return nil, err
 		}
 		return c.CreateSandbox(ctx, input.IdempotencyKey, spec)
+	case "release_sandbox":
+		return c.ReleaseSandbox(ctx, input.IdempotencyKey, input.SandboxID)
 	case "exec":
 		var request ExecRequest
 		if err := strictInput(input.Request, &request); err != nil {
