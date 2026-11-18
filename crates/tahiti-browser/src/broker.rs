@@ -12,13 +12,21 @@ use tahiti_driver::CancellationToken;
 use tahiti_manager::{Clock, LeaseTarget, ManagerErrorCode};
 use tahiti_protocol::Lease;
 
+use tahiti_broker::{
+    BrokerActionRequest, BrokerActionScope, BrokerCancellationToken, BrokerExecutionErrorCode,
+    BrokerRetrySafety,
+};
+
 use crate::{
-    AccessibilitySnapshot, ActionReport, BrowserActionError, BrowserAuditDecision,
-    BrowserAuditEvent, BrowserAuditSink, BrowserEgressProvider, BrowserElementId, BrowserError,
-    BrowserLauncher, BrowserLeaseVerifier, BrowserProcess, BrowserProfileKeyProvider,
-    BrowserProfileRecord, BrowserProfileStore, BrowserRequest, BrowserResponse, BrowserSessionId,
-    LaunchSpec, NavigationUrl, PageMetadata, ProfileStoreErrorCode,
+    AUTOFILL_ACTION, AUTOFILL_CONNECTOR, AccessibilitySnapshot, ActionReport, AutofillAuthority,
+    AutofillAuthorityError, AutofillAuthorityRef, AutofillField, BrowserActionError,
+    BrowserAuditDecision, BrowserAuditEvent, BrowserAuditSink, BrowserEgressProvider,
+    BrowserElementId, BrowserError, BrowserLauncher, BrowserLeaseVerifier, BrowserProcess,
+    BrowserProfileKeyProvider, BrowserProfileRecord, BrowserProfileStore, BrowserRequest,
+    BrowserResponse, BrowserSessionId, LaunchSpec, NavigationUrl, PageMetadata,
+    ProfileStoreErrorCode,
     api::{valid_option_label, valid_typed_text},
+    autofill::{BrowserAutofillConnector, FillRejection, FillTarget},
     egress_bridge::{EgressBridge, Refusal},
     model::{ProfileScope, SessionOwner},
     snapshot::{self, ElementTarget, SnapshotBuildError},
@@ -92,8 +100,8 @@ struct SnapshotState {
     elements: BTreeMap<BrowserElementId, ElementTarget>,
 }
 
-struct LiveSession {
-    process: Box<dyn BrowserProcess>,
+pub(crate) struct LiveSession {
+    pub(crate) process: Box<dyn BrowserProcess>,
     bridge: EgressBridge,
     generation: u64,
     snapshot: Option<SnapshotState>,
@@ -112,7 +120,7 @@ enum ActionKind {
     Interaction,
 }
 
-type SharedSession = Arc<Mutex<LiveSession>>;
+pub(crate) type SharedSession = Arc<Mutex<LiveSession>>;
 
 struct Session {
     owner: SessionOwner,
@@ -164,6 +172,7 @@ where
     audit: Arc<dyn BrowserAuditSink>,
     leases: Arc<dyn BrowserLeaseVerifier>,
     egress: Option<Arc<dyn BrowserEgressProvider>>,
+    autofill: Option<Arc<dyn AutofillAuthority>>,
     limits: BrowserLimits,
     sessions: Sessions,
     sequence: AtomicU64,
@@ -194,10 +203,20 @@ where
             audit,
             leases,
             egress: None,
+            autofill: None,
             limits,
             sessions: Mutex::new(BTreeMap::new()),
             sequence: AtomicU64::new(0),
         }
+    }
+
+    /// Lets sessions fill broker-held credentials through the credential
+    /// broker's authorization, approval, and revocation pipeline.
+    /// Without an authority every autofill fails with `autofill_unavailable`.
+    #[must_use]
+    pub fn with_autofill(mut self, authority: Arc<dyn AutofillAuthority>) -> Self {
+        self.autofill = Some(authority);
+        self
     }
 
     /// Lets sessions reach the network through lease-bound egress routes.
@@ -249,6 +268,18 @@ where
                     )?,
                 })
             }
+            action => self.handle_action(authorization, action, cancellation),
+        }
+    }
+
+    /// Executes a page action request: navigation, element actions, autofill.
+    fn handle_action(
+        &self,
+        authorization: &AuthorizationContext,
+        request: &BrowserRequest,
+        cancellation: &CancellationToken,
+    ) -> Result<BrowserResponse, BrowserError> {
+        match request {
             BrowserRequest::Navigate {
                 session_id,
                 lease_id,
@@ -297,6 +328,27 @@ where
                 )?;
                 Ok(BrowserResponse::ActionCompleted { page })
             }
+            BrowserRequest::Autofill {
+                session_id,
+                lease_id,
+                sandbox_id,
+                element_id,
+                field,
+                request_id,
+                credential_id,
+                grant_id,
+            } => {
+                let page = self.autofill(
+                    authorization,
+                    session_id,
+                    &lease_target(lease_id, sandbox_id)?,
+                    element_id,
+                    *field,
+                    &AutofillAuthorityRef::new(request_id, credential_id, grant_id)?,
+                    cancellation,
+                )?;
+                Ok(BrowserResponse::ActionCompleted { page })
+            }
             BrowserRequest::SelectOption {
                 session_id,
                 lease_id,
@@ -314,6 +366,10 @@ where
                 )?;
                 Ok(BrowserResponse::ActionCompleted { page })
             }
+            BrowserRequest::StartBlankPage {}
+            | BrowserRequest::PageMetadata { .. }
+            | BrowserRequest::StopSession { .. }
+            | BrowserRequest::AccessibilitySnapshot { .. } => Err(BrowserError::invalid_request()),
         }
     }
 
@@ -376,6 +432,8 @@ where
             session_id: &session_id,
             armed: true,
         };
+        crate::profile::enforce_preferences(mount.path())
+            .map_err(|_error| BrowserError::profile_unavailable())?;
         let bridge = EgressBridge::start().ok_or_else(BrowserError::launch_failed)?;
         let (proxy_username, proxy_password) = bridge.credentials();
         let spec = LaunchSpec::new(mount.path(), bridge.address(), bridge.authority_pin())
@@ -706,6 +764,149 @@ where
             cancellation,
             |process, target| process.select_option(target, option, cancellation),
         )
+    }
+
+    /// Fills one broker-held credential field into an element of the page.
+    ///
+    /// The fill is authorized by the credential broker for the exact page
+    /// origin and field, consumes one use of its approval grant, and is
+    /// re-checked against the bound document immediately before typing. The
+    /// value is never returned, audited, or logged.
+    ///
+    /// # Errors
+    ///
+    /// `autofill_denied` for any policy, grant, revocation, origin, or page
+    /// change; `element_not_actionable` for another field kind;
+    /// `credential_unavailable` for key-manager failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn autofill(
+        &self,
+        authorization: &AuthorizationContext,
+        session_id: &BrowserSessionId,
+        lease_target: &LeaseTarget,
+        element_id: &BrowserElementId,
+        field: AutofillField,
+        references: &AutofillAuthorityRef,
+        cancellation: &CancellationToken,
+    ) -> Result<PageMetadata, BrowserError> {
+        let (owner, now) = self.authorized(authorization, cancellation)?;
+        let (profile_id, shared) = self.owned_session(&owner, session_id, now)?;
+        self.verified_lease(authorization, lease_target, &owner, &profile_id, now)?;
+        let Some(authority) = self.autofill.as_ref() else {
+            self.record(BrowserAuditDecision::Denied, &owner, &profile_id, now)?;
+            return Err(BrowserError::autofill_unavailable());
+        };
+        let (backend_node_id, document_id, origin) = self.autofill_target(
+            &shared,
+            lease_target,
+            element_id,
+            &owner,
+            &profile_id,
+            now,
+            cancellation,
+        )?;
+        let request = BrokerActionScope::new(
+            references.credential_id(),
+            AUTOFILL_CONNECTOR,
+            AUTOFILL_ACTION,
+            field.resource(),
+            &origin,
+        )
+        .and_then(|scope| {
+            BrokerActionRequest::new(
+                references.request_id(),
+                lease_target.lease_id(),
+                lease_target.sandbox_id(),
+                scope,
+            )
+        })
+        .map_err(|_error| BrowserError::invalid_request())?;
+        let approved = match authority.approve(authorization, &request, references.grant_id()) {
+            Ok(approved) => approved,
+            Err(error) => {
+                self.record(BrowserAuditDecision::Denied, &owner, &profile_id, now)?;
+                return Err(match error {
+                    AutofillAuthorityError::Denied => BrowserError::autofill_denied(),
+                    AutofillAuthorityError::Unavailable => BrowserError::autofill_unavailable(),
+                });
+            }
+        };
+        // The grant use is already burned: a failed record aborts the fill,
+        // preferring denial over an unaudited secret use (ADR-026).
+        self.record(
+            BrowserAuditDecision::AutofillAuthorized,
+            &owner,
+            &profile_id,
+            now,
+        )?;
+        let broker_cancellation = BrokerCancellationToken::new();
+        if cancellation.is_cancelled() {
+            broker_cancellation.cancel();
+        }
+        let connector = Arc::new(BrowserAutofillConnector::armed(FillTarget {
+            live: shared.clone(),
+            backend_node_id,
+            document_id,
+            origin,
+            field,
+        }));
+        if let Err(error) = authority.execute(approved, connector.clone(), &broker_cancellation) {
+            let mapped = autofill_error(&error, connector.rejection());
+            self.record(BrowserAuditDecision::Denied, &owner, &profile_id, now)?;
+            return Err(mapped);
+        }
+        let mut live = shared
+            .lock()
+            .map_err(|_error| BrowserError::action_uncertain())?;
+        live.process
+            .page_metadata(cancellation)
+            .map_err(|_error| BrowserError::action_uncertain())
+    }
+
+    /// Resolves the fill target under the session lock: the element (which
+    /// must be editable), the page's https origin, and its document.
+    #[allow(clippy::too_many_arguments)]
+    fn autofill_target(
+        &self,
+        shared: &SharedSession,
+        lease_target: &LeaseTarget,
+        element_id: &BrowserElementId,
+        owner: &SessionOwner,
+        profile_id: &str,
+        now: u64,
+        cancellation: &CancellationToken,
+    ) -> Result<(i64, String, String), BrowserError> {
+        let mut live = shared
+            .lock()
+            .map_err(|_error| BrowserError::browser_unavailable())?;
+        let target = self.resolve_locked(
+            &mut live,
+            lease_target,
+            element_id,
+            owner,
+            profile_id,
+            now,
+            cancellation,
+        )?;
+        if !TYPEABLE_ROLES.contains(&target.role.as_str()) {
+            self.record(BrowserAuditDecision::Denied, owner, profile_id, now)?;
+            return Err(BrowserError::element_not_actionable());
+        }
+        let origin = live
+            .process
+            .page_metadata(cancellation)
+            .ok()
+            .and_then(|page| NavigationUrl::parse(page.url()).ok())
+            .map(|url| url.origin().to_owned());
+        let Some(origin) = origin else {
+            self.record(BrowserAuditDecision::Denied, owner, profile_id, now)?;
+            return Err(BrowserError::autofill_denied());
+        };
+        let document_id = live
+            .process
+            .document_id(cancellation)
+            .map_err(|_error| cancelled_or(cancellation, BrowserError::browser_unavailable()))?;
+        Ok((target.backend_node_id, document_id, origin))
     }
 
     /// The shared action pipeline: identity, session ownership, live lease,
@@ -1131,6 +1332,33 @@ fn record_matches(
         && record.key_reference() == desired.key_reference()
         && record.encrypted_at_rest()
         && !record.abandoned()
+}
+
+/// Maps a credential-broker execution failure to the browser's stable codes.
+fn autofill_error(
+    error: &tahiti_broker::BrokerExecutionError,
+    rejection: Option<FillRejection>,
+) -> BrowserError {
+    match (error.code(), rejection) {
+        (BrokerExecutionErrorCode::ConnectorRejected, Some(FillRejection::NotActionable)) => {
+            BrowserError::element_not_actionable()
+        }
+        (BrokerExecutionErrorCode::ConnectorRejected, Some(FillRejection::Stale)) => {
+            BrowserError::element_expired()
+        }
+        (BrokerExecutionErrorCode::ConnectorRejected | BrokerExecutionErrorCode::Revoked, _) => {
+            BrowserError::autofill_denied()
+        }
+        (
+            BrokerExecutionErrorCode::CredentialUnavailable
+            | BrokerExecutionErrorCode::CredentialRefreshFailed
+            | BrokerExecutionErrorCode::TokenInvalid,
+            _,
+        ) => BrowserError::credential_unavailable(),
+        (BrokerExecutionErrorCode::Cancelled, _) => BrowserError::cancelled(),
+        _ if error.retry_safety() == BrokerRetrySafety::Unsafe => BrowserError::action_uncertain(),
+        _ => BrowserError::autofill_unavailable(),
+    }
 }
 
 fn lease_target(lease_id: &str, sandbox_id: &str) -> Result<LeaseTarget, BrowserError> {

@@ -552,3 +552,57 @@ fn policy_outage_is_audited_and_explicitly_safe_to_retry() {
         Some(BrokerDenialReason::PolicyUnavailable)
     );
 }
+
+#[test]
+fn shared_lease_manager_releases_are_seen_by_the_authorizer() {
+    let clock = FakeClock::new(NOW_MS);
+    let manager =
+        Arc::new(LeaseManager::open(MemoryStateStore::new(), clock.clone()).expect("manager"));
+    let alice = owner("tenant-a", "workspace-a", "run-a", u64::MAX);
+    manager
+        .acquire(
+            &alice,
+            &LeaseRequest::new("lease-a", "sandbox-a", LEASE_MS).expect("lease request"),
+        )
+        .expect("lease acquisition");
+    let scope = action_scope(
+        CONNECTION_A,
+        "github",
+        "repositories.read",
+        RESOURCE,
+        DESTINATION,
+    );
+    let audit = Arc::new(MemoryBrokerAuditSink::new());
+    let authorizer = BrokerAuthorizer::with_shared_manager(
+        manager.clone(),
+        CredentialCatalog::try_new([ApprovedCredential::new(
+            "tenant-a",
+            CONNECTION_A,
+            "github",
+            "Test GitHub",
+        )
+        .expect("credential")])
+        .expect("catalog"),
+        BrokerPolicy::try_new([BrokerRule::new(
+            BrokerIdentityScope::new("tenant-a", "workspace-a", "run-a").expect("identity scope"),
+            scope.clone(),
+        )])
+        .expect("policy"),
+        audit.clone(),
+    );
+    let allowed = request("lease-a", "sandbox-a", scope);
+    authorizer
+        .authorize(&alice, &allowed)
+        .expect("live shared lease");
+    manager
+        .release(
+            &alice,
+            &tahiti_manager::LeaseTarget::new("lease-a", "sandbox-a").expect("target"),
+        )
+        .expect("release through the shared manager");
+    assert_denied(
+        authorizer.authorize(&alice, &allowed),
+        BrokerDenialReason::InactiveLease,
+        &audit,
+    );
+}

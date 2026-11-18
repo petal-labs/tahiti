@@ -1626,6 +1626,8 @@ dependencies = [
  "serde_json",
  "sha2",
  "tahiti-auth",
+ "tahiti-broker",
+ "tahiti-credentials",
  "tahiti-driver",
  "tahiti-egress",
  "tahiti-guest-channel",
@@ -1633,6 +1635,7 @@ dependencies = [
  "tahiti-protocol",
  "tokio",
  "tokio-rustls",
+ "zeroize",
 ]
 
 [[package]]

@@ -20,6 +20,7 @@ pub enum BrowserAuditDecision {
     ClickAuthorized,
     TypeAuthorized,
     SelectAuthorized,
+    AutofillAuthorized,
     Denied,
 }
 

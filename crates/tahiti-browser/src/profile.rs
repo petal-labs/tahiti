@@ -2,7 +2,7 @@ use std::{
     collections::BTreeMap,
     error::Error,
     fmt, fs,
-    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -445,4 +445,121 @@ fn verify_private_directory(path: &Path) -> Result<(), ProfileStoreError> {
         return Err(ProfileStoreError::unavailable());
     }
     Ok(())
+}
+
+/// Chromium preferences the broker enforces before every launch: the browser
+/// must never save, auto-sign-in with, or autofill credentials or form data
+/// itself. Saved passwords would outlive the broker's grants, expiry, and
+/// revocation (ADR-035).
+const ENFORCED_PREFERENCES: [(&[&str], bool); 5] = [
+    (&["credentials_enable_service"], false),
+    (&["credentials_enable_autosignin"], false),
+    (&["profile", "password_manager_enabled"], false),
+    (&["autofill", "profile_enabled"], false),
+    (&["autofill", "credit_card_enabled"], false),
+];
+const MAX_PREFERENCES_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Merges the enforced settings into `<profile>/Default/Preferences`.
+///
+/// Existing settings are kept; unreadable, oversized, or non-object files are
+/// replaced. Symlinks are refused and files are written atomically, `0600`.
+pub(crate) fn enforce_preferences(profile: &Path) -> Result<(), ProfileStoreError> {
+    let default = profile.join("Default");
+    match fs::DirBuilder::new().mode(PROFILE_MODE).create(&default) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(_error) => return Err(ProfileStoreError::unavailable()),
+    }
+    let metadata =
+        fs::symlink_metadata(&default).map_err(|_error| ProfileStoreError::unavailable())?;
+    if !metadata.is_dir() {
+        return Err(ProfileStoreError::unavailable());
+    }
+    let path = default.join("Preferences");
+    let existing = fs::symlink_metadata(&path)
+        .ok()
+        .filter(|metadata| metadata.is_file() && metadata.len() <= MAX_PREFERENCES_BYTES)
+        .and_then(|_metadata| fs::read(&path).ok())
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .filter(serde_json::Value::is_object);
+    let mut preferences = existing.unwrap_or_else(|| serde_json::json!({}));
+    for (keys, value) in ENFORCED_PREFERENCES {
+        let (last, parents) = keys
+            .split_last()
+            .ok_or_else(ProfileStoreError::unavailable)?;
+        let mut node = &mut preferences;
+        for key in parents {
+            if !node[*key].is_object() {
+                node[*key] = serde_json::json!({});
+            }
+            node = &mut node[*key];
+        }
+        node[*last] = serde_json::Value::Bool(value);
+    }
+    let bytes =
+        serde_json::to_vec(&preferences).map_err(|_error| ProfileStoreError::unavailable())?;
+    let staging = default.join(".Preferences.tahiti");
+    let _stale = fs::remove_file(&staging);
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&staging)
+        .map_err(|_error| ProfileStoreError::unavailable())?;
+    std::io::Write::write_all(&mut file, &bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|_error| ProfileStoreError::unavailable())?;
+    fs::rename(&staging, &path).map_err(|_error| ProfileStoreError::unavailable())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs, os::unix::fs::symlink};
+
+    use super::enforce_preferences;
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("tahiti-preferences-{name}-{}", std::process::id()));
+        let _ignored = fs::remove_dir_all(&path);
+        fs::create_dir(&path).expect("scratch");
+        path
+    }
+
+    #[test]
+    fn credential_saving_is_disabled_and_other_settings_are_kept() {
+        let profile = scratch("merge");
+        fs::create_dir(profile.join("Default")).expect("default");
+        fs::write(
+            profile.join("Default/Preferences"),
+            br#"{"profile":{"password_manager_enabled":true,"name":"kept"},"homepage":"x"}"#,
+        )
+        .expect("existing");
+        enforce_preferences(&profile).expect("enforce");
+        let preferences: serde_json::Value =
+            serde_json::from_slice(&fs::read(profile.join("Default/Preferences")).expect("read"))
+                .expect("json");
+        assert_eq!(preferences["credentials_enable_service"], false);
+        assert_eq!(preferences["credentials_enable_autosignin"], false);
+        assert_eq!(preferences["profile"]["password_manager_enabled"], false);
+        assert_eq!(preferences["autofill"]["profile_enabled"], false);
+        assert_eq!(preferences["profile"]["name"], "kept");
+        assert_eq!(preferences["homepage"], "x");
+
+        fs::write(profile.join("Default/Preferences"), b"not json").expect("corrupt");
+        enforce_preferences(&profile).expect("replace corrupt");
+        let _ignored = fs::remove_dir_all(&profile);
+    }
+
+    #[test]
+    fn symlinked_profile_directories_are_refused() {
+        let profile = scratch("symlink");
+        let elsewhere = scratch("target");
+        symlink(&elsewhere, profile.join("Default")).expect("symlink");
+        assert!(enforce_preferences(&profile).is_err());
+        assert!(!elsewhere.join("Preferences").exists());
+        let _ignored = fs::remove_dir_all(&profile);
+        let _ignored = fs::remove_dir_all(&elsewhere);
+    }
 }

@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use tahiti_driver::CancellationToken;
 
 use crate::{
-    ActionReport, BrowserActionError, BrowserError, BrowserLauncher, BrowserProcess,
+    ActionReport, AutofillField, BrowserActionError, BrowserError, BrowserLauncher, BrowserProcess,
     BrowserProcessError, LaunchSpec, NavigationUrl, PageMetadata, RawAccessibilityTree,
     model::MAX_TITLE_BYTES, navigation::NavigationPolicy, snapshot::valid_document_id,
 };
@@ -42,6 +42,8 @@ const SETTLE_WINDOW: Duration = Duration::from_millis(400);
 /// way on every platform.
 const FETCH_PATTERNS: &str = r#"[{"urlPattern":"*","requestStage":"Request"},{"urlPattern":"*","resourceType":"Document","requestStage":"Response"}]"#;
 /// Broker-owned page functions; callers never supply script.
+const INPUT_TYPE: &str =
+    "function () { return this instanceof HTMLInputElement ? this.type : ''; }";
 const SELECT_CONTENTS: &str =
     "function () { if (typeof this.select === 'function') { this.select(); } }";
 const SELECT_OPTION: &str = "function (label) { \
@@ -929,6 +931,69 @@ impl BrowserProcess for ChromiumProcess {
             return Err(BrowserActionError::NotActionable);
         }
         self.settle(&session, &before, deadline, cancellation)
+    }
+
+    fn fill_secret(
+        &mut self,
+        backend_node_id: i64,
+        field: AutofillField,
+        secret: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<ActionReport, BrowserActionError> {
+        let (session, _before, deadline) = self.begin_action(cancellation)?;
+        let object = self.resolve_object(backend_node_id, &session, deadline, cancellation)?;
+        let kind = self.page_call(
+            "Runtime.callFunctionOn",
+            &json!({"objectId": object, "functionDeclaration": INPUT_TYPE, "returnByValue": true}),
+            &session,
+            deadline,
+            cancellation,
+            BrowserActionError::ElementStale,
+        );
+        let accepted = kind
+            .as_ref()
+            .ok()
+            .and_then(|kind| kind["result"]["value"].as_str())
+            .is_some_and(|kind| field.accepts(kind));
+        if !accepted {
+            self.send_only(
+                "Runtime.releaseObject",
+                &json!({"objectId": object}),
+                Some(&session),
+            );
+            return Err(kind.err().unwrap_or(BrowserActionError::NotActionable));
+        }
+        self.page_call(
+            "DOM.focus",
+            &json!({"backendNodeId": backend_node_id}),
+            &session,
+            deadline,
+            cancellation,
+            BrowserActionError::ElementStale,
+        )?;
+        self.page_call(
+            "Runtime.callFunctionOn",
+            &json!({"objectId": object, "functionDeclaration": SELECT_CONTENTS}),
+            &session,
+            deadline,
+            cancellation,
+            BrowserActionError::ElementStale,
+        )?;
+        self.send_only(
+            "Runtime.releaseObject",
+            &json!({"objectId": object}),
+            Some(&session),
+        );
+        // The secret crosses only the broker's private CDP pipe.
+        self.page_call(
+            "Input.insertText",
+            &json!({"text": secret}),
+            &session,
+            deadline,
+            cancellation,
+            BrowserActionError::Unavailable,
+        )?;
+        Ok(ActionReport::default())
     }
 
     #[cfg(feature = "test-fixtures")]
