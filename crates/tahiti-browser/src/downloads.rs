@@ -103,6 +103,16 @@ pub struct DownloadGate {
 }
 
 impl DownloadGate {
+    /// A gate for unit tests of the browser's download enforcement.
+    #[cfg(test)]
+    pub(crate) fn for_test(origins: &[&str], max_bytes: u64) -> Self {
+        Self {
+            origins: origins.iter().map(|origin| (*origin).to_owned()).collect(),
+            max_bytes,
+            directory: PathBuf::from("/nonexistent"),
+        }
+    }
+
     /// The session's private download directory; Chromium writes only here.
     #[must_use]
     pub fn directory(&self) -> &Path {

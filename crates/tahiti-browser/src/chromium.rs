@@ -5,7 +5,11 @@ use std::{
     os::unix::{fs::PermissionsExt, process::CommandExt},
     path::PathBuf,
     process::{Child, Command, Stdio},
-    sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        mpsc::{self, Receiver, RecvTimeoutError, Sender},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -27,6 +31,10 @@ const CDP_COMMAND_FD: i32 = 3;
 const CDP_REPLY_FD: i32 = 4;
 /// Bounds every CDP reply, including accessibility trees of hostile pages.
 const MAX_CDP_MESSAGE_BYTES: u64 = 4 * 1024 * 1024;
+/// Undelivered CDP bytes the reader may queue while no broker call drains
+/// them. Past this the session fails closed; the reader keeps reading so
+/// download enforcement never stalls behind the queue.
+const MAX_QUEUED_CDP_BYTES: usize = 64 * 1024 * 1024;
 /// CDP traversal depth; deeper than the snapshot limit because ignored
 /// wrapper nodes are hoisted through before depth is counted.
 const MAX_AX_FETCH_DEPTH: u64 = 128;
@@ -132,15 +140,20 @@ impl BrowserLauncher for ChromiumLauncher {
         let child = command.spawn().map_err(|_error| BrowserProcessError)?;
         // The command owns the child's pipe ends; close them so browser exit is observable.
         drop(command);
-        let (sender, messages) = mpsc::sync_channel(64);
+        let (sender, messages) = mpsc::channel();
+        let inbox = Inbox::new(MAX_QUEUED_CDP_BYTES);
+        let queue = inbox.clone();
+        let pipe = CommandPipe::new(commands);
+        let monitor = SharedMonitor::default();
+        let enforcement = (monitor.clone(), pipe.clone());
         let reader = thread::Builder::new()
             .name("tahiti-cdp-reader".to_owned())
-            .spawn(move || read_messages(replies, &sender));
+            .spawn(move || read_messages(replies, &sender, &queue, Some(&enforcement)));
         let mut process = ChromiumProcess {
             child: Some(child),
-            commands: Some(commands),
+            commands: pipe,
             messages,
-            next_id: 1,
+            inbox,
             timeout: self.timeout,
             page_session: None,
             page_target: None,
@@ -154,10 +167,8 @@ impl BrowserLauncher for ChromiumLauncher {
             popup_frames: BTreeSet::new(),
             popups_blocked: 0,
             pending_popups: BTreeMap::new(),
-            download_gate: None,
-            download_events: Vec::new(),
-            downloads_seen: BTreeSet::new(),
-            downloads_stopped: BTreeSet::new(),
+            monitor,
+            download_baseline: 0,
         };
         if reader.is_err() {
             let _ignored = process.terminate();
@@ -177,15 +188,14 @@ struct ActionFlags {
     navigation_started: bool,
     /// A main-frame document was answered with the egress proxy's refusal.
     egress_refused: bool,
-    /// A navigation turned into a download, so no new document will commit.
-    download_started: bool,
 }
 
 struct ChromiumProcess {
     child: Option<Child>,
-    commands: Option<PipeWriter>,
+    commands: CommandPipe,
     messages: Receiver<Result<Vec<u8>, BrowserProcessError>>,
-    next_id: u64,
+    /// Accounting for messages the reader has queued but no call has read.
+    inbox: Inbox,
     timeout: Duration,
     /// Flattened CDP session attached to the page target.
     page_session: Option<String>,
@@ -205,12 +215,10 @@ struct ChromiumProcess {
     /// Popups awaiting confirmation that their deny-all interception is on,
     /// keyed by the `Fetch.enable` request id.
     pending_popups: BTreeMap<u64, (String, String)>,
-    /// Download policy enforced while transfers run; `None` denies all.
-    download_gate: Option<DownloadGate>,
-    download_events: Vec<DownloadEvent>,
-    downloads_seen: BTreeSet<String>,
-    /// Downloads already blocked or cancelled; later progress is ignored.
-    downloads_stopped: BTreeSet<String>,
+    /// Download enforcement, shared with the reader thread.
+    monitor: SharedMonitor,
+    /// Downloads seen when the current action began.
+    download_baseline: usize,
 }
 
 impl ChromiumProcess {
@@ -231,21 +239,14 @@ impl ChromiumProcess {
         deadline: Instant,
         cancellation: &CancellationToken,
     ) -> Result<Value, BrowserProcessError> {
-        let id = self.next_id;
-        self.next_id += 1;
+        let id = self.commands.next_id();
         let mut request = json!({"id": id, "method": method, "params": params});
         if let Some(session) = session {
             request["sessionId"] = json!(session);
         }
-        let mut message = serde_json::to_vec(&request).map_err(|_error| BrowserProcessError)?;
-        message.push(0);
-        let commands = self.commands.as_mut().ok_or(BrowserProcessError)?;
-        commands
-            .write_all(&message)
-            .and_then(|()| commands.flush())
-            .map_err(|_error| BrowserProcessError)?;
+        self.commands.send(&request)?;
         loop {
-            if cancellation.is_cancelled() {
+            if cancellation.is_cancelled() || self.inbox.overflowed() {
                 return Err(BrowserProcessError);
             }
             let remaining = deadline
@@ -254,6 +255,7 @@ impl ChromiumProcess {
                 .ok_or(BrowserProcessError)?;
             match self.messages.recv_timeout(remaining.min(POLL_INTERVAL)) {
                 Ok(Ok(bytes)) => {
+                    self.inbox.delivered(bytes.len());
                     let reply: Value =
                         serde_json::from_slice(&bytes).map_err(|_error| BrowserProcessError)?;
                     if reply["id"].as_u64() != Some(id) {
@@ -361,18 +363,12 @@ impl ChromiumProcess {
 
     /// Sends a command whose reply is not awaited and returns its id.
     fn send_only(&mut self, method: &str, params: &Value, session: Option<&str>) -> u64 {
-        let id = self.next_id;
-        self.next_id += 1;
+        let id = self.commands.next_id();
         let mut request = json!({"id": id, "method": method, "params": params});
         if let Some(session) = session {
             request["sessionId"] = json!(session);
         }
-        if let (Ok(mut message), Some(commands)) =
-            (serde_json::to_vec(&request), self.commands.as_mut())
-        {
-            message.push(0);
-            let _ignored = commands.write_all(&message).and_then(|()| commands.flush());
-        }
+        let _ignored = self.commands.send(&request);
         id
     }
 
@@ -383,19 +379,6 @@ impl ChromiumProcess {
         if event["method"] == "Target.attachedToTarget" {
             self.attached(params);
             return;
-        }
-        if session.is_none() {
-            match event["method"].as_str() {
-                Some("Browser.downloadWillBegin") => {
-                    self.download_began(params);
-                    return;
-                }
-                Some("Browser.downloadProgress") => {
-                    self.download_progressed(params);
-                    return;
-                }
-                _ => {}
-            }
         }
         if let Some((child, target)) = event["id"]
             .as_u64()
@@ -453,6 +436,12 @@ impl ChromiumProcess {
         }
     }
 
+    /// A download began since the current action started: a navigation that
+    /// became a download never commits a new document.
+    fn download_started(&self) -> bool {
+        self.monitor.begun() > self.download_baseline
+    }
+
     /// The broker's origin policy or the egress proxy refused a document.
     const fn refused(&self) -> bool {
         self.flags.policy_denied || self.flags.egress_refused
@@ -504,77 +493,6 @@ impl ChromiumProcess {
             &json!({"requestId": request_id, "authChallengeResponse": response}),
             session,
         );
-    }
-
-    /// Judges a new download's origin before any byte is accepted.
-    fn download_began(&mut self, params: &Value) {
-        let Some(guid) = params["guid"]
-            .as_str()
-            .filter(|guid| crate::downloads::valid_guid(guid))
-            .map(str::to_owned)
-        else {
-            return;
-        };
-        if !self.downloads_seen.insert(guid.clone()) {
-            return;
-        }
-        self.flags.download_started = true;
-        let origin = DownloadGate::origin_of(params["url"].as_str().unwrap_or_default());
-        self.download_events.push(DownloadEvent::Started {
-            guid: guid.clone(),
-            origin: origin.clone(),
-        });
-        let reason = match &self.download_gate {
-            Some(gate) if !gate.admits(origin.as_deref()) => Some(DownloadBlock::UnapprovedOrigin),
-            Some(_gate) if self.downloads_seen.len() > crate::downloads::MAX_SESSION_DOWNLOADS => {
-                Some(DownloadBlock::LimitExceeded)
-            }
-            Some(_gate) => None,
-            None => Some(DownloadBlock::UnapprovedOrigin),
-        };
-        if let Some(reason) = reason {
-            self.stop_download(guid, reason);
-        }
-    }
-
-    /// Stops an over-size transfer and reports completion or interruption.
-    fn download_progressed(&mut self, params: &Value) {
-        let Some(guid) = params["guid"].as_str().map(str::to_owned) else {
-            return;
-        };
-        if !self.downloads_seen.contains(&guid) || self.downloads_stopped.contains(&guid) {
-            return;
-        }
-        let max = self
-            .download_gate
-            .as_ref()
-            .map_or(0, DownloadGate::max_bytes);
-        let total = params["totalBytes"].as_f64().unwrap_or_default();
-        let received = params["receivedBytes"].as_f64().unwrap_or_default();
-        #[allow(clippy::cast_precision_loss)]
-        let over = total > max as f64 || received > max as f64;
-        match params["state"].as_str() {
-            _ if over => self.stop_download(guid, DownloadBlock::TooLarge),
-            Some("completed") => {
-                self.downloads_stopped.insert(guid.clone());
-                self.download_events.push(DownloadEvent::Completed { guid });
-            }
-            Some("canceled") => {
-                self.downloads_stopped.insert(guid.clone());
-                self.download_events.push(DownloadEvent::Blocked {
-                    guid,
-                    reason: DownloadBlock::Interrupted,
-                });
-            }
-            _ => {}
-        }
-    }
-
-    fn stop_download(&mut self, guid: String, reason: DownloadBlock) {
-        self.send_only("Browser.cancelDownload", &json!({"guid": guid}), None);
-        self.downloads_stopped.insert(guid.clone());
-        self.download_events
-            .push(DownloadEvent::Blocked { guid, reason });
     }
 
     /// Closes a newly attached page target before it runs; resumes others.
@@ -668,7 +586,7 @@ impl ChromiumProcess {
                 break;
             }
             // A navigation that became a download never commits a document.
-            let settled = !self.flags.navigation_started || self.flags.download_started;
+            let settled = !self.flags.navigation_started || self.download_started();
             if settled && Instant::now() >= window {
                 break;
             }
@@ -723,6 +641,7 @@ impl ChromiumProcess {
             .loader_id(&session, deadline, cancellation)
             .map_err(|_error| BrowserActionError::Unavailable)?;
         self.flags = ActionFlags::default();
+        self.download_baseline = self.monitor.begun();
         self.popups_blocked = 0;
         Ok((session, before, deadline))
     }
@@ -1131,6 +1050,7 @@ impl BrowserProcess for ChromiumProcess {
             }),
             None => json!({"behavior": "deny"}),
         };
+        self.monitor.set_gate(gate.cloned());
         self.call_with(
             "Browser.setDownloadBehavior",
             &behavior,
@@ -1138,15 +1058,12 @@ impl BrowserProcess for ChromiumProcess {
             deadline,
             cancellation,
         )?;
-        self.download_gate = gate.cloned();
         Ok(())
     }
 
-    fn take_download_events(&mut self, cancellation: &CancellationToken) -> Vec<DownloadEvent> {
-        // A cheap round trip pumps any download events still in the pipe.
-        let deadline = Instant::now() + self.timeout;
-        let _pumped = self.call("Target.getTargets", deadline, cancellation);
-        std::mem::take(&mut self.download_events)
+    fn take_download_events(&mut self, _cancellation: &CancellationToken) -> Vec<DownloadEvent> {
+        // The reader thread enforces and records downloads continuously.
+        self.monitor.take_events()
     }
 
     #[cfg(feature = "test-fixtures")]
@@ -1166,7 +1083,7 @@ impl BrowserProcess for ChromiumProcess {
             return Ok(());
         }
         let deadline = Instant::now() + GRACEFUL_EXIT;
-        if let Some(mut commands) = self.commands.take() {
+        if let Some(mut commands) = self.commands.close() {
             let _ignored = commands
                 .write_all(br#"{"id":0,"method":"Browser.close","params":{}}"#)
                 .and_then(|()| commands.write_all(&[0]))
@@ -1192,14 +1109,241 @@ impl BrowserProcess for ChromiumProcess {
 
 impl Drop for ChromiumProcess {
     fn drop(&mut self) {
-        self.commands = None;
+        drop(self.commands.close());
         self.kill_group();
+    }
+}
+
+/// The CDP command pipe, shared with the reader thread so download
+/// enforcement can cancel a transfer without waiting for a broker call.
+#[derive(Clone)]
+struct CommandPipe {
+    writer: Arc<Mutex<Option<PipeWriter>>>,
+    ids: Arc<AtomicU64>,
+}
+
+impl CommandPipe {
+    fn new(writer: PipeWriter) -> Self {
+        Self {
+            writer: Arc::new(Mutex::new(Some(writer))),
+            ids: Arc::new(AtomicU64::new(1)),
+        }
+    }
+
+    fn next_id(&self) -> u64 {
+        self.ids.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Writes one NUL-terminated command; messages never interleave.
+    fn send(&self, request: &Value) -> Result<(), BrowserProcessError> {
+        let mut message = serde_json::to_vec(request).map_err(|_error| BrowserProcessError)?;
+        message.push(0);
+        let mut writer = self.writer.lock().map_err(|_error| BrowserProcessError)?;
+        let pipe = writer.as_mut().ok_or(BrowserProcessError)?;
+        pipe.write_all(&message)
+            .and_then(|()| pipe.flush())
+            .map_err(|_error| BrowserProcessError)
+    }
+
+    fn close(&self) -> Option<PipeWriter> {
+        self.writer.lock().ok().and_then(|mut writer| writer.take())
+    }
+}
+
+/// Download enforcement applied by the reader thread to every
+/// `Browser.download*` event as it arrives, whether or not a broker call is
+/// running, so an idle session cannot let a transfer run past its gate.
+#[derive(Default)]
+struct DownloadMonitor {
+    /// `None` denies every download.
+    gate: Option<DownloadGate>,
+    /// Tracked downloads: at most one past the session limit, which is
+    /// recorded as `limit_exceeded`; later ones are cancelled untracked.
+    seen: BTreeSet<String>,
+    /// Every download that began, tracked or not; settles navigations.
+    begun: usize,
+    /// Downloads already finished, blocked, or cancelled.
+    stopped: BTreeSet<String>,
+    events: Vec<DownloadEvent>,
+}
+
+impl DownloadMonitor {
+    fn observe(&mut self, method: &str, params: &Value, pipe: &CommandPipe) {
+        match method {
+            "Browser.downloadWillBegin" => self.began(params, pipe),
+            "Browser.downloadProgress" => self.progressed(params, pipe),
+            _ => {}
+        }
+    }
+
+    /// Judges a new download's origin before any byte is accepted.
+    fn began(&mut self, params: &Value, pipe: &CommandPipe) {
+        let Some(guid) = params["guid"]
+            .as_str()
+            .filter(|guid| crate::downloads::valid_guid(guid))
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        if self.seen.contains(&guid) {
+            return;
+        }
+        self.begun += 1;
+        if self.seen.len() > crate::downloads::MAX_SESSION_DOWNLOADS {
+            // Already reported `limit_exceeded`; keep state and events bounded.
+            cancel_download(pipe, &guid);
+            return;
+        }
+        self.seen.insert(guid.clone());
+        let origin = DownloadGate::origin_of(params["url"].as_str().unwrap_or_default());
+        self.events.push(DownloadEvent::Started {
+            guid: guid.clone(),
+            origin: origin.clone(),
+        });
+        let reason = match &self.gate {
+            Some(gate) if !gate.admits(origin.as_deref()) => Some(DownloadBlock::UnapprovedOrigin),
+            Some(_gate) if self.seen.len() > crate::downloads::MAX_SESSION_DOWNLOADS => {
+                Some(DownloadBlock::LimitExceeded)
+            }
+            Some(_gate) => None,
+            None => Some(DownloadBlock::UnapprovedOrigin),
+        };
+        if let Some(reason) = reason {
+            self.stop(guid, reason, pipe);
+        }
+    }
+
+    /// Cancels an over-size transfer at once; records completion or interruption.
+    fn progressed(&mut self, params: &Value, pipe: &CommandPipe) {
+        let Some(guid) = params["guid"].as_str().map(str::to_owned) else {
+            return;
+        };
+        if !self.seen.contains(&guid) || self.stopped.contains(&guid) {
+            return;
+        }
+        let max = self.gate.as_ref().map_or(0, DownloadGate::max_bytes);
+        let total = params["totalBytes"].as_f64().unwrap_or_default();
+        let received = params["receivedBytes"].as_f64().unwrap_or_default();
+        #[allow(clippy::cast_precision_loss)]
+        let over = total > max as f64 || received > max as f64;
+        match params["state"].as_str() {
+            _ if over => self.stop(guid, DownloadBlock::TooLarge, pipe),
+            Some("completed") => {
+                self.stopped.insert(guid.clone());
+                self.events.push(DownloadEvent::Completed { guid });
+            }
+            Some("canceled") => {
+                self.stopped.insert(guid.clone());
+                self.events.push(DownloadEvent::Blocked {
+                    guid,
+                    reason: DownloadBlock::Interrupted,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    /// Each tracked download records at most one terminal event.
+    fn stop(&mut self, guid: String, reason: DownloadBlock, pipe: &CommandPipe) {
+        cancel_download(pipe, &guid);
+        self.stopped.insert(guid.clone());
+        self.events.push(DownloadEvent::Blocked { guid, reason });
+    }
+}
+
+fn cancel_download(pipe: &CommandPipe, guid: &str) {
+    let _sent = pipe.send(&json!({
+        "id": pipe.next_id(),
+        "method": "Browser.cancelDownload",
+        "params": {"guid": guid},
+    }));
+}
+
+/// Byte accounting between the reader thread and the process. The channel is
+/// unbounded so the reader never blocks; this budget bounds its memory.
+#[derive(Clone)]
+struct Inbox {
+    limit: usize,
+    queued: Arc<AtomicUsize>,
+    overflowed: Arc<AtomicBool>,
+}
+
+impl Inbox {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            queued: Arc::new(AtomicUsize::new(0)),
+            overflowed: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Queues `item`, unless the budget is spent: then the session is marked
+    /// failed once and later messages are discarded. Returns `false` only
+    /// when the process side has gone away.
+    fn forward(
+        &self,
+        sender: &Sender<Result<Vec<u8>, BrowserProcessError>>,
+        item: Result<Vec<u8>, BrowserProcessError>,
+    ) -> bool {
+        if self.overflowed() {
+            return true;
+        }
+        let size = item.as_ref().map_or(0, Vec::len);
+        if self.queued.fetch_add(size, Ordering::AcqRel) + size > self.limit {
+            self.overflowed.store(true, Ordering::Release);
+            return sender.send(Err(BrowserProcessError)).is_ok();
+        }
+        sender.send(item).is_ok()
+    }
+
+    fn delivered(&self, size: usize) {
+        self.queued.fetch_sub(size, Ordering::AcqRel);
+    }
+
+    fn overflowed(&self) -> bool {
+        self.overflowed.load(Ordering::Acquire)
+    }
+}
+
+/// The monitor shared between the process and its reader thread.
+#[derive(Clone, Default)]
+struct SharedMonitor(Arc<Mutex<DownloadMonitor>>);
+
+impl SharedMonitor {
+    fn set_gate(&self, gate: Option<DownloadGate>) {
+        if let Ok(mut monitor) = self.0.lock() {
+            monitor.gate = gate;
+        }
+    }
+
+    fn begun(&self) -> usize {
+        self.0.lock().map_or(0, |monitor| monitor.begun)
+    }
+
+    fn take_events(&self) -> Vec<DownloadEvent> {
+        self.0.lock().map_or_else(
+            |_error| Vec::new(),
+            |mut monitor| std::mem::take(&mut monitor.events),
+        )
+    }
+
+    fn observe(&self, method: &str, params: &Value, pipe: &CommandPipe) {
+        if let Ok(mut monitor) = self.0.lock() {
+            monitor.observe(method, params, pipe);
+        }
     }
 }
 
 /// Splits NUL-delimited CDP messages. An oversized message is discarded and
 /// reported as an error, and reading continues with the next message.
-fn read_messages(replies: impl Read, sender: &SyncSender<Result<Vec<u8>, BrowserProcessError>>) {
+/// Browser-level download events are enforced here, immediately, and are not
+/// forwarded.
+fn read_messages(
+    replies: impl Read,
+    sender: &Sender<Result<Vec<u8>, BrowserProcessError>>,
+    inbox: &Inbox,
+    enforcement: Option<&(SharedMonitor, CommandPipe)>,
+) {
     let mut reader = BufReader::new(replies);
     loop {
         let mut message = Vec::new();
@@ -1210,7 +1354,7 @@ fn read_messages(replies: impl Read, sender: &SyncSender<Result<Vec<u8>, Browser
             Ok(0) | Err(_) => return,
             Ok(_) if message.last() != Some(&0) => {
                 drop(message);
-                if sender.send(Err(BrowserProcessError)).is_err()
+                if !inbox.forward(sender, Err(BrowserProcessError))
                     || !matches!(reader.skip_until(0), Ok(skipped) if skipped > 0)
                 {
                     return;
@@ -1218,12 +1362,30 @@ fn read_messages(replies: impl Read, sender: &SyncSender<Result<Vec<u8>, Browser
             }
             Ok(_) => {
                 message.pop();
-                if sender.send(Ok(message)).is_err() {
+                if let Some((monitor, pipe)) = enforcement
+                    && let Some((method, params)) = download_event(&message)
+                {
+                    monitor.observe(&method, &params, pipe);
+                    continue;
+                }
+                if !inbox.forward(sender, Ok(message)) {
                     return;
                 }
             }
         }
     }
+}
+
+/// A browser-level `Browser.download*` event, if `message` is one.
+fn download_event(message: &[u8]) -> Option<(String, Value)> {
+    const MARKER: &[u8] = b"\"Browser.download";
+    if !message.windows(MARKER.len()).any(|window| window == MARKER) {
+        return None;
+    }
+    let mut event: Value = serde_json::from_slice(message).ok()?;
+    let method = event["method"].as_str()?.to_owned();
+    (method.starts_with("Browser.download") && event.get("sessionId").is_none())
+        .then(|| (method, event["params"].take()))
 }
 
 /// The egress proxy's in-tunnel refusal: 403 with an empty body.
@@ -1269,7 +1431,171 @@ fn bounded_title(title: &str) -> &str {
 mod tests {
     use std::sync::mpsc;
 
-    use super::{MAX_CDP_MESSAGE_BYTES, read_messages};
+    use std::{io::Read, time::Duration};
+
+    use serde_json::json;
+
+    use super::{
+        CommandPipe, DownloadBlock, DownloadEvent, DownloadGate, Inbox, MAX_CDP_MESSAGE_BYTES,
+        SharedMonitor, read_messages,
+    };
+
+    const APPROVED: &str = "https://files.example.com";
+
+    fn begin(guid: &str, origin: &str) -> Vec<u8> {
+        let mut message = serde_json::to_vec(&json!({
+            "method": "Browser.downloadWillBegin",
+            "params": {"guid": guid, "url": format!("{origin}/file.bin")},
+        }))
+        .expect("event");
+        message.push(0);
+        message
+    }
+
+    /// A command pipe whose sent commands are counted by method.
+    fn counted_pipe() -> (CommandPipe, std::thread::JoinHandle<Vec<String>>) {
+        let (mut reader, writer) = std::io::pipe().expect("pipe");
+        let counter = std::thread::spawn(move || {
+            let mut sent = Vec::new();
+            reader.read_to_end(&mut sent).expect("read");
+            sent.split(|byte| *byte == 0)
+                .filter(|command| !command.is_empty())
+                .map(|command| {
+                    let command: serde_json::Value =
+                        serde_json::from_slice(command).expect("command");
+                    command["method"].as_str().expect("method").to_owned()
+                })
+                .collect()
+        });
+        (CommandPipe::new(writer), counter)
+    }
+
+    #[test]
+    fn reader_enforces_downloads_while_no_call_drains_replies() {
+        let monitor = SharedMonitor::default();
+        monitor.set_gate(Some(DownloadGate::for_test(&[APPROVED], 1024)));
+        let (pipe, counter) = counted_pipe();
+        let mut stream = Vec::new();
+        for index in 0..5_000 {
+            stream.extend_from_slice(
+                format!("{{\"method\":\"Page.lifecycleEvent\",\"params\":{{\"n\":{index}}}}}\0")
+                    .as_bytes(),
+            );
+        }
+        stream.extend_from_slice(&begin("late-download", "https://other.example.com"));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let enforcement = (monitor.clone(), pipe.clone());
+        let reader = std::thread::spawn(move || {
+            read_messages(
+                stream.as_slice(),
+                &sender,
+                &Inbox::new(1 << 20),
+                Some(&enforcement),
+            );
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !reader.is_finished() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            reader.is_finished(),
+            "the reader blocked on undrained replies"
+        );
+        reader.join().expect("reader");
+        assert_eq!(
+            monitor.take_events().last(),
+            Some(&DownloadEvent::Blocked {
+                guid: "late-download".to_owned(),
+                reason: DownloadBlock::UnapprovedOrigin,
+            })
+        );
+        drop(receiver);
+        drop(pipe.close());
+        assert_eq!(counter.join().expect("counter"), ["Browser.cancelDownload"]);
+    }
+
+    #[test]
+    fn an_exhausted_reply_budget_fails_closed_but_keeps_enforcing() {
+        let monitor = SharedMonitor::default();
+        monitor.set_gate(Some(DownloadGate::for_test(&[APPROVED], 1024)));
+        let (pipe, counter) = counted_pipe();
+        let inbox = Inbox::new(4 * 1024);
+        let mut stream = Vec::new();
+        for _index in 0..100 {
+            stream.extend_from_slice(&[b'x'; 100]);
+            stream.push(0);
+        }
+        stream.extend_from_slice(&begin("after-overflow", "https://other.example.com"));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        read_messages(
+            stream.as_slice(),
+            &sender,
+            &inbox,
+            Some(&(monitor.clone(), pipe.clone())),
+        );
+        drop(sender);
+        assert!(inbox.overflowed());
+        let delivered: Vec<_> = receiver.into_iter().collect();
+        assert!(
+            delivered.len() < 100,
+            "messages past the budget are discarded"
+        );
+        assert!(
+            delivered.last().is_some_and(Result::is_err),
+            "the session fails closed"
+        );
+        assert!(monitor.take_events().iter().any(|event| matches!(
+            event,
+            DownloadEvent::Blocked {
+                reason: DownloadBlock::UnapprovedOrigin,
+                ..
+            }
+        )));
+        drop(pipe.close());
+        assert_eq!(counter.join().expect("counter"), ["Browser.cancelDownload"]);
+    }
+
+    #[test]
+    fn downloads_past_the_session_limit_are_cancelled_with_bounded_state() {
+        let limit = crate::downloads::MAX_SESSION_DOWNLOADS;
+        let monitor = SharedMonitor::default();
+        monitor.set_gate(Some(DownloadGate::for_test(&[APPROVED], 1024)));
+        let (pipe, counter) = counted_pipe();
+        let mut stream = Vec::new();
+        for index in 0..1_000 {
+            stream.extend_from_slice(&begin(&format!("download-{index}"), APPROVED));
+        }
+        let (sender, _receiver) = std::sync::mpsc::channel();
+        read_messages(
+            stream.as_slice(),
+            &sender,
+            &Inbox::new(1 << 20),
+            Some(&(monitor.clone(), pipe.clone())),
+        );
+        assert_eq!(monitor.begun(), 1_000, "every download settles navigation");
+        let events = monitor.take_events();
+        assert!(events.len() <= 2 * (limit + 1), "tracking is bounded");
+        let exceeded = events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    DownloadEvent::Blocked {
+                        reason: DownloadBlock::LimitExceeded,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(exceeded, 1, "the limit is reported once, never dropped");
+        drop(pipe.close());
+        let cancels = counter.join().expect("counter");
+        assert_eq!(
+            cancels.len(),
+            1_000 - limit,
+            "every download past the limit is cancelled"
+        );
+    }
 
     #[test]
     fn oversized_cdp_message_is_skipped_without_stopping_the_reader() {
@@ -1277,8 +1603,8 @@ mod tests {
         let mut stream = vec![b'x'; oversized];
         stream.push(0);
         stream.extend_from_slice(b"{\"id\":2}\0");
-        let (sender, receiver) = mpsc::sync_channel(4);
-        read_messages(stream.as_slice(), &sender);
+        let (sender, receiver) = mpsc::channel();
+        read_messages(stream.as_slice(), &sender, &Inbox::new(usize::MAX), None);
         drop(sender);
         let messages: Vec<_> = receiver.into_iter().collect();
         assert_eq!(messages.len(), 2);
