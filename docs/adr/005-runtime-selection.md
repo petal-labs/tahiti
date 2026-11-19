@@ -2,6 +2,7 @@
 
 - Status: Accepted
 - Date: 2026-11-16
+- Amended: 2026-11-19 (enforced runtime profiles, issue #52)
 
 ## Decision
 
@@ -15,6 +16,30 @@ gVisor's `gvisor` RuntimeClass is approved only for comparative conformance and
 a clearly marked local developer mode. That mode is credential-free, cannot use
 production endpoints, is not production-safe, and requires explicit selection.
 No lower-isolation hosted tier is approved by this ADR.
+
+### Enforcement
+
+The Kubernetes driver enforces this decision in code:
+- **Two profiles.** `RuntimeProfile` has exactly two variants:
+  - `Production`: the `kata-qemu` RuntimeClass and `kata-qemu` handler, and
+    the default;
+  - `LocalDevelopmentGvisor`: the `gvisor` RuntimeClass and `runsc`
+    handler, selectable only with the typed
+    `Adr005LocalDevelopment::acknowledge_not_production()`.
+- **No string configuration.** No string configuration selects a runtime.
+- **Preflight on every create.** Each create reads the profile's
+  RuntimeClass. A missing class, an unreadable class, or a class whose
+  handler is not the profile's fails with `RuntimeUnavailable` before any
+  Sandbox exists.
+- **Labelled sandboxes.** Sandboxes carry their profile and class labels. One
+  found on another runtime, or relabelled, fails closed.
+- **Runtime audit.** Every create's runtime identity is recorded before the
+  Sandbox is created: profile, class, expected and observed handler,
+  isolation boundary, and whether it is production. If the audit fails,
+  nothing is created.
+
+Configuration, compatibility, upgrades, operating limits, and the live
+qualification procedure are in `docs/kata-production-profile.md`.
 
 ## Evidence
 

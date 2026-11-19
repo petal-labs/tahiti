@@ -16,9 +16,10 @@ use tahiti_manager::{
 use tahiti_protocol::{ProtocolVersion, SandboxSpec, SandboxState};
 
 use crate::{
-    KubernetesDriverConfig, KubernetesSandboxDriver,
-    api::{ApiError, ApiFuture, ResourceApi},
-    map_state, render_isolation_policy, render_sandbox,
+    Adr005LocalDevelopment, InMemoryRuntimeAuditSink, KubernetesDriverConfig,
+    KubernetesSandboxDriver, RuntimeAuditDecision, RuntimeProfile, RuntimeRefusal,
+    api::{ApiError, ApiFuture, ResourceApi, RuntimeClassApi},
+    map_state, render_isolation_policy, render_sandbox, render_sandbox_for,
 };
 
 const TENANT_LABEL: &str = "tahiti.dev/tenant";
@@ -814,5 +815,311 @@ async fn status_never_reports_a_sandbox_placed_off_attested_nodes() {
             .await
             .expect_err("unattested placement must fail closed");
         assert_eq!(error.code(), DriverErrorCode::Internal, "{weakened}");
+    }
+}
+
+/// `RuntimeClasses` as the cluster reports them, or an unreachable API.
+struct FakeRuntimeClasses {
+    classes: BTreeMap<String, Value>,
+    failing: bool,
+}
+
+impl FakeRuntimeClasses {
+    fn with(classes: &[(&str, &str)]) -> Arc<Self> {
+        Arc::new(Self {
+            classes: classes
+                .iter()
+                .map(|(name, handler)| {
+                    (
+                        (*name).to_owned(),
+                        json!({"apiVersion": "node.k8s.io/v1", "kind": "RuntimeClass",
+                               "metadata": {"name": name}, "handler": handler,
+                               "overhead": {"podFixed": {"cpu": "250m", "memory": "160Mi"}}}),
+                    )
+                })
+                .collect(),
+            failing: false,
+        })
+    }
+
+    fn unreachable() -> Arc<Self> {
+        Arc::new(Self {
+            classes: BTreeMap::new(),
+            failing: true,
+        })
+    }
+}
+
+impl RuntimeClassApi for FakeRuntimeClasses {
+    fn get<'a>(&'a self, name: &'a str) -> ApiFuture<'a, Value> {
+        Box::pin(async move {
+            if self.failing {
+                return Err(ApiError::Failed);
+            }
+            self.classes.get(name).cloned().ok_or(ApiError::NotFound)
+        })
+    }
+}
+
+struct Rig {
+    driver: KubernetesSandboxDriver,
+    sandboxes: Arc<FakeApi>,
+    audit: Arc<InMemoryRuntimeAuditSink>,
+}
+
+fn rig(runtimes: Arc<FakeRuntimeClasses>, profile: RuntimeProfile) -> Rig {
+    let sandboxes = Arc::new(FakeApi::default());
+    let audit = Arc::new(InMemoryRuntimeAuditSink::new());
+    let driver = KubernetesSandboxDriver::with_runtime(
+        sandboxes.clone(),
+        Arc::new(FakeApi::default()),
+        runtimes,
+        audit.clone(),
+        profile,
+    );
+    Rig {
+        driver,
+        sandboxes,
+        audit,
+    }
+}
+
+fn kata() -> Arc<FakeRuntimeClasses> {
+    FakeRuntimeClasses::with(&[
+        ("kata-qemu", "kata-qemu"),
+        ("gvisor", "runsc"),
+        ("runc", "runc"),
+    ])
+}
+
+#[test]
+fn the_production_profile_is_the_default_and_pins_kata() {
+    let config = KubernetesDriverConfig::new("tahiti-system").expect("valid namespace");
+    let profile = config.runtime_profile();
+    assert_eq!(profile, RuntimeProfile::Production);
+    assert_eq!(profile.runtime_class(), "kata-qemu");
+    assert_eq!(profile.handler(), "kata-qemu");
+    assert_eq!(profile.isolation(), "vm");
+    assert!(profile.is_production());
+
+    let manifest = render_sandbox(&authorization(), &spec("registry.test/workload@sha256:111"))
+        .expect("render");
+    assert_eq!(
+        manifest["spec"]["podTemplate"]["spec"]["runtimeClassName"],
+        "kata-qemu"
+    );
+    assert_eq!(
+        manifest["metadata"]["labels"]["tahiti.dev/runtime-profile"],
+        "production"
+    );
+    assert_eq!(
+        manifest["metadata"]["labels"]["tahiti.dev/runtime-class"],
+        "kata-qemu"
+    );
+}
+
+#[test]
+fn gvisor_requires_the_adr005_local_development_approval_and_is_never_production() {
+    let config = KubernetesDriverConfig::local_development_gvisor(
+        "tahiti-dev",
+        Adr005LocalDevelopment::acknowledge_not_production(),
+    )
+    .expect("valid namespace");
+    let profile = config.runtime_profile();
+    assert_eq!(profile, RuntimeProfile::LocalDevelopmentGvisor);
+    assert_eq!(profile.runtime_class(), "gvisor");
+    assert_eq!(profile.handler(), "runsc");
+    assert_eq!(profile.isolation(), "user-space-kernel");
+    assert!(!profile.is_production());
+    assert!(
+        KubernetesDriverConfig::local_development_gvisor(
+            "Invalid",
+            Adr005LocalDevelopment::acknowledge_not_production()
+        )
+        .is_err()
+    );
+
+    let manifest = render_sandbox_for(
+        &authorization(),
+        &spec("registry.test/workload@sha256:111"),
+        profile,
+    )
+    .expect("render");
+    assert_eq!(
+        manifest["spec"]["podTemplate"]["spec"]["runtimeClassName"],
+        "gvisor"
+    );
+    assert_eq!(
+        manifest["metadata"]["labels"]["tahiti.dev/runtime-profile"],
+        "local-development"
+    );
+
+    // These are the only two profiles: no runtime is chosen by name.
+    for profile in [
+        RuntimeProfile::Production,
+        RuntimeProfile::LocalDevelopmentGvisor,
+    ] {
+        match profile {
+            RuntimeProfile::Production | RuntimeProfile::LocalDevelopmentGvisor => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn create_fails_closed_unless_the_runtime_class_is_backed_by_the_expected_handler() {
+    let cancellation = CancellationToken::new();
+    let request = spec("registry.test/workload@sha256:111");
+    for (runtimes, reason) in [
+        (
+            FakeRuntimeClasses::with(&[("gvisor", "runsc")]),
+            RuntimeRefusal::Missing,
+        ),
+        // A class named kata-qemu that is really runc, or gVisor, is refused.
+        (
+            FakeRuntimeClasses::with(&[("kata-qemu", "runc")]),
+            RuntimeRefusal::HandlerMismatch,
+        ),
+        (
+            FakeRuntimeClasses::with(&[("kata-qemu", "runsc")]),
+            RuntimeRefusal::HandlerMismatch,
+        ),
+        (
+            FakeRuntimeClasses::unreachable(),
+            RuntimeRefusal::Unverified,
+        ),
+    ] {
+        let rig = rig(runtimes, RuntimeProfile::Production);
+        let error = rig
+            .driver
+            .create(&authorization(), &request, &cancellation)
+            .await
+            .expect_err("no verified Kata runtime, no sandbox");
+        assert_eq!(error.code(), DriverErrorCode::RuntimeUnavailable);
+        assert_eq!(error.to_string(), "sandbox runtime is unavailable");
+        let error = rig
+            .driver
+            .create_leased(&authorization(), &request, "lease-1", &cancellation)
+            .await
+            .expect_err("no verified Kata runtime, no leased sandbox");
+        assert_eq!(error.code(), DriverErrorCode::RuntimeUnavailable);
+        assert_eq!(
+            rig.sandboxes.create_attempts(),
+            0,
+            "nothing falls back to another runtime"
+        );
+        let events = rig.audit.events().expect("audit");
+        assert_eq!(events.len(), 2);
+        for event in events {
+            assert_eq!(event.decision(), RuntimeAuditDecision::Refused);
+            assert_eq!(event.refusal(), Some(reason));
+            assert_eq!(event.runtime_class(), "kata-qemu");
+            assert_eq!(event.expected_handler(), "kata-qemu");
+        }
+    }
+
+    // The development profile requires gVisor's own handler just as strictly.
+    let rig = rig(
+        FakeRuntimeClasses::with(&[("gvisor", "runc")]),
+        RuntimeProfile::LocalDevelopmentGvisor,
+    );
+    let error = rig
+        .driver
+        .create(&authorization(), &request, &cancellation)
+        .await
+        .expect_err("gvisor backed by runc");
+    assert_eq!(error.code(), DriverErrorCode::RuntimeUnavailable);
+    assert_eq!(rig.sandboxes.create_attempts(), 0);
+}
+
+#[tokio::test]
+async fn runtime_identity_is_audited_before_any_sandbox_is_created() {
+    let rig = rig(kata(), RuntimeProfile::Production);
+    let cancellation = CancellationToken::new();
+    rig.driver
+        .create(
+            &authorization(),
+            &spec("registry.test/workload@sha256:111"),
+            &cancellation,
+        )
+        .await
+        .expect("create on verified Kata");
+    let events = rig.audit.events().expect("audit");
+    assert_eq!(events.len(), 1);
+    let event = &events[0];
+    assert_eq!(event.version(), 1);
+    assert_eq!(event.decision(), RuntimeAuditDecision::Admitted);
+    assert_eq!(event.refusal(), None);
+    assert_eq!(event.profile(), RuntimeProfile::Production);
+    assert_eq!(event.runtime_class(), "kata-qemu");
+    assert_eq!(event.expected_handler(), "kata-qemu");
+    assert_eq!(event.observed_handler(), Some("kata-qemu"));
+    assert_eq!(event.isolation(), "vm");
+    assert!(event.production());
+    assert_eq!(event.resource_name(), rig.sandboxes.only_name());
+    assert_eq!(format!("{event:?}"), "RuntimeAuditEvent { redacted: true }");
+
+    // No audit, no sandbox.
+    let failing = Arc::new(InMemoryRuntimeAuditSink::new());
+    failing.fail();
+    let sandboxes = Arc::new(FakeApi::default());
+    let driver = KubernetesSandboxDriver::with_runtime(
+        sandboxes.clone(),
+        Arc::new(FakeApi::default()),
+        kata(),
+        failing,
+        RuntimeProfile::Production,
+    );
+    let error = driver
+        .create(
+            &authorization(),
+            &spec("registry.test/workload@sha256:111"),
+            &cancellation,
+        )
+        .await
+        .expect_err("audit failure");
+    assert_eq!(error.code(), DriverErrorCode::Internal);
+    assert_eq!(sandboxes.create_attempts(), 0);
+}
+
+#[tokio::test]
+async fn a_sandbox_found_on_another_runtime_is_never_reported_or_reused() {
+    let cancellation = CancellationToken::new();
+    let request = spec("registry.test/workload@sha256:111");
+    for (profile, foreign) in [
+        (RuntimeProfile::Production, "gvisor"),
+        (RuntimeProfile::Production, "runc"),
+        (RuntimeProfile::LocalDevelopmentGvisor, "kata-qemu"),
+    ] {
+        let rig = rig(kata(), profile);
+        rig.driver
+            .create(&authorization(), &request, &cancellation)
+            .await
+            .expect("create");
+        let name = rig.sandboxes.only_name();
+        rig.sandboxes.mark_ready(&name);
+        rig.sandboxes.set_runtime(&name, foreign);
+        let error = rig
+            .driver
+            .status(&authorization(), &target(), &cancellation)
+            .await
+            .expect_err("a sandbox on another runtime fails closed");
+        assert_eq!(error.code(), DriverErrorCode::Internal);
+        let error = rig
+            .driver
+            .create(&authorization(), &request, &cancellation)
+            .await
+            .expect_err("and is never reused by a retry");
+        assert_ne!(error.code(), DriverErrorCode::RuntimeUnavailable);
+
+        // A relabelled profile is caught even when the class name matches.
+        rig.sandboxes.set_runtime(&name, profile.runtime_class());
+        rig.sandboxes
+            .set_label(&name, "tahiti.dev/runtime-profile", "tampered");
+        assert!(
+            rig.driver
+                .status(&authorization(), &target(), &cancellation)
+                .await
+                .is_err()
+        );
     }
 }

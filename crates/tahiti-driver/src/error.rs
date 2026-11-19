@@ -11,6 +11,7 @@ pub enum DriverErrorCode {
     NotFound,
     InvalidTransition,
     ImageRejected,
+    RuntimeUnavailable,
     Internal,
 }
 
@@ -86,6 +87,17 @@ impl DriverError {
         )
     }
 
+    /// The sandbox runtime could not be proven to be the configured one, so
+    /// nothing was created and nothing fell back to another runtime.
+    #[must_use]
+    pub fn runtime_unavailable() -> Self {
+        Self::new(
+            DriverErrorCode::RuntimeUnavailable,
+            ErrorCode::Configuration,
+            "sandbox runtime is unavailable",
+        )
+    }
+
     #[must_use]
     pub fn internal() -> Self {
         Self::new(
@@ -146,6 +158,11 @@ mod tests {
                 DriverError::image_rejected(),
                 DriverErrorCode::ImageRejected,
                 "sandbox image is not admitted",
+            ),
+            (
+                DriverError::runtime_unavailable(),
+                DriverErrorCode::RuntimeUnavailable,
+                "sandbox runtime is unavailable",
             ),
             (
                 DriverError::internal(),

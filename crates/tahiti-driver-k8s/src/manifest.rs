@@ -6,7 +6,7 @@ use tahiti_auth::AuthorizationContext;
 use tahiti_driver::{DriverError, ReconcileTarget};
 use tahiti_protocol::{Lease, ProtocolVersion, SandboxSpec, Validate};
 
-use crate::config::RUNTIME_CLASS;
+use crate::RuntimeProfile;
 
 pub(crate) const TENANT_LABEL: &str = "tahiti.dev/tenant";
 pub(crate) const WORKSPACE_LABEL: &str = "tahiti.dev/workspace";
@@ -15,6 +15,9 @@ pub(crate) const SANDBOX_LABEL: &str = "tahiti.dev/sandbox";
 pub(crate) const OWNER_LABEL: &str = "tahiti.dev/owner";
 pub(crate) const SPEC_LABEL: &str = "tahiti.dev/spec";
 pub(crate) const LEASE_LABEL: &str = "tahiti.dev/lease";
+/// The runtime profile and `RuntimeClass` a sandbox was created for.
+pub(crate) const RUNTIME_PROFILE_LABEL: &str = "tahiti.dev/runtime-profile";
+pub(crate) const RUNTIME_CLASS_LABEL: &str = "tahiti.dev/runtime-class";
 
 /// Namespace baseline that denies all ingress and egress for every
 /// Tahiti-managed pod. It is never relaxed by the driver.
@@ -63,17 +66,27 @@ pub(crate) fn is_isolating(policy: &Value) -> bool {
         && no_rules("egress")
 }
 
+#[cfg(test)]
 pub(crate) fn render_sandbox(
     authorization: &AuthorizationContext,
     spec: &SandboxSpec,
 ) -> Result<Value, DriverError> {
-    render_sandbox_with_lease(authorization, spec, None)
+    render_sandbox_for(authorization, spec, RuntimeProfile::Production)
+}
+
+pub(crate) fn render_sandbox_for(
+    authorization: &AuthorizationContext,
+    spec: &SandboxSpec,
+    profile: RuntimeProfile,
+) -> Result<Value, DriverError> {
+    render_sandbox_with_lease(authorization, spec, None, profile)
 }
 
 pub(crate) fn render_leased_sandbox(
     authorization: &AuthorizationContext,
     spec: &SandboxSpec,
     lease_id: &str,
+    profile: RuntimeProfile,
 ) -> Result<Value, DriverError> {
     Lease {
         version: ProtocolVersion::current(),
@@ -83,17 +96,18 @@ pub(crate) fn render_leased_sandbox(
     }
     .validate()
     .map_err(|_error| DriverError::invalid_request())?;
-    render_sandbox_with_lease(authorization, spec, Some(lease_id))
+    render_sandbox_with_lease(authorization, spec, Some(lease_id), profile)
 }
 
 fn render_sandbox_with_lease(
     authorization: &AuthorizationContext,
     spec: &SandboxSpec,
     lease_id: Option<&str>,
+    profile: RuntimeProfile,
 ) -> Result<Value, DriverError> {
     spec.validate()
         .map_err(|_error| DriverError::invalid_request())?;
-    let labels = labels(authorization, spec, lease_id);
+    let labels = labels(authorization, spec, lease_id, profile);
     Ok(json!({
         "apiVersion": "agents.x-k8s.io/v1beta1",
         "kind": "Sandbox",
@@ -108,7 +122,7 @@ fn render_sandbox_with_lease(
             "podTemplate": {
                 "metadata": {"labels": labels},
                 "spec": {
-                    "runtimeClassName": RUNTIME_CLASS,
+                    "runtimeClassName": profile.runtime_class(),
                     "nodeSelector": {NETWORK_BASELINE_LABEL: NETWORK_BASELINE_VERSION},
                     "tolerations": [{
                         "key": "tahiti.dev/sandbox",
@@ -206,17 +220,22 @@ pub(crate) fn owns_reconciliation(resource: &Value, target: &ReconcileTarget) ->
         && labels[LEASE_LABEL].as_str() == Some(&label_value(target.lease_id()))
 }
 
-pub(crate) fn spec_matches(resource: &Value, spec: &SandboxSpec) -> bool {
+pub(crate) fn spec_matches(resource: &Value, spec: &SandboxSpec, profile: RuntimeProfile) -> bool {
     resource["metadata"]["labels"][SPEC_LABEL].as_str() == Some(&spec_hash(spec))
         && resource["spec"]["podTemplate"]["spec"]["containers"][0]["image"].as_str()
             == Some(&spec.image)
-        && is_hardened(resource)
+        && is_hardened(resource, profile)
 }
 
-pub(crate) fn is_hardened(resource: &Value) -> bool {
+/// True only for a Sandbox still pinned to `profile`'s `RuntimeClass`, with
+/// the profile's labels, and with every other hardening control intact.
+pub(crate) fn is_hardened(resource: &Value, profile: RuntimeProfile) -> bool {
     let pod = &resource["spec"]["podTemplate"]["spec"];
     let container = &pod["containers"][0];
-    pod["runtimeClassName"] == RUNTIME_CLASS
+    let labels = &resource["metadata"]["labels"];
+    pod["runtimeClassName"] == profile.runtime_class()
+        && labels[RUNTIME_PROFILE_LABEL] == profile.label()
+        && labels[RUNTIME_CLASS_LABEL] == profile.runtime_class()
         && pod["nodeSelector"] == json!({NETWORK_BASELINE_LABEL: NETWORK_BASELINE_VERSION})
         && pod.get("affinity").is_none()
         && pod.get("nodeName").is_none()
@@ -243,6 +262,7 @@ fn labels(
     authorization: &AuthorizationContext,
     spec: &SandboxSpec,
     lease_id: Option<&str>,
+    profile: RuntimeProfile,
 ) -> Value {
     let mut labels = json!({
         MANAGED_BY_LABEL: "tahiti",
@@ -252,6 +272,8 @@ fn labels(
         SANDBOX_LABEL: label_value(&spec.sandbox_id),
         OWNER_LABEL: owner_hash(authorization),
         SPEC_LABEL: spec_hash(spec),
+        RUNTIME_PROFILE_LABEL: profile.label(),
+        RUNTIME_CLASS_LABEL: profile.runtime_class(),
     });
     if let Some(lease_id) = lease_id {
         labels[LEASE_LABEL] = Value::String(label_value(lease_id));

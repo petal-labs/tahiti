@@ -9,37 +9,51 @@ use tahiti_driver::{
 use tahiti_protocol::{SandboxSpec, SandboxState, SandboxStatus, negotiate};
 
 use crate::{
-    api::{ApiError, KubeResourceApi, ResourceApi},
+    RuntimeAuditSink, RuntimeProfile,
+    api::{ApiError, KubeResourceApi, KubeRuntimeClasses, ResourceApi, RuntimeClassApi},
     config::KubernetesDriverConfig,
     manifest::{
         ISOLATION_POLICY_NAME, is_hardened, is_isolating, owns, owns_reconciliation,
-        reconciliation_name, render_isolation_policy, render_leased_sandbox, render_sandbox,
+        reconciliation_name, render_isolation_policy, render_leased_sandbox, render_sandbox_for,
         resource_name, spec_matches,
     },
+    runtime::check,
     state::map_state,
 };
 
 pub struct KubernetesSandboxDriver {
     api: Arc<dyn ResourceApi>,
     policies: Arc<dyn ResourceApi>,
+    runtimes: Arc<dyn RuntimeClassApi>,
+    audit: Arc<dyn RuntimeAuditSink>,
+    profile: RuntimeProfile,
 }
 
 impl KubernetesSandboxDriver {
     /// Creates a driver from an existing Kubernetes client.
     ///
     /// The client needs `create` and `get` on `networkpolicies` in the
-    /// namespace in addition to the Sandbox resource permissions.
+    /// namespace and `get` on cluster-scoped `runtimeclasses`, in addition
+    /// to the Sandbox resource permissions. Every create's runtime decision
+    /// is recorded in `audit` before the sandbox is created.
     #[must_use]
-    pub fn new(client: Client, config: &KubernetesDriverConfig) -> Self {
+    pub fn new(
+        client: Client,
+        config: &KubernetesDriverConfig,
+        audit: Arc<dyn RuntimeAuditSink>,
+    ) -> Self {
         Self {
             api: Arc::new(KubeResourceApi::sandboxes(
                 client.clone(),
                 config.namespace(),
             )),
             policies: Arc::new(KubeResourceApi::network_policies(
-                client,
+                client.clone(),
                 config.namespace(),
             )),
+            runtimes: Arc::new(KubeRuntimeClasses::new(client)),
+            audit,
+            profile: config.runtime_profile(),
         }
     }
 
@@ -48,16 +62,67 @@ impl KubernetesSandboxDriver {
     /// # Errors
     ///
     /// Returns a sanitized internal error when client configuration cannot be loaded.
-    pub async fn try_default(config: &KubernetesDriverConfig) -> Result<Self, DriverError> {
+    pub async fn try_default(
+        config: &KubernetesDriverConfig,
+        audit: Arc<dyn RuntimeAuditSink>,
+    ) -> Result<Self, DriverError> {
         let client = Client::try_default()
             .await
             .map_err(|_error| DriverError::internal())?;
-        Ok(Self::new(client, config))
+        Ok(Self::new(client, config, audit))
+    }
+
+    /// Returns the runtime profile every sandbox of this driver runs under.
+    #[must_use]
+    pub const fn runtime_profile(&self) -> RuntimeProfile {
+        self.profile
+    }
+
+    /// A production driver whose cluster has a verified `kata-qemu` class.
+    #[cfg(test)]
+    pub(crate) fn with_apis(api: Arc<dyn ResourceApi>, policies: Arc<dyn ResourceApi>) -> Self {
+        Self::with_runtime(
+            api,
+            policies,
+            Arc::new(crate::api::StaticRuntimeClass(serde_json::json!({
+                "metadata": {"name": "kata-qemu"},
+                "handler": "kata-qemu",
+            }))),
+            Arc::new(crate::InMemoryRuntimeAuditSink::new()),
+            RuntimeProfile::Production,
+        )
     }
 
     #[cfg(test)]
-    pub(crate) fn with_apis(api: Arc<dyn ResourceApi>, policies: Arc<dyn ResourceApi>) -> Self {
-        Self { api, policies }
+    pub(crate) fn with_runtime(
+        api: Arc<dyn ResourceApi>,
+        policies: Arc<dyn ResourceApi>,
+        runtimes: Arc<dyn RuntimeClassApi>,
+        audit: Arc<dyn RuntimeAuditSink>,
+        profile: RuntimeProfile,
+    ) -> Self {
+        Self {
+            api,
+            policies,
+            runtimes,
+            audit,
+            profile,
+        }
+    }
+
+    /// Proves the profile's `RuntimeClass` is backed by its handler and
+    /// records the decision before anything is created. A missing,
+    /// mismatched, or unreadable class refuses the create: no sandbox ever
+    /// falls back to another runtime.
+    async fn verify_runtime(&self, resource_name: &str) -> Result<(), DriverError> {
+        let event = check(self.runtimes.as_ref(), self.profile, resource_name).await;
+        self.audit
+            .record(&event)
+            .map_err(|_error| DriverError::internal())?;
+        if event.refusal().is_some() {
+            return Err(DriverError::runtime_unavailable());
+        }
+        Ok(())
     }
 
     /// Ensures the namespace isolation policy exists and still denies all
@@ -92,7 +157,9 @@ impl KubernetesSandboxDriver {
     ) -> Result<SandboxStatus, DriverError> {
         check_cancelled(cancellation)?;
         let version = negotiate(spec.version).map_err(|_error| DriverError::invalid_request())?;
-        let manifest = render_sandbox(authorization, spec)?;
+        let manifest = render_sandbox_for(authorization, spec, self.profile)?;
+        self.verify_runtime(&resource_name(authorization, &spec.sandbox_id))
+            .await?;
         self.ensure_isolation().await?;
         check_cancelled(cancellation)?;
         let result = self.api.create(manifest).await;
@@ -105,7 +172,7 @@ impl KubernetesSandboxDriver {
         if !owns(&resource, authorization) {
             return Err(DriverError::not_found());
         }
-        if !spec_matches(&resource, spec) {
+        if !spec_matches(&resource, spec, self.profile) {
             return Err(DriverError::internal());
         }
         Ok(status(version, &spec.sandbox_id, map_state(&resource)))
@@ -121,10 +188,10 @@ impl KubernetesSandboxDriver {
         if !owns(&resource, authorization) {
             return Err(DriverError::not_found());
         }
-        if !is_hardened(&resource) {
+        if !is_hardened(&resource, self.profile) {
             return Err(DriverError::internal());
         }
-        if !spec_matches(&resource, spec) {
+        if !spec_matches(&resource, spec, self.profile) {
             return Err(DriverError::conflict());
         }
         Ok(resource)
@@ -147,7 +214,8 @@ impl KubernetesSandboxDriver {
             lease_id,
             &spec.sandbox_id,
         )?;
-        let manifest = render_leased_sandbox(authorization, spec, lease_id)?;
+        let manifest = render_leased_sandbox(authorization, spec, lease_id, self.profile)?;
+        self.verify_runtime(&reconciliation_name(&target)).await?;
         self.ensure_isolation().await?;
         check_cancelled(cancellation)?;
         let result = self.api.create(manifest).await;
@@ -164,7 +232,7 @@ impl KubernetesSandboxDriver {
         if !owns_reconciliation(&resource, &target) {
             return Err(DriverError::not_found());
         }
-        if !spec_matches(&resource, spec) {
+        if !spec_matches(&resource, spec, self.profile) {
             return Err(DriverError::conflict());
         }
         Ok(status(version, &spec.sandbox_id, map_state(&resource)))
@@ -231,7 +299,7 @@ impl KubernetesSandboxDriver {
         if !owns(&resource, authorization) {
             return Err(DriverError::not_found());
         }
-        if !is_hardened(&resource) {
+        if !is_hardened(&resource, self.profile) {
             return Err(DriverError::internal());
         }
         // A sandbox whose network isolation is missing or weakened is never

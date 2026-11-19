@@ -1,8 +1,10 @@
-use std::{env, time::Duration};
+use std::{env, sync::Arc, time::Duration};
 
 use tahiti_auth::IdentityBinding;
 use tahiti_driver::{CancellationToken, SandboxDriver, SandboxTarget};
-use tahiti_driver_k8s::{KubernetesDriverConfig, KubernetesSandboxDriver};
+use tahiti_driver_k8s::{
+    InMemoryRuntimeAuditSink, KubernetesDriverConfig, KubernetesSandboxDriver, RuntimeAuditDecision,
+};
 use tahiti_protocol::{ProtocolVersion, SandboxSpec, SandboxState};
 
 const NAMESPACE_ENV: &str = "TAHITI_LIVE_NAMESPACE";
@@ -14,7 +16,8 @@ async fn sandbox_reaches_ready_and_is_destroyed() {
     let namespace = env::var(NAMESPACE_ENV).expect("TAHITI_LIVE_NAMESPACE must be set");
     let image = env::var(IMAGE_ENV).expect("TAHITI_LIVE_IMAGE must be set");
     let config = KubernetesDriverConfig::new(namespace).expect("namespace must be valid");
-    let driver = KubernetesSandboxDriver::try_default(&config)
+    let audit = Arc::new(InMemoryRuntimeAuditSink::new());
+    let driver = KubernetesSandboxDriver::try_default(&config, audit.clone())
         .await
         .expect("Kubernetes client must load");
     let authorization = IdentityBinding::new(
@@ -51,6 +54,17 @@ async fn sandbox_reaches_ready_and_is_destroyed() {
         .expect("post-test cleanup must succeed");
     let observed = observed.expect("sandbox status must succeed");
     assert_eq!(observed, SandboxState::Ready);
+    // The runtime identity is observable in audit: the create was admitted
+    // only after the cluster's kata-qemu class proved to be Kata.
+    let events = audit.events().expect("runtime audit");
+    let admitted = events
+        .iter()
+        .find(|event| event.decision() == RuntimeAuditDecision::Admitted)
+        .expect("the create was admitted to a verified runtime");
+    assert_eq!(admitted.runtime_class(), "kata-qemu");
+    assert_eq!(admitted.observed_handler(), Some("kata-qemu"));
+    assert_eq!(admitted.isolation(), "vm");
+    assert!(admitted.production());
 }
 
 async fn wait_for_terminal(
