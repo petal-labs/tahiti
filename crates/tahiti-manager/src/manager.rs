@@ -425,7 +425,12 @@ fn reject_active_or_reused(
     }
     if let Some(record) = state.records.get(request.sandbox_id()) {
         let active = record.lease_state == LeaseState::Active && record.expires_at_unix_ms > now;
-        if active || record.pause_state != PauseState::Running {
+        // An ended lease keeps its sandbox ID until reconciliation reaps the
+        // sandbox: replacing the record would drop that cleanup and leave
+        // the old sandbox running with no lease.
+        let awaiting_cleanup =
+            record.sandbox_state != SandboxState::Stopped && !record.cleanup.complete;
+        if active || awaiting_cleanup || record.pause_state != PauseState::Running {
             return Err(ManagerError::conflict());
         }
     }

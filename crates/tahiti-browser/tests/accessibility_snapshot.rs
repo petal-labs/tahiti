@@ -16,10 +16,35 @@ use tahiti_browser::{
     MAX_SNAPSHOT_NAME_BYTES, MAX_SNAPSHOT_NODES, MemoryBrowserAuditSink,
     MemoryBrowserProfileKeyProvider, SnapshotNode,
 };
-use tahiti_driver::CancellationToken;
-use tahiti_manager::{
-    Clock, FakeClock, LeaseManager, LeaseRequest, LeaseTarget, ManagerError, MemoryStateStore,
+use tahiti_driver::{
+    CancellationToken, ReconcileDriver, ReconcileFuture, ReconcileObservation, ReconcileTarget,
 };
+use tahiti_manager::{
+    Clock, FakeClock, LeaseManager, LeaseRequest, LeaseTarget, ManagerError,
+    MemoryLifecycleAuditSink, MemoryStateStore, ReconcileStatus,
+};
+
+/// A cluster on which the released sandbox is already gone.
+struct AbsentSandbox;
+
+impl ReconcileDriver for AbsentSandbox {
+    fn observe<'a>(
+        &'a self,
+        _target: &'a ReconcileTarget,
+        _cancellation: &'a CancellationToken,
+    ) -> ReconcileFuture<'a, Option<ReconcileObservation>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn reap<'a>(
+        &'a self,
+        _target: &'a ReconcileTarget,
+        _observation: &'a ReconcileObservation,
+        _cancellation: &'a CancellationToken,
+    ) -> ReconcileFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+}
 
 const NOW_MS: u64 = 100_000;
 const LEASE_MS: u64 = 120_000;
@@ -600,6 +625,17 @@ fn element_ids_cannot_cross_lease_changes() {
     assert_eq!(error.code(), BrowserErrorCode::LeaseInvalid);
     assert_eq!(error.retry_safety(), BrowserRetrySafety::Never);
 
+    // The released sandbox must be reconciled before its ID can be leased again.
+    let reconciled = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("runtime")
+        .block_on(fixture.leases.reconcile_once(
+            &AbsentSandbox,
+            &MemoryLifecycleAuditSink::new(),
+            &CancellationToken::new(),
+        ))
+        .expect("reconcile released sandbox");
+    assert_eq!(reconciled.status(), ReconcileStatus::AlreadyAbsent);
     fixture
         .leases
         .acquire(

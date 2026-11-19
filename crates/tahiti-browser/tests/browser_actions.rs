@@ -17,9 +17,49 @@ use tahiti_browser::{
     FakeAction, FakeBrowserLauncher, FakeClickEffect, LocalBrowserProfileStore,
     MemoryBrowserAuditSink, MemoryBrowserProfileKeyProvider, NavigationUrl, SnapshotNode,
 };
-use tahiti_driver::CancellationToken;
+use tahiti_driver::{
+    CancellationToken, ReconcileDriver, ReconcileFuture, ReconcileObservation, ReconcileTarget,
+};
 use tahiti_guest_channel::{GuestCredentialIssuer, IssueOptions};
-use tahiti_manager::{LeaseManager, LeaseRequest, LeaseTarget, MemoryStateStore, SystemClock};
+use tahiti_manager::{
+    LeaseManager, LeaseRequest, LeaseTarget, MemoryLifecycleAuditSink, MemoryStateStore,
+    SystemClock,
+};
+
+/// A cluster on which the released sandbox is already gone.
+struct AbsentSandbox;
+
+impl ReconcileDriver for AbsentSandbox {
+    fn observe<'a>(
+        &'a self,
+        _target: &'a ReconcileTarget,
+        _cancellation: &'a CancellationToken,
+    ) -> ReconcileFuture<'a, Option<ReconcileObservation>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn reap<'a>(
+        &'a self,
+        _target: &'a ReconcileTarget,
+        _observation: &'a ReconcileObservation,
+        _cancellation: &'a CancellationToken,
+    ) -> ReconcileFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// Reaps the released sandbox so its ID can be leased again.
+fn reconcile_released(leases: &LeaseManager<MemoryStateStore, SystemClock>) {
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("runtime")
+        .block_on(leases.reconcile_once(
+            &AbsentSandbox,
+            &MemoryLifecycleAuditSink::new(),
+            &CancellationToken::new(),
+        ))
+        .expect("reconcile released sandbox");
+}
 
 const LEASE_MS: u64 = 600_000;
 const FORM_URL: &str = "https://forms.example.com/form";
@@ -570,6 +610,7 @@ fn stale_wrong_role_foreign_and_unleased_element_actions_are_denied() {
     assert_eq!(error.code(), BrowserErrorCode::LeaseInvalid);
 
     request["lease_id"] = json!("lease-b");
+    reconcile_released(&fixture.leases);
     fixture
         .leases
         .acquire(
@@ -646,6 +687,7 @@ fn egress_routes_follow_the_lease_on_every_action() {
         .leases
         .release(&fixture.owner, &fixture.lease)
         .expect("release");
+    reconcile_released(&fixture.leases);
     fixture
         .leases
         .acquire(

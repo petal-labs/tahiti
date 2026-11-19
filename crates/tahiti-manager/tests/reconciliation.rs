@@ -190,6 +190,59 @@ fn cleanup_retries_are_bounded_and_exhaustion_is_visible() {
 }
 
 #[test]
+fn a_sandbox_awaiting_cleanup_cannot_be_reacquired_until_it_is_reaped() {
+    for release in [false, true] {
+        let clock = FakeClock::new(1_000);
+        let manager = LeaseManager::open(tahiti_manager::MemoryStateStore::new(), clock.clone())
+            .expect("open manager");
+        let owner = authorization("tenant-a", "workspace-a", "run-a");
+        let other = authorization("tenant-b", "workspace-b", "run-b");
+        manager
+            .acquire(
+                &owner,
+                &LeaseRequest::new("lease-1", "sandbox-1", 100).expect("request"),
+            )
+            .expect("acquire");
+        if release {
+            manager
+                .release(
+                    &owner,
+                    &tahiti_manager::LeaseTarget::new("lease-1", "sandbox-1").expect("target"),
+                )
+                .expect("release");
+        } else {
+            clock.set(1_100);
+        }
+
+        // The old sandbox may still be running. Handing its ID to a new
+        // lease would drop its cleanup and leave it running unleased.
+        for (caller, lease) in [(&other, "lease-2"), (&owner, "lease-3")] {
+            let error = manager
+                .acquire(
+                    caller,
+                    &LeaseRequest::new(lease, "sandbox-1", 100).expect("request"),
+                )
+                .expect_err("pending cleanup blocks reacquisition");
+            assert_eq!(error.code(), ManagerErrorCode::Conflict);
+        }
+
+        let driver = FakeReconcileDriver::present("uid-1");
+        let audit = MemoryLifecycleAuditSink::new();
+        let report = block_on(manager.reconcile_once(&driver, &audit, &CancellationToken::new()))
+            .expect("reconcile");
+        assert_eq!(report.status(), ReconcileStatus::Reaped);
+        assert_eq!(driver.reap_calls(), 1);
+
+        manager
+            .acquire(
+                &owner,
+                &LeaseRequest::new("lease-3", "sandbox-1", 100).expect("request"),
+            )
+            .expect("a reaped sandbox can be leased again");
+    }
+}
+
+#[test]
 fn audit_failure_prevents_cleanup_and_is_returned() {
     let clock = FakeClock::new(1_000);
     let manager = LeaseManager::open(tahiti_manager::MemoryStateStore::new(), clock.clone())
