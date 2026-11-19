@@ -33,22 +33,34 @@ boundary. Cached output must never replace a required verification command.
   restore keys are prohibited.
 - Do not print environments. Expected-failure fixture output is captured in
   an ephemeral directory and removed after each test.
-- Upload exactly one CI artifact: the supply-chain evidence from
-  `scripts/supply-chain-evidence.sh`, kept for 90 days. It holds the
+- Upload exactly two CI artifacts, each kept for 90 days:
+  - the supply-chain evidence from `scripts/supply-chain-evidence.sh`;
+  - its signed provenance.
+
+  The evidence It holds the
   following, all written outside the checkout:
   - CycloneDX SBOMs;
   - the image vulnerability report;
   - the built probe image;
   - a checksum manifest.
 
-  No other upload is allowed. The tools that produce it are pinned:
+  No other upload is allowed. The tools that produce the evidence are
+  pinned:
   - cargo-cyclonedx 0.5.9;
   - cyclonedx-gomod v1.12.0;
   - Trivy 0.76.2, whose release archive is verified against a recorded
     checksum.
-- Workflow permissions are read-only. Only the attestation job, which runs on
-  pushes to `main`, may request `id-token` and `attestations` write, to record
-  GitHub build-provenance and SBOM attestations for that evidence (ADR-044).
+- Workflow permissions are read-only, and no job requests a write.
+- **One secret.** The workflow reads exactly one secret,
+  `TAHITI_PROVENANCE_SIGNING_KEY`, in one step of the main-only provenance
+  job. That step signs SLSA provenance for the evidence (ADR-044). The key's
+  public half is committed in `security/provenance/ci-signing-key.json`.
+  The signing tool refuses any other key and never prints it.
+- **No compiling with the key.** The tool is built in an earlier step that
+  has no secret. Only the prebuilt binary runs with the key, so no build
+  script or dependency compile ever sees it.
+- **Why not GitHub attestations.** They are not available for this private
+  repository on its current plan.
 
 ## Consequences
 

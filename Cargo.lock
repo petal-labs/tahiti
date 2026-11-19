@@ -1793,10 +1793,12 @@ dependencies = [
  "ed25519-dalek",
  "serde",
  "serde_json",
+ "sha2",
  "tahiti-auth",
  "tahiti-driver",
  "tahiti-manager",
  "tahiti-protocol",
+ "zeroize",
 ]
 
 [[package]]
