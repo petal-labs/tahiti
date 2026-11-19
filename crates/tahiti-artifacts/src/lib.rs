@@ -8,6 +8,7 @@ mod quarantine;
 mod scanner;
 mod source;
 mod store;
+mod telemetry;
 
 pub use audit::{
     ArtifactAuditDecision, ArtifactAuditError, ArtifactAuditEvent, ArtifactAuditSink,

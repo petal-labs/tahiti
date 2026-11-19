@@ -18,6 +18,7 @@ mod revocation;
 mod revocation_audit;
 mod revocation_error;
 mod revocation_store;
+mod telemetry;
 mod validation;
 
 pub use approval::{

@@ -14,6 +14,7 @@ sha2 = "0.10.9"
 tahiti-auth = { version = "0.1.0", path = "../tahiti-auth" }
 tahiti-credentials = { version = "0.1.0", path = "../tahiti-credentials" }
 tahiti-manager = { version = "0.1.0", path = "../tahiti-manager" }
+tahiti-telemetry = { version = "0.1.0", path = "../tahiti-telemetry" }
 zeroize = "1.9.1"
 
 [lints]

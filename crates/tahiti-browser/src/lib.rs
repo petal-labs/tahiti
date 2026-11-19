@@ -17,6 +17,7 @@ mod navigation;
 mod profile;
 mod snapshot;
 mod takeover;
+mod telemetry;
 
 pub use api::{
     BrowserRequest, BrowserResponse, MAX_OPTION_LABEL_BYTES, MAX_REQUEST_BYTES,

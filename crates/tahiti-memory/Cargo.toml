@@ -13,6 +13,7 @@ serde_json = "1.0.145"
 tahiti-auth = { version = "0.1.0", path = "../tahiti-auth" }
 tahiti-broker = { version = "0.1.0", path = "../tahiti-broker" }
 tahiti-manager = { version = "0.1.0", path = "../tahiti-manager" }
+tahiti-telemetry = { version = "0.1.0", path = "../tahiti-telemetry" }
 
 [lints]
 workspace = true
