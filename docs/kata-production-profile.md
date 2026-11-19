@@ -87,6 +87,13 @@ Node requirements:
 - **The network baseline.** The node must be labelled
   `tahiti.dev/network-baseline=v1` only after it has verified the deny-all
   baseline (ADR-018).
+- **Dedicated sandbox nodes.** The baseline denies every pod on its node, so
+  sandbox nodes run no system workloads. Keep the control plane, the Agent
+  Sandbox controller, metrics-server, and CoreDNS on other nodes. On a single
+  combined node, the baseline cuts those components off from the API server.
+- **Removing the baseline.** kubelet requires the baseline unit, so stopping
+  the baseline also stops kubelet, by design. After removing the kubelet
+  drop-in, start kubelet again.
 
 ## Upgrades
 
@@ -146,3 +153,36 @@ every step on Kata and fails on the first failure:
 
 The resulting record is the production qualification evidence, kept under
 `runtime/evidence/`.
+
+## Recorded qualification
+
+The production profile qualified on Azure on 2026-11-19. The record is
+`runtime/evidence/azure-2026-11-19-kata-production.json`.
+
+The cluster had two `Standard_D8s_v3` nodes in West US 2: a control-plane
+node for system pods, and a dedicated Kata sandbox worker that carried the
+baseline, taint, and label. It ran Kubernetes v1.34.13, containerd 2.4.2,
+kata-deploy 4.3.1, and flannel.
+
+All five steps passed:
+- **RuntimeClass:** `kata-qemu` is backed by the `kata-qemu` handler, with a
+  pod overhead of 250m CPU and 320 MiB.
+- **VM boundary:** the guest kernel, 6.18.56, differs from the node's,
+  7.0.0-1020-azure. The guest saw no host device, runtime socket, or token.
+- **Runtime audit:** the audit recorded the create admitted to `kata-qemu`.
+- **Network baseline:** the deny-all egress probe passed inside the guest.
+- **Conformance:**
+
+  | Measure | Result |
+  | --- | ---: |
+  | Cold start p50 | 4,846 ms |
+  | Cold start p95 | 4,901 ms |
+  | Pod memory | 43 MiB |
+  | Ready density | 3 |
+  | Exec | 266 ms |
+  | Filesystem | 292 ms |
+
+  The headless browser check and the security invariants passed.
+- **Threat probes:** passed.
+
+The test resources were deleted after the run.
