@@ -5,11 +5,13 @@
 //! `tahiti.dev/network-baseline=v1`), `kubectl` on `PATH` for the current
 //! context, and an image whose entrypoint stays running and which contains
 //! `/usr/local/bin/tahiti-egress-probe`.
-use std::{env, process::Command, time::Duration};
+use std::{env, process::Command, sync::Arc, time::Duration};
 
 use tahiti_auth::IdentityBinding;
 use tahiti_driver::{CancellationToken, SandboxDriver, SandboxTarget};
-use tahiti_driver_k8s::{KubernetesDriverConfig, KubernetesSandboxDriver};
+use tahiti_driver_k8s::{
+    InMemoryRuntimeAuditSink, KubernetesDriverConfig, KubernetesSandboxDriver,
+};
 use tahiti_protocol::{ProtocolVersion, SandboxSpec, SandboxState};
 
 const NAMESPACE_ENV: &str = "TAHITI_LIVE_NAMESPACE";
@@ -23,7 +25,8 @@ async fn kata_guest_cannot_reach_any_external_destination() {
     let namespace = env::var(NAMESPACE_ENV).expect("TAHITI_LIVE_NAMESPACE must be set");
     let image = env::var(PROBE_IMAGE_ENV).expect("TAHITI_LIVE_PROBE_IMAGE must be set");
     let config = KubernetesDriverConfig::new(namespace.clone()).expect("namespace");
-    let driver = KubernetesSandboxDriver::try_default(&config)
+    let audit = Arc::new(InMemoryRuntimeAuditSink::new());
+    let driver = KubernetesSandboxDriver::try_default(&config, audit.clone())
         .await
         .expect("Kubernetes client must load");
     let binding = IdentityBinding::new(

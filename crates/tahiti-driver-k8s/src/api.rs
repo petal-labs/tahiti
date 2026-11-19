@@ -22,6 +22,51 @@ pub(crate) trait ResourceApi: Send + Sync {
     fn delete<'a>(&'a self, name: &'a str, uid: &'a str) -> ApiFuture<'a, ()>;
 }
 
+/// Reads cluster-scoped `node.k8s.io/v1` `RuntimeClasses`.
+pub(crate) trait RuntimeClassApi: Send + Sync {
+    fn get<'a>(&'a self, name: &'a str) -> ApiFuture<'a, Value>;
+}
+
+/// One fixed `RuntimeClass`, for tests of everything but the preflight.
+#[cfg(test)]
+pub(crate) struct StaticRuntimeClass(pub(crate) Value);
+
+#[cfg(test)]
+impl RuntimeClassApi for StaticRuntimeClass {
+    fn get<'a>(&'a self, name: &'a str) -> ApiFuture<'a, Value> {
+        Box::pin(async move {
+            if self.0["metadata"]["name"] == name {
+                Ok(self.0.clone())
+            } else {
+                Err(ApiError::NotFound)
+            }
+        })
+    }
+}
+
+pub(crate) struct KubeRuntimeClasses {
+    api: Api<DynamicObject>,
+}
+
+impl KubeRuntimeClasses {
+    pub(crate) fn new(client: Client) -> Self {
+        let gvk = GroupVersionKind::gvk("node.k8s.io", "v1", "RuntimeClass");
+        let resource = ApiResource::from_gvk_with_plural(&gvk, "runtimeclasses");
+        Self {
+            api: Api::all_with(client, &resource),
+        }
+    }
+}
+
+impl RuntimeClassApi for KubeRuntimeClasses {
+    fn get<'a>(&'a self, name: &'a str) -> ApiFuture<'a, Value> {
+        Box::pin(async move {
+            let object = self.api.get(name).await.map_err(map_kube_error)?;
+            serde_json::to_value(object).map_err(|_error| ApiError::Failed)
+        })
+    }
+}
+
 pub(crate) struct KubeResourceApi {
     api: Api<DynamicObject>,
 }
