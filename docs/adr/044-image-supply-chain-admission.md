@@ -115,12 +115,30 @@ The **Supply-chain evidence** job runs on every build:
     file's SHA-256.
 - The job fails on a CycloneDX document that is invalid, a missing crate
   SBOM, or a fixable critical vulnerability in the image.
-- The evidence is retained for 90 days as the only CI artifact (ADR-010).
+- The evidence is retained for 90 days as an artifact (ADR-010).
 
-The **Supply-chain provenance attestation** job runs only on pushes to
-`main`. It is the only job with `id-token` and `attestations` write. It
-records GitHub build-provenance attestations for the image archive and SBOMs,
-and an SBOM attestation for the image.
+The **Supply-chain signed provenance** job runs only on pushes to `main`,
+with read-only permissions. `tahiti-provenance sign` works in four steps:
+1. **Check the key.** It refuses a `TAHITI_PROVENANCE_SIGNING_KEY` that is
+   not the key in `security/provenance/ci-signing-key.json`.
+2. **Check the evidence.** It re-hashes every evidence file and refuses any
+   that does not match the manifest.
+3. **Sign.** It signs an in-toto SLSA provenance v1 statement in a DSSE
+   envelope, with Ed25519, the same format admission verifies. The
+   statement's subjects are every evidence file and the manifest. Its
+   builder is this repository's CI workflow at the ref, and it records the
+   commit and the run.
+4. **Verify.** It verifies its own output against the committed public key.
+
+The signed provenance is retained as a second artifact. Anyone can check
+evidence with
+`tahiti-provenance verify <evidence dir> security/provenance/ci-signing-key.json <provenance>`.
+Verification fails on any changed, missing, or extra file, on a different
+key, or on another builder.
+
+GitHub artifact attestations were tried first. They are not available for
+this private repository on its current plan, so CI signs with its own key
+instead.
 
 ## Evidence
 
@@ -167,9 +185,9 @@ PATH=<tool dir>/bin:$PATH ./scripts/supply-chain-evidence.sh <evidence dir>
   but admission rejects it unless the operator waives it with an expiry.
 - **Not wired yet.**
   - No OCI registry `AttestationSource` exists yet. Deployments supply one.
-  - The admission service's own production signing key, and signing CI
-    output with it, are not in this change. GitHub attestations cover CI
-    provenance.
+  - CI signs provenance for its evidence, not attestations for
+    deployable images. Signing release images for admission is a release
+    process step.
   - Cosign/Sigstore interoperability is a follow-up.
 - **Scan freshness.** An admitted image must be rescanned and its scan
   attestation re-signed within the scan age to keep starting.

@@ -13,6 +13,7 @@ mod audit;
 mod driver;
 mod error;
 mod policy;
+mod provenance;
 mod reference;
 mod time;
 
@@ -29,5 +30,10 @@ pub use error::{
 pub use policy::{
     MAX_ALLOWED_BUILDERS, MAX_ALLOWED_REPOSITORIES, MAX_REVOKED_DIGESTS, MAX_SCAN_AGE_SECONDS,
     MAX_TRUSTED_KEYS, MAX_VULNERABILITY_WAIVERS, TRUST_POLICY_VERSION, TrustPolicy,
+};
+pub use provenance::{
+    BuildContext, EVIDENCE_BUILD_TYPE, PROVENANCE_TRUST_VERSION, ProvenanceError,
+    ProvenanceErrorCode, ProvenanceKey, ProvenanceTrust, VerifiedProvenance, sign_evidence,
+    verify_evidence,
 };
 pub use reference::{ImageReference, MAX_IMAGE_REFERENCE_BYTES};

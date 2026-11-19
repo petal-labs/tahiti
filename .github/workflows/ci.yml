@@ -352,34 +352,51 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
-  supply-chain-attestation:
-    name: Supply-chain provenance attestation
+  supply-chain-provenance:
+    name: Supply-chain signed provenance
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: supply-chain-evidence
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    # Only this main-branch job may mint OIDC tokens and write attestations.
-    permissions:
-      contents: read
-      id-token: write
-      attestations: write
+    timeout-minutes: 15
     steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Restore locked Cargo downloads
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+          key: ${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
       - name: Fetch retained evidence
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: supply-chain-evidence
-          path: evidence
-      - name: Attest build provenance for the image and SBOMs
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+          path: ${{ runner.temp }}/supply-chain-evidence
+      # The only secret in this workflow. The tool refuses a key that is not
+      # the committed public key's, and never prints it.
+      - name: Sign SLSA provenance for the evidence
+        env:
+          TAHITI_PROVENANCE_SIGNING_KEY: ${{ secrets.TAHITI_PROVENANCE_SIGNING_KEY }}
+        run: |
+          mkdir -p "${RUNNER_TEMP}/supply-chain-provenance"
+          cargo run --quiet --locked -p tahiti-supply-chain --bin tahiti-provenance -- \
+            sign "${RUNNER_TEMP}/supply-chain-evidence" security/provenance/ci-signing-key.json \
+            "${RUNNER_TEMP}/supply-chain-provenance/provenance.dsse.json"
+      - name: Verify the provenance against the committed public key
+        run: |
+          cargo run --quiet --locked -p tahiti-supply-chain --bin tahiti-provenance -- \
+            verify "${RUNNER_TEMP}/supply-chain-evidence" security/provenance/ci-signing-key.json \
+            "${RUNNER_TEMP}/supply-chain-provenance/provenance.dsse.json"
+      - name: Retain the signed provenance
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          subject-path: |
-            evidence/image/egress-probe.tar
-            evidence/sbom/*.cdx.json
-      - name: Attest the image SBOM
-        uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
-        with:
-          subject-path: evidence/image/egress-probe.tar
-          sbom-path: evidence/sbom/egress-probe-image.cdx.json
+          name: supply-chain-provenance
+          path: ${{ runner.temp }}/supply-chain-provenance
+          if-no-files-found: error
+          retention-days: 90
 
   authenticated-identity:
     name: Authenticated request identity

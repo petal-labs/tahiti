@@ -119,7 +119,7 @@ pub(crate) fn verify(
 }
 
 /// The DSSE v1 pre-authentication encoding.
-fn pae(payload_type: &str, payload: &[u8]) -> Vec<u8> {
+pub(crate) fn pae(payload_type: &str, payload: &[u8]) -> Vec<u8> {
     let mut encoded = format!(
         "DSSEv1 {} {} {} ",
         payload_type.len(),
