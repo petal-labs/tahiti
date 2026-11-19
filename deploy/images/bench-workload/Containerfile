@@ -1,0 +1,8 @@
+# Benchmark workload image for scripts/benchmark-capacity.sh: a minimal
+# userland whose /bin/true, /bin/dd, and /bin/rm the benchmark runs.
+# Build from the repository root:
+#   docker build -f deploy/images/bench-workload/Containerfile -t <registry>/tahiti-bench-workload .
+FROM docker.io/library/debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc
+USER 65532:65532
+# Stays running so each measurement can be executed inside the sandbox.
+ENTRYPOINT ["/bin/sleep", "infinity"]

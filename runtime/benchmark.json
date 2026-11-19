@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "namespace": "tahiti-bench",
+  "profiles": [
+    { "profile": "production" },
+    { "profile": "local-development-gvisor", "acknowledge_not_production": true }
+  ],
+  "workload_image": "registry.test/tahiti-bench-workload@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+  "browser_image": "registry.test/tahiti-bench-browser@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+  "cold_starts": 30,
+  "warm_starts": 30,
+  "exec_samples": 200,
+  "filesystem_samples": 50,
+  "filesystem_mib": 16,
+  "browser_samples": 30,
+  "max_density": 24,
+  "timeout_seconds": 300
+}
