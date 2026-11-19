@@ -1,0 +1,105 @@
+{
+  "schema_version": 1,
+  "captured_at": "2026-11-19T17:51:28Z",
+  "commit": "07bdde0f45b460f901888ea7fcbcd423a28a650c",
+  "profile": "production",
+  "runtime_class": {
+    "name": "kata-qemu",
+    "handler": "kata-qemu",
+    "overhead": {
+      "cpu": "250m",
+      "memory": "320Mi"
+    }
+  },
+  "node": {
+    "kernelVersion": "7.0.0-1020-azure",
+    "containerRuntimeVersion": "containerd://2.4.2",
+    "kubeletVersion": "v1.34.13",
+    "osImage": "Ubuntu 24.04.5 LTS",
+    "architecture": "amd64"
+  },
+  "guest": {
+    "runtime_class": "kata-qemu",
+    "handler": "kata-qemu",
+    "node_kernel": "7.0.0-1020-azure",
+    "guest_kernel": "6.18.56"
+  },
+  "components": {
+    "schema_version": 1,
+    "agent_sandbox": {
+      "version": "v1.0.11",
+      "commit": "890de53a4dd18e35313173e6dc34d9559b1a9733",
+      "manifest_sha256": "6c749a5b667ccc533d6ee8a593ea5a5ded37bca90fff0e9ed64c69973609e236",
+      "controller_image": "registry.k8s.io/agent-sandbox/agent-sandbox-controller@sha256:73cb162407cddf73f4cd063b02bdee2dac86aa342bbc40bd99a9f023e69b31ed",
+      "sandboxd_image": "registry.k8s.io/agent-sandbox/sandboxd@sha256:c4719d5dd70a29b6c0ce9f90a2bf56c52938b0467684510b0fd78e4a3a775fe9"
+    },
+    "kata": {
+      "version": "4.3.1",
+      "commit": "03cf2ec06a5d302f23af811744f6bcea49988bfb",
+      "runtime_class": "kata-qemu"
+    },
+    "gvisor": {
+      "version": "release-20261109.0",
+      "commit": "a0e6be6fb5e03d8ebea13592f36a097c7e9a41b9",
+      "runtime_class": "gvisor"
+    }
+  },
+  "steps": [
+    {
+      "step": "live_lifecycle",
+      "outcome": "passed"
+    },
+    {
+      "step": "live_egress",
+      "outcome": "passed"
+    },
+    {
+      "step": "vm_boundary",
+      "outcome": "passed"
+    },
+    {
+      "step": "conformance",
+      "outcome": "passed"
+    },
+    {
+      "step": "threat_probes",
+      "outcome": "passed"
+    }
+  ],
+  "conformance": {
+    "schema_version": 1,
+    "passed": true,
+    "evidence": [
+      {
+        "runtime_class": "kata-qemu",
+        "cold_start_p50_ms": 4846,
+        "cold_start_p95_ms": 4901,
+        "memory_mib": 43,
+        "ready_density": 3,
+        "exec_latency_ms": 266,
+        "filesystem_latency_ms": 292,
+        "browser_headless": true,
+        "security_invariants": true,
+        "operational_findings": []
+      }
+    ]
+  },
+  "passed": true,
+  "environment": {
+    "provider": "azure",
+    "region": "westus2",
+    "vm_size": "Standard_D8s_v3",
+    "topology": "one control-plane node for system pods and one dedicated Kata sandbox worker; only the worker carries the deny-all baseline, the tahiti.dev/sandbox taint, and the tahiti.dev/network-baseline=v1 label",
+    "control_plane_kernel": "7.0.0-1017-azure",
+    "kubernetes": "v1.34.13",
+    "containerd": "2.4.2",
+    "cni": "flannel (vxlan)",
+    "kata_deploy_chart": "kata-deploy-4.3.1",
+    "probe_image_build": "deploy/images/egress-probe/Containerfile, imported into the worker by digest"
+  },
+  "operational_findings": [
+    "The deny-all baseline denies every pod on its node, so it belongs on dedicated sandbox nodes only. Installed on a single combined node it cut the Agent Sandbox controller and metrics-server off from the API server.",
+    "Removing the baseline unit stops kubelet, which requires it by design; restart kubelet after removing the drop-in.",
+    "The 2026-11-16 cluster names its gVisor handler gvisor, not runsc, so the ADR-005 local development profile refuses it until the handler is runsc."
+  ]
+}

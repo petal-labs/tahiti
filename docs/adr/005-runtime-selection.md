@@ -41,6 +41,12 @@ The Kubernetes driver enforces this decision in code:
 Configuration, compatibility, upgrades, operating limits, and the live
 qualification procedure are in `docs/kata-production-profile.md`.
 
+The enforced production profile qualified on Azure on 2026-11-19. The record
+is `runtime/evidence/azure-2026-11-19-kata-production.json`. The run covered
+lifecycle, the deny-all baseline, the VM boundary and runtime audit, the Kata
+conformance matrix, and the threat probes. It used a dedicated sandbox
+worker.
+
 ## Evidence
 
 The 2026-11-16 Azure matrix used a `Standard_D8s_v3` node in West US 2 with
