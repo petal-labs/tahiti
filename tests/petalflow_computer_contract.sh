@@ -25,11 +25,15 @@ done
 grep -Fq 'var _ Files = (*tahiti.Client)(nil)' "${ROOT_DIR}/${PACKAGE}/computer.go" ||
   fail 'the computer tool is not bound to the Tahiti client'
 # Policy fails closed, and approvals are claimed from the store that recorded
-# what the operator approved.
+# what the operator approved, only through a grant bound to this invocation.
 grep -Fq 'CodePolicyUnavailable' "${ROOT_DIR}/${PACKAGE}/computer.go" ||
   fail 'a missing policy evaluator does not fail closed'
 grep -Fq 't.approvals.Claim(ctx, grant.ApprovalID, reference, audit.digest)' "${ROOT_DIR}/${PACKAGE}/computer.go" ||
   fail 'approvals are not claimed for the exact action and request'
+grep -Fq 'tool.ApprovalGrantForInvocation(ctx, reference, audit.digest)' "${ROOT_DIR}/${PACKAGE}/computer.go" ||
+  fail 'approval grants are not bound to the exact invocation'
+grep -Fq 'store.Record(asked.ID, asked.Reference, asked.ArgumentsDigest)' "${ROOT_DIR}/${PACKAGE}/approvals.go" ||
+  fail 'recorded approvals are not bound to their arguments digest'
 
 for test_name in \
   TestAnAllowedCommandAndFileOperationCompleteThroughPolicy \
@@ -38,6 +42,7 @@ for test_name in \
   TestOnlyOperatorApprovedComputerRequestsAreRecorded \
   TestArgumentsAreRestrictedPerCommand \
   TestAnOperatorApprovalFlowsThroughPetalFlowExactlyOnce \
+  TestAReplayedApprovalForOtherArgumentsNeverReachesTheGuest \
   TestTenantSpoofingAndScopeInjectionAreRefused \
   TestPathEscapeIsBlocked \
   TestBroadExecConfigurationIsRefused \

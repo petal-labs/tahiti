@@ -37,8 +37,8 @@ github.com/oapi-codegen/nullable v1.1.0 h1:eAh8JVc5430VtYVnq00Hrbpag9PFRGWLjxR1/
 github.com/oapi-codegen/nullable v1.1.0/go.mod h1:KUZ3vUzkmEKY90ksAmit2+5juDIhIZhfDl+0PwOQlFY=
 github.com/oapi-codegen/runtime v1.8.0 h1:RJzEgQSJQADEPaG1cYuSCKYai/cCVRE2xnkrqhJs/3c=
 github.com/oapi-codegen/runtime v1.8.0/go.mod h1:GwV7hC2hviaMzj+ITfHVRESK5J2W/GefVwIND/bMGvU=
-github.com/petal-labs/petalflow v1.0.0 h1:Tj6SvzYhBQWkrsoPL2UHyIe9h/a0h9sJ/XKmvv33w88=
-github.com/petal-labs/petalflow v1.0.0/go.mod h1:zI13ffo4RPzwzS2CAARENRBzrTgizFYKXSYUtVzPCTk=
+github.com/petal-labs/petalflow v1.1.0 h1:h6WNYA+JNAym/rXDZbVdOGIEG3ZYoq35/zF/cAIj/pE=
+github.com/petal-labs/petalflow v1.1.0/go.mod h1:zI13ffo4RPzwzS2CAARENRBzrTgizFYKXSYUtVzPCTk=
 github.com/pmezard/go-difflib v1.0.0 h1:4DBwDE0NGyQoBHbLQYPwSUPoCMWR5BEzIk/f1lZbAQM=
 github.com/pmezard/go-difflib v1.0.0/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=
 github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec h1:W09IVJc94icq4NjY3clb7Lk8O1qJ8BdBEF8z0ibU0rE=

@@ -252,8 +252,56 @@ func TestAnOperatorApprovalFlowsThroughPetalFlowExactlyOnce(t *testing.T) {
 	if len(completed) != 1 || completed[0].Payload["decision"] != "needs_approval" || completed[0].Payload["approval_id"] == "" {
 		t.Fatalf("approved audit event: %+v", completed)
 	}
+	requested := events.of(runtime.EventApprovalRequested)
+	digest := computer.ArgumentsDigest("exec", map[string]any{"argv": []any{"/usr/bin/cargo", "build"}})
+	if len(requested) != 1 || requested[0].Payload["arguments_digest"] != digest || completed[0].Payload["arguments_digest"] != digest {
+		t.Fatalf("the audit digest must match the approved digest: %+v %+v", requested, completed)
+	}
 	approvalID, _ := completed[0].Payload["approval_id"].(string)
-	if err := approvals.Claim(context.Background(), approvalID, "computer.exec", ""); !errors.Is(err, computer.ErrApprovalReplayed) {
+	if err := approvals.Claim(context.Background(), approvalID, "computer.exec", digest); !errors.Is(err, computer.ErrApprovalReplayed) {
 		t.Fatalf("the approval must be spent after one use: %v", err)
+	}
+}
+
+// A durable approval bridge may answer a request with the ID of a stored
+// decision it replays. An approval the operator recorded for other
+// arguments must not authorize this invocation, and is spent by the try.
+func TestAReplayedApprovalForOtherArgumentsNeverReachesTheGuest(t *testing.T) {
+	server, client, governed, approvals := setupWithApprovals(t)
+	if err := approvals.Record("apr_build", "computer.exec", computer.ArgumentsDigest("exec", map[string]any{"argv": []any{"/usr/bin/cargo", "build"}})); err != nil {
+		t.Fatal(err)
+	}
+	g, err := graph.NewGraphBuilder("replayed").
+		AddNode(lifecycle.NewAcquireNode("acquire", lifecycle.AcquireConfig{SandboxID: "sbx_01", Image: "img", Scopes: []string{}}, client)).
+		Edge(toolNode(t, governed, "publish", "computer.exec", map[string]any{"argv": []any{"/usr/bin/cargo", "publish"}})).
+		Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	replaying := func(_ context.Context, request any) (any, error) {
+		request.(*nodes.ToolApprovalRequest).ID = "apr_build"
+		return &nodes.ToolApprovalResponse{Decision: nodes.ToolApprovalDecisionApproved, DecisionBy: "bridge"}, nil
+	}
+	ctx := tool.ContextWithPolicyEvaluator(context.Background(), tool.PolicyEvaluatorFunc(func(string) tool.PolicyDecision {
+		return tool.PolicyNeedsApproval
+	}))
+	ctx = runtime.ContextWithToolApprovalHandler(ctx, replaying)
+	events := &recorder{}
+	opts := runtime.DefaultRunOptions()
+	opts.RunID = "run-replayed"
+	opts.EventHandler = events.handle
+	if _, err := (lifecycle.Guard{Sandboxes: client}).Run(ctx, runtime.NewRuntime(), g, nil, opts); err == nil {
+		t.Fatal("an approval for other arguments must fail the run")
+	}
+	if server.paths() != "/v1/sandboxes,/v1/sandboxes/sbx_01/release" {
+		t.Fatalf("an unapproved command reached Tahiti: %s", server.paths())
+	}
+	denied := events.of(computer.EventDenied)
+	if len(denied) != 1 || denied[0].Payload["error_code"] != computer.CodeApprovalNotGranted || denied[0].Payload["approval_id"] != "apr_build" {
+		t.Fatalf("denial events: %+v", denied)
+	}
+	build := computer.ArgumentsDigest("exec", map[string]any{"argv": []any{"/usr/bin/cargo", "build"}})
+	if err := approvals.Claim(context.Background(), "apr_build", "computer.exec", build); !errors.Is(err, computer.ErrApprovalReplayed) {
+		t.Fatalf("the misused approval must be spent: %v", err)
 	}
 }

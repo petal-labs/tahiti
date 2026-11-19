@@ -19,9 +19,6 @@ package computer
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -129,7 +126,7 @@ func (t *Tool) Invoke(ctx context.Context, name string, raw map[string]any, conf
 		}
 		return nil, audit.deny(&Error{Code: CodeInvalidInput})
 	}
-	audit.digest = digest(name, raw)
+	audit.digest = ArgumentsDigest(name, raw)
 	if err := t.authorize(ctx, &audit, selected.spec); err != nil {
 		return nil, audit.deny(err)
 	}
@@ -165,6 +162,11 @@ func (t *Tool) authorize(ctx context.Context, audit *auditTrail, spec tool.Actio
 			return &Error{Code: CodeApprovalRequired, cause: tool.ErrToolApprovalRequired}
 		}
 		audit.approvalID = grant.ApprovalID
+		// Only a grant bound to exactly this invocation counts: a legacy
+		// grant, or one moved from other arguments, never reaches the store.
+		if _, bound := tool.ApprovalGrantForInvocation(ctx, reference, audit.digest); !bound {
+			return &Error{Code: CodeApprovalNotGranted, cause: tool.ErrToolApprovalRequired}
+		}
 		switch err := t.approvals.Claim(ctx, grant.ApprovalID, reference, audit.digest); {
 		case errors.Is(err, ErrApprovalReplayed):
 			return &Error{Code: CodeApprovalReplayed, cause: tool.ErrToolApprovalRequired}
@@ -178,22 +180,12 @@ func (t *Tool) authorize(ctx context.Context, audit *auditTrail, spec tool.Actio
 	return &Error{Code: CodePolicyDenied, cause: tool.ErrToolPolicyDenied}
 }
 
-// RequestDigest identifies an invocation's arguments for audit and
-// approval binding without recording them. An approver that shows the
-// arguments records this digest with its approval.
-func RequestDigest(action string, raw map[string]any) string {
-	return digest(action, raw)
-}
-
-// digest hashes the canonical JSON of the invocation; encoding/json sorts
-// map keys.
-func digest(action string, raw map[string]any) string {
-	encoded, err := json.Marshal(map[string]any{"tool": ToolName, "action": action, "inputs": raw})
-	if err != nil {
-		return ""
-	}
-	sum := sha256.Sum256(encoded)
-	return hex.EncodeToString(sum[:])
+// ArgumentsDigest identifies an invocation's arguments for audit and
+// approval binding without recording them. It is PetalFlow's
+// tool.ArgumentsDigest for the action's reference ("computer.exec"), so it
+// equals the arguments_digest of PetalFlow's approval requests and events.
+func ArgumentsDigest(action string, raw map[string]any) string {
+	return tool.ArgumentsDigest(ToolName+"."+action, raw)
 }
 
 // auditTrail emits one event per invocation. Events carry the action,
@@ -214,7 +206,7 @@ func (a *auditTrail) emit(kind runtime.EventKind, errorCode string) {
 		WithPayload("action", a.action).
 		WithPayload("sandbox_id", a.sandboxID).
 		WithPayload("decision", a.decision).
-		WithPayload("request_digest", a.digest)
+		WithPayload("arguments_digest", a.digest)
 	if a.approvalID != "" {
 		event = event.WithPayload("approval_id", a.approvalID)
 	}

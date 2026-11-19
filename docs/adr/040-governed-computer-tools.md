@@ -15,8 +15,10 @@ PetalFlow already governs tools with manifests, tool policy, and approval
 grants. Three gaps remain:
 - **Policy is opt-in.** When no policy evaluator is installed, a tool
   invocation proceeds.
-- **Grants are weak.** A grant names only the tool and an approval ID; it is
-  not bound to arguments or to single use.
+- **Legacy grants are still honored.** Since v1.1.0, PetalFlow binds a
+  grant to its reference and an arguments digest, but it still accepts
+  unbound legacy grants for compatibility. The tool node, not the tool, owns
+  single use.
 - **Tools don't see their run.** A tool invocation does not receive its run
   ID.
 
@@ -113,14 +115,15 @@ Each step below runs before anything reaches Tahiti:
    require approval. `allow` proceeds, and `deny` or an unknown decision
    refuses.
 4. **Approval.** For `needs_approval`, a grant for the `computer` tool must
-   be present, and the approval store must claim its approval ID for this
-   exact reference, such as `computer.exec`:
-   - an ID no operator recorded, or one recorded for another action, is
-     `approval_not_granted`;
-   - an approval recorded with a request digest also needs these exact
-     arguments;
-   - an approval is claimed once, whatever its arguments; reuse is
-     `approval_replayed`.
+   be present; without one the code is `approval_required`. Then:
+   - the grant must be bound to this exact invocation: its reference, such
+     as `computer.exec`, and its arguments digest must match. A legacy
+     unbound grant, or one for other arguments, is `approval_not_granted`;
+   - the approval store must claim the approval ID for the same reference
+     and digest. An ID no operator recorded, or one recorded for another
+     action, is `approval_not_granted`. So is one recorded for other
+     arguments, and that attempt spends the approval;
+   - an approval is claimed once; reuse is `approval_replayed`.
 5. **Protocol.** The Tahiti client validates the request again and sends it.
    Tahiti authorizes it by mutual TLS and lease.
 
@@ -130,33 +133,38 @@ check enforces that, so the Tahiti client is its only way out.
 
 ### Approval store
 
-A PetalFlow grant names only a tool and an approval ID; it does not say
-which action or arguments were approved. On its own, a grant approved for
-`read_file`, or an ID nobody approved, could therefore be used once for
-`exec`.
+The arguments digest is PetalFlow's `tool.ArgumentsDigest` of the action's
+reference and its arguments; `ArgumentsDigest` computes it for an action.
+PetalFlow's tool node puts it in each `ToolApprovalRequest`, its
+`approval.requested` and `approval.decided` events, and the grant it attaches
+after approval.
 
-The `ApprovalStore` closes that gap:
+The grant alone is not authority. It travels in the invocation context, and
+trusted code could build or move one. The `ApprovalStore` holds what
+operators actually approved:
 - `RecordApprovals` wraps PetalFlow's tool-approval handler. When an operator
   approves a `computer` request, it records the approval ID with the exact
-  reference PetalFlow requested approval for.
-- The tool claims an approval only if it was recorded for this exact action.
-  A recorded request digest (`RequestDigest`) also binds the arguments.
-- PetalFlow's approval request does not carry the arguments, so the handler
-  wrapper records the action only. An approver that shows the operator the
-  arguments can record their digest too.
-- Without a digest, binding an approval to its arguments rests on PetalFlow:
-  `ToolNode` attaches a grant only to the one invocation whose arguments it
-  built just before asking. Trusted code that moved a grant into another
-  invocation's context could still spend it on other arguments of the same
-  action, once. Closing that fully needs PetalFlow to put an arguments
-  digest in `ToolApprovalRequest`, so that `RecordApprovals` can record it.
+  reference and arguments digest of that request. An approved request
+  without a digest cannot be bound, so the handler fails and the run stops.
+- The tool claims an approval only if it was recorded for this exact
+  reference and digest. A claim with other arguments spends the approval:
+  it signals a grant that does not match what the operator saw. This matches
+  PetalFlow, which spends an approval when a resumed run rebuilds different
+  arguments.
+- A durable approval bridge may answer with the ID of a stored decision it
+  replays. If that decision was for other arguments, the claim fails before
+  anything reaches Tahiti.
 
 Storage:
 - `MemoryApprovals` is bounded. When full, it refuses new approvals rather
   than forgetting used ones, which would let them be recorded and used
   again.
 - A deployment that resumes runs across workers supplies a durable
-  `ApprovalStore` backed by its approval records.
+  `ApprovalStore` backed by its approval records, keyed by approval ID,
+  reference, and digest.
+- PetalFlow's own `ToolApprovalInvocationVerifier` also claims an approval
+  once. It is separate from this store and must not be backed by it, or the
+  tool's claim would see every approval as replayed.
 
 If an invocation crashes after its approval is claimed, the approval can't
 be used again, so the action needs a fresh approval. That fails closed.
@@ -195,7 +203,8 @@ Every invocation emits one event: `tahiti.computer.denied`, `completed`, or
 - the action and sandbox;
 - the policy decision;
 - the approval ID, when there is one;
-- a SHA-256 digest of the arguments;
+- `arguments_digest`, the same digest as PetalFlow's approval events, so an
+  invocation can be matched to its approval;
 - the error code, for refusals and failures.
 
 Events never carry the arguments or Tahiti's error text. Tools do not see
