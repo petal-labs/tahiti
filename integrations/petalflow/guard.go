@@ -102,6 +102,7 @@ func (g Guard) Run(ctx context.Context, rt runtime.Runtime, gr graph.Graph, env 
 		return nil, err
 	}
 	correlate(&opts)
+	fenceRuns(&opts, g.Bindings, opts.RunID, 1)
 	s := g.session(opts.RunID, 1)
 	return g.guard(ctx, s, claims, opts.EventHandler, func(ctx context.Context) (*core.Envelope, error) {
 		return rt.Run(ctx, gr, env, opts)
@@ -133,6 +134,7 @@ func (g Guard) Resume(ctx context.Context, rt runtime.Runtime, gr graph.Graph, r
 	}
 	opts.RunID = runID
 	correlate(&opts)
+	fenceRuns(&opts, g.Bindings, runID, binding.Generation)
 	return g.guard(ctx, s, claims, opts.EventHandler, func(ctx context.Context) (*core.Envelope, error) {
 		if err := g.reclaim(ctx, s, claims, binding.wanted(), opts.EventHandler); err != nil {
 			return nil, err

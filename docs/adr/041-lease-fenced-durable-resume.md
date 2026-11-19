@@ -102,6 +102,16 @@ replaced.
   `wanted`, so resuming a settled run claims nothing. A failed or paused run
   keeps it, so its resume claims the same sandboxes again.
 - **Outside a Guard.** Lifecycle nodes fail with `ErrNoGuard`.
+- **Checkpoint fencing.** `Run` and `Resume` hand PetalFlow a run store
+  fenced to their generation. Before every `Create`, `Update`, `Cancel`, or
+  pending-action completion, it checks the binding and refuses with
+  `ErrSuperseded` once a later generation owns the run. Reads pass through.
+  Without it, a worker that crashed, was superseded, and then woke up could
+  write its stale checkpoint or failure over the resumed run's record. A
+  settled run would then look resumable, and part of its graph could run
+  again. The check and the write are two steps, because PetalFlow's store
+  has no conditional write. A store with an update conditioned on the
+  generation closes that window. The Phase 7 exit gate found this.
 
 The `computer` tool takes its lease from the run with `lifecycle.LeaseFor`.
 Without one it refuses with `lease_unavailable`, before policy and approval,
@@ -128,6 +138,8 @@ crash remain.
   and resuming releases it harmlessly.
 - **Fail closed.** A resume that cannot release an earlier claim does not
   proceed, so it can never hand out a second lease.
+- **Settled stays settled.** A superseded worker cannot overwrite the
+  resumed run's checkpoint, so a completed run cannot be resumed again.
 
 What remains open:
 - **Lease renewal.** A run that outlives its lease fails with `stale_lease`.

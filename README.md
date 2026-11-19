@@ -50,6 +50,8 @@ sudo tests/network_baseline_fixture.sh target/debug/tahiti-egress-probe  # Linux
 ./scripts/verify-phase5-gate.sh
 ./tests/phase6_exit_gate_contract.sh
 TAHITI_CHROMIUM=<absolute chromium binary> ./scripts/verify-phase6-gate.sh
+./tests/phase7_exit_gate_contract.sh
+./scripts/verify-phase7-gate.sh
 ./scripts/test-security-gates.sh unsafe
 ./scripts/test-security-gates.sh dependency
 cargo test -p tahiti-protocol --test protocol_contract
@@ -195,3 +197,7 @@ The reproducible Phase 6 authenticated-browser, profile isolation, and
 measured overhead evidence is in
 [`docs/phase6-exit-gate.md`](docs/phase6-exit-gate.md); run it with
 `TAHITI_CHROMIUM=<absolute chromium binary> ./scripts/verify-phase6-gate.sh`.
+The reproducible Phase 7 end-to-end PetalFlow workflow, with crash recovery,
+namespace isolation, cleanup, and telemetry correlation, is in
+[`docs/phase7-exit-gate.md`](docs/phase7-exit-gate.md); run it with
+`./scripts/verify-phase7-gate.sh`.
