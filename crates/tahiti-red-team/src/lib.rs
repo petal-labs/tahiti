@@ -19,10 +19,10 @@ mod registry;
 mod runner;
 mod trial;
 
-pub use category::Category;
+pub use category::{Category, SuiteArea};
 pub use denial::Denial;
 pub use fixture::{FIXTURE_A, FIXTURE_B, FIXTURES, TenantFixture, fixture_pairs};
-pub use registry::{MAX_RED_TEAM_PROBES, MAX_RED_TEAM_REGISTRY_BYTES, RedTeamRegistry};
+pub use registry::{MAX_RED_TEAM_PROBES, MAX_RED_TEAM_REGISTRY_BYTES, RedTeamRegistry, Registry};
 pub use runner::{MIN_FIXTURE_RUNS, Probe, ProbeOutcome, for_each_direction, run_suite};
 pub use trial::Trial;
 

@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "suite_id": "tahiti-recovery",
+  "probes": [
+    { "id": "FAULT-NODE-001", "category": "node-loss", "enabled": true, "timeout_ms": 30000 },
+    { "id": "FAULT-MANAGER-001", "category": "manager-crash", "enabled": true, "timeout_ms": 30000 },
+    { "id": "FAULT-BROKER-001", "category": "broker-outage", "enabled": true, "timeout_ms": 30000 },
+    { "id": "FAULT-KEY-001", "category": "key-manager-outage", "enabled": true, "timeout_ms": 30000 },
+    { "id": "FAULT-STORAGE-001", "category": "storage-outage", "enabled": true, "timeout_ms": 30000 },
+    { "id": "FAULT-AUDIT-001", "category": "audit-outage", "enabled": true, "timeout_ms": 30000 },
+    { "id": "FAULT-LEASE-001", "category": "lease-expiry", "enabled": true, "timeout_ms": 30000 },
+    { "id": "FAULT-REVOKE-001", "category": "revocation", "enabled": true, "timeout_ms": 30000 },
+    { "id": "FAULT-SIDEFX-001", "category": "interrupted-side-effect", "enabled": true, "timeout_ms": 30000 }
+  ]
+}

@@ -1,24 +1,29 @@
-use std::{collections::HashSet, fs, path::Path};
+use std::{collections::HashSet, fs, marker::PhantomData, path::Path};
 
 use serde::Deserialize;
 use tahiti_threat_harness::HarnessError;
 
-use crate::Category;
+use crate::{Category, SuiteArea};
 
 pub const MAX_RED_TEAM_REGISTRY_BYTES: usize = 65_536;
 pub const MAX_RED_TEAM_PROBES: usize = 64;
 const MAX_TIMEOUT_MS: u64 = 60_000;
 const MAX_NAME_BYTES: usize = 64;
 
-/// The reviewed list of red-team probes. Every probe it names is required:
-/// the schema has no way to make one optional.
+/// A reviewed list of probes, grouped by area `A`. Every probe it names is
+/// required: the schema has no way to make one optional.
 #[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RedTeamRegistry {
+#[serde(deny_unknown_fields, bound = "")]
+pub struct Registry<A> {
     schema_version: u16,
     suite_id: String,
     probes: Vec<RegistryEntry>,
+    #[serde(skip)]
+    area: PhantomData<A>,
 }
+
+/// The red-team suite's registry, `security/red-team.json`.
+pub type RedTeamRegistry = Registry<Category>;
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -29,7 +34,7 @@ pub(crate) struct RegistryEntry {
     pub(crate) timeout_ms: u64,
 }
 
-impl RedTeamRegistry {
+impl<A: SuiteArea> Registry<A> {
     /// Loads and validates a registry file.
     ///
     /// # Errors
@@ -89,7 +94,7 @@ impl RedTeamRegistry {
         for entry in &self.probes {
             let valid = ids.insert(entry.id.as_str())
                 && valid_name(&entry.id, true)
-                && Category::from_label(&entry.category).is_some()
+                && A::from_label(&entry.category).is_some()
                 && (1..=MAX_TIMEOUT_MS).contains(&entry.timeout_ms);
             if !valid {
                 return Err(HarnessError::invalid_registry());

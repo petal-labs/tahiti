@@ -72,6 +72,9 @@ cargo run --quiet -p tahiti-threat-harness --bin threat-harness -- security/prob
 ./tests/red_team_contract.sh
 cargo test -p tahiti-red-team --all-targets
 cargo run --quiet -p tahiti-red-team --bin red-team -- security/red-team.json
+./tests/recovery_contract.sh
+cargo test -p tahiti-recovery --all-targets
+cargo run --quiet -p tahiti-recovery --bin recovery -- security/recovery.json
 cargo test -p tahiti-driver-k8s-spike --all-targets
 ./scripts/qualify-kata-profile.sh <exact-kube-context> <namespace> <probe image@sha256:...> <evidence.json>  # live Kata cluster only
 (cd protocol/go && go generate ./... && go test ./...)
@@ -136,6 +139,9 @@ The automated cross-tenant red-team suite, its probes, and its injected-
 vulnerability proof are documented in
 [`docs/security/red-team.md`](docs/security/red-team.md) and
 [`docs/adr/045-cross-tenant-red-team.md`](docs/adr/045-cross-tenant-red-team.md).
+Fault injection, documented recovery states, operator actions, and the derived
+RPO/RTO are in [`docs/recovery.md`](docs/recovery.md) and
+[`docs/adr/046-failure-and-disaster-recovery.md`](docs/adr/046-failure-and-disaster-recovery.md).
 Runtime conformance and the fail-closed Kata default are documented in
 [`docs/runtime-feasibility.md`](docs/runtime-feasibility.md) and
 [`docs/adr/005-runtime-selection.md`](docs/adr/005-runtime-selection.md).

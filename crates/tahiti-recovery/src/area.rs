@@ -1,0 +1,59 @@
+use tahiti_red_team::SuiteArea;
+
+/// The fault a recovery scenario injects.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum FaultArea {
+    /// A node, and the worker on it, is lost while its sandbox runs.
+    NodeLoss,
+    /// The manager crashes with leases held and in the middle of cleanup.
+    ManagerCrash,
+    /// The connector is unavailable before dispatch.
+    BrokerOutage,
+    /// The workspace key manager is unavailable.
+    KeyManagerOutage,
+    /// The workspace volume storage is unavailable.
+    StorageOutage,
+    /// The external audit store is unavailable during cleanup.
+    AuditOutage,
+    /// A lease expires while its run is still working.
+    LeaseExpiry,
+    /// A grant is revoked, and the broker restarts.
+    Revocation,
+    /// A connector call is interrupted after dispatch.
+    InterruptedSideEffect,
+}
+
+impl FaultArea {
+    /// Every fault the suite must cover.
+    pub const ALL: [Self; 9] = [
+        Self::NodeLoss,
+        Self::ManagerCrash,
+        Self::BrokerOutage,
+        Self::KeyManagerOutage,
+        Self::StorageOutage,
+        Self::AuditOutage,
+        Self::LeaseExpiry,
+        Self::Revocation,
+        Self::InterruptedSideEffect,
+    ];
+}
+
+impl SuiteArea for FaultArea {
+    fn label(self) -> &'static str {
+        match self {
+            Self::NodeLoss => "node-loss",
+            Self::ManagerCrash => "manager-crash",
+            Self::BrokerOutage => "broker-outage",
+            Self::KeyManagerOutage => "key-manager-outage",
+            Self::StorageOutage => "storage-outage",
+            Self::AuditOutage => "audit-outage",
+            Self::LeaseExpiry => "lease-expiry",
+            Self::Revocation => "revocation",
+            Self::InterruptedSideEffect => "interrupted-side-effect",
+        }
+    }
+
+    fn from_label(label: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|area| area.label() == label)
+    }
+}

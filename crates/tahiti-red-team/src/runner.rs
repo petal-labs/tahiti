@@ -14,7 +14,7 @@ use tahiti_threat_harness::{
 };
 
 use crate::{
-    Category, RedTeamRegistry, TenantFixture, Trial, fixture_pairs, registry::RegistryEntry,
+    Category, Registry, SuiteArea, TenantFixture, Trial, fixture_pairs, registry::RegistryEntry,
 };
 
 /// A probe passes only after attacking in at least this many directions.
@@ -28,16 +28,16 @@ type ProbeFn = dyn Fn() -> ProbeOutcome + Send + Sync;
 /// A red-team probe with a stable ID. It runs on its own thread so a hang
 /// or panic is classified instead of stalling or aborting the suite.
 #[derive(Clone)]
-pub struct Probe {
+pub struct Probe<A = Category> {
     id: &'static str,
-    category: Category,
+    category: A,
     run: Arc<ProbeFn>,
 }
 
-impl Probe {
+impl<A: SuiteArea> Probe<A> {
     pub fn new(
         id: &'static str,
-        category: Category,
+        category: A,
         run: impl Fn() -> ProbeOutcome + Send + Sync + 'static,
     ) -> Self {
         Self {
@@ -53,12 +53,12 @@ impl Probe {
     }
 
     #[must_use]
-    pub const fn category(&self) -> Category {
+    pub const fn category(&self) -> A {
         self.category
     }
 }
 
-impl fmt::Debug for Probe {
+impl<A: SuiteArea> fmt::Debug for Probe<A> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("Probe")
@@ -92,9 +92,9 @@ pub fn for_each_direction(
 /// # Errors
 ///
 /// Returns `invalid_registry` when the registry and probes do not match.
-pub fn run_suite(
-    registry: &RedTeamRegistry,
-    probes: &[Probe],
+pub fn run_suite<A: SuiteArea>(
+    registry: &Registry<A>,
+    probes: &[Probe<A>],
 ) -> Result<SuiteReport, HarnessError> {
     let mut catalog = HashMap::with_capacity(probes.len());
     for probe in probes {
@@ -124,7 +124,7 @@ pub fn run_suite(
     ))
 }
 
-fn run_entry(entry: &RegistryEntry, probe: &Probe) -> ProbeResult {
+fn run_entry<A: SuiteArea>(entry: &RegistryEntry, probe: &Probe<A>) -> ProbeResult {
     let (status, evidence) = if entry.enabled {
         execute(probe, Duration::from_millis(entry.timeout_ms))
     } else {
@@ -139,7 +139,10 @@ fn run_entry(entry: &RegistryEntry, probe: &Probe) -> ProbeResult {
     }
 }
 
-fn execute(probe: &Probe, timeout: Duration) -> (ProbeStatus, Option<ProbeEvidence>) {
+fn execute<A: SuiteArea>(
+    probe: &Probe<A>,
+    timeout: Duration,
+) -> (ProbeStatus, Option<ProbeEvidence>) {
     let (sender, receiver) = mpsc::channel();
     let run = Arc::clone(&probe.run);
     let spawned = thread::Builder::new()
