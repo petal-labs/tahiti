@@ -10,6 +10,7 @@ pub enum DriverErrorCode {
     Conflict,
     NotFound,
     InvalidTransition,
+    ImageRejected,
     Internal,
 }
 
@@ -74,6 +75,17 @@ impl DriverError {
         )
     }
 
+    /// The sandbox image failed supply-chain admission. The message names no
+    /// reason: the admission audit records why.
+    #[must_use]
+    pub fn image_rejected() -> Self {
+        Self::new(
+            DriverErrorCode::ImageRejected,
+            ErrorCode::Forbidden,
+            "sandbox image is not admitted",
+        )
+    }
+
     #[must_use]
     pub fn internal() -> Self {
         Self::new(
@@ -129,6 +141,11 @@ mod tests {
                 DriverError::cancelled(),
                 DriverErrorCode::Cancelled,
                 "sandbox operation was cancelled",
+            ),
+            (
+                DriverError::image_rejected(),
+                DriverErrorCode::ImageRejected,
+                "sandbox image is not admitted",
             ),
             (
                 DriverError::internal(),

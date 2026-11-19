@@ -1786,6 +1786,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "tahiti-supply-chain"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "ed25519-dalek",
+ "serde",
+ "serde_json",
+ "tahiti-auth",
+ "tahiti-driver",
+ "tahiti-manager",
+ "tahiti-protocol",
+]
+
+[[package]]
 name = "tahiti-telemetry"
 version = "0.1.0"
 dependencies = [

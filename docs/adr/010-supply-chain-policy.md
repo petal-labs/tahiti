@@ -2,6 +2,7 @@
 
 - Status: Accepted
 - Date: 2026-11-15
+- Amended: 2026-11-19 (supply-chain evidence, ADR-044)
 
 ## Context
 
@@ -30,8 +31,24 @@ boundary. Cached output must never replace a required verification command.
   include the operating system, architecture, CI job, pinned toolchain, and
   lockfile. Every required command still runs on a cache hit, and partial
   restore keys are prohibited.
-- Do not upload CI artifacts or print environments. Expected-failure fixture
-  output is captured in an ephemeral directory and removed after each test.
+- Do not print environments. Expected-failure fixture output is captured in
+  an ephemeral directory and removed after each test.
+- Upload exactly one CI artifact: the supply-chain evidence from
+  `scripts/supply-chain-evidence.sh`, kept for 90 days. It holds the
+  following, all written outside the checkout:
+  - CycloneDX SBOMs;
+  - the image vulnerability report;
+  - the built probe image;
+  - a checksum manifest.
+
+  No other upload is allowed. The tools that produce it are pinned:
+  - cargo-cyclonedx 0.5.9;
+  - cyclonedx-gomod v1.12.0;
+  - Trivy 0.76.2, whose release archive is verified against a recorded
+    checksum.
+- Workflow permissions are read-only. Only the attestation job, which runs on
+  pushes to `main`, may request `id-token` and `attestations` write, to record
+  GitHub build-provenance and SBOM attestations for that evidence (ADR-044).
 
 ## Consequences
 
