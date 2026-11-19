@@ -2,6 +2,7 @@
   "description": "Stable limits are enforced before sending.",
   "operation": "exec",
   "input": {
+    "lease_id": "lease_01",
     "request": {
       "version": {
         "major": 1,

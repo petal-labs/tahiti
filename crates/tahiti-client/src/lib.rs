@@ -22,7 +22,8 @@ use sha2::{Digest, Sha256};
 use tahiti_protocol::{
     DirectoryCreateRequest, DirectoryCreateResult, ExecRequest, FileListRequest, FileListing,
     FileReadRequest, FileReadResult, FileWriteRequest, FileWriteResult, Lease, PROTOCOL_MAJOR,
-    PROTOCOL_MINOR, SandboxSpec, SandboxStatus, Validate, decode, encode, validate_identifier,
+    PROTOCOL_MINOR, SandboxClaim, SandboxSpec, SandboxStatus, Validate, decode, encode,
+    validate_identifier,
 };
 
 pub use error::{ClientError, ClientErrorKind};
@@ -47,8 +48,14 @@ pub const OPERATIONS: [(&str, &str); 8] = [
 /// Default deadline for one call, from connect to the last response byte.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The first minor whose servers fence data-plane operations by lease. A
+/// data-plane answer negotiated below it is `IncompatibleVersion`: that
+/// server did not check the lease.
+pub const LEASE_FENCED_MINOR: u16 = 6;
+
 const IDEMPOTENCY_HEADER: &str = "idempotency-key";
 const FILE_WRITE_HEADER: &str = "tahiti-file-write";
+const LEASE_HEADER: &str = "tahiti-lease-id";
 
 /// A client certificate chain and its private key for mutual TLS.
 pub struct ClientIdentity {
@@ -153,7 +160,10 @@ impl Client {
         self
     }
 
-    /// `createSandbox`: acquires a sandbox, deduplicated by `key`.
+    /// `createSandbox`: acquires a sandbox, deduplicated by `key`. The claim
+    /// names the lease that the data-plane operations must present; a
+    /// replay of the same key returns the same lease, even after it was
+    /// released or expired.
     ///
     /// # Errors
     ///
@@ -162,11 +172,11 @@ impl Client {
         &self,
         key: &IdempotencyKey,
         spec: &SandboxSpec,
-    ) -> Result<SandboxStatus, ClientError> {
+    ) -> Result<SandboxClaim, ClientError> {
         let mut request = self.json_request("/v1/sandboxes", spec)?;
         let key = HeaderValue::from_str(&key.0).map_err(|_error| ClientError::invalid_request())?;
         request.headers_mut().insert(IDEMPOTENCY_HEADER, key);
-        self.call(request).await
+        self.call(request, 0).await
     }
 
     /// `releaseSandbox`: releases the claim made by
@@ -187,53 +197,63 @@ impl Client {
         let mut request = self.request(Method::POST, &path, Bytes::new())?;
         let key = HeaderValue::from_str(&key.0).map_err(|_error| ClientError::invalid_request())?;
         request.headers_mut().insert(IDEMPOTENCY_HEADER, key);
-        self.call(request).await
+        self.call(request, 0).await
     }
 
-    /// `execSandbox`: starts a command. Execution is unary: the server
-    /// accepts it with no body and no output stream (ADR-009).
+    /// `execSandbox`: starts a command under `lease_id`. Execution is
+    /// unary: the server accepts it with no body and no output stream
+    /// (ADR-009).
     ///
     /// # Errors
     ///
     /// Any [`ClientErrorKind`]; `InvalidRequest` means nothing was sent.
-    pub async fn exec(&self, request: &ExecRequest) -> Result<(), ClientError> {
-        let request = self.json_request("/v1/exec", request)?;
-        self.send(request, Expect::Empty(StatusCode::ACCEPTED))
-            .await
-            .map(|_body| ())
+    pub async fn exec(&self, lease_id: &str, request: &ExecRequest) -> Result<(), ClientError> {
+        let request = leased(lease_id, self.json_request("/v1/exec", request)?)?;
+        self.send(
+            request,
+            Expect::Empty(StatusCode::ACCEPTED, LEASE_FENCED_MINOR),
+        )
+        .await
+        .map(|_body| ())
     }
 
-    /// `readFile`: reads one bounded byte range.
+    /// `readFile`: reads one bounded byte range under `lease_id`.
     ///
     /// # Errors
     ///
     /// Any [`ClientErrorKind`]; `InvalidRequest` means nothing was sent.
     pub async fn read_file(
         &self,
+        lease_id: &str,
         request: &FileReadRequest,
     ) -> Result<FileReadResult, ClientError> {
-        self.call(self.json_request("/v1/files/read", request)?)
-            .await
+        let request = leased(lease_id, self.json_request("/v1/files/read", request)?)?;
+        self.call(request, LEASE_FENCED_MINOR).await
     }
 
-    /// `listFiles`: lists one directory.
+    /// `listFiles`: lists one directory under `lease_id`.
     ///
     /// # Errors
     ///
     /// Any [`ClientErrorKind`]; `InvalidRequest` means nothing was sent.
-    pub async fn list_files(&self, request: &FileListRequest) -> Result<FileListing, ClientError> {
-        self.call(self.json_request("/v1/files/list", request)?)
-            .await
+    pub async fn list_files(
+        &self,
+        lease_id: &str,
+        request: &FileListRequest,
+    ) -> Result<FileListing, ClientError> {
+        let request = leased(lease_id, self.json_request("/v1/files/list", request)?)?;
+        self.call(request, LEASE_FENCED_MINOR).await
     }
 
-    /// `writeFile`: atomically writes `content`, which must match the
-    /// request's declared size and SHA-256.
+    /// `writeFile`: atomically writes `content` under `lease_id`. The
+    /// content must match the request's declared size and SHA-256.
     ///
     /// # Errors
     ///
     /// Any [`ClientErrorKind`]; `InvalidRequest` means nothing was sent.
     pub async fn write_file(
         &self,
+        lease_id: &str,
         request: &FileWriteRequest,
         content: &[u8],
     ) -> Result<FileWriteResult, ClientError> {
@@ -258,20 +278,21 @@ impl Client {
             FILE_WRITE_HEADER,
             HeaderValue::from_bytes(&header).map_err(|_error| ClientError::invalid_request())?,
         );
-        self.call(http).await
+        self.call(leased(lease_id, http)?, LEASE_FENCED_MINOR).await
     }
 
-    /// `createDirectory`: creates one directory.
+    /// `createDirectory`: creates one directory under `lease_id`.
     ///
     /// # Errors
     ///
     /// Any [`ClientErrorKind`]; `InvalidRequest` means nothing was sent.
     pub async fn create_directory(
         &self,
+        lease_id: &str,
         request: &DirectoryCreateRequest,
     ) -> Result<DirectoryCreateResult, ClientError> {
-        self.call(self.json_request("/v1/files/mkdir", request)?)
-            .await
+        let request = leased(lease_id, self.json_request("/v1/files/mkdir", request)?)?;
+        self.call(request, LEASE_FENCED_MINOR).await
     }
 
     /// `getLease`: reads one lease.
@@ -282,7 +303,7 @@ impl Client {
     pub async fn get_lease(&self, lease_id: &str) -> Result<Lease, ClientError> {
         validate_identifier(lease_id).map_err(|_error| ClientError::invalid_request())?;
         let request = self.request(Method::GET, &format!("/v1/leases/{lease_id}"), Bytes::new())?;
-        self.call(request).await
+        self.call(request, 0).await
     }
 
     fn json_request<T: Serialize + Validate>(
@@ -316,8 +337,11 @@ impl Client {
     async fn call<T: DeserializeOwned + Validate>(
         &self,
         request: Request<Full<Bytes>>,
+        min_minor: u16,
     ) -> Result<T, ClientError> {
-        let body = self.send(request, Expect::Json(StatusCode::OK)).await?;
+        let body = self
+            .send(request, Expect::Json(StatusCode::OK, min_minor))
+            .await?;
         decode(&body).map_err(|_error| ClientError::of(ClientErrorKind::MalformedResponse))
     }
 
@@ -333,6 +357,18 @@ impl Client {
         .await
         .map_err(|_elapsed| ClientError::of(ClientErrorKind::Timeout))?
     }
+}
+
+/// Names the lease a data-plane request acts under; an invalid lease ID
+/// fails before anything is sent.
+fn leased(
+    lease_id: &str,
+    mut request: Request<Full<Bytes>>,
+) -> Result<Request<Full<Bytes>>, ClientError> {
+    validate_identifier(lease_id).map_err(|_error| ClientError::invalid_request())?;
+    let lease = HeaderValue::from_str(lease_id).map_err(|_error| ClientError::invalid_request())?;
+    request.headers_mut().insert(LEASE_HEADER, lease);
+    Ok(request)
 }
 
 fn hex(bytes: &[u8]) -> String {

@@ -3,13 +3,14 @@ use tahiti_protocol::{
     DirectoryCreateRequest, DirectoryCreateResult, ErrorCode, ErrorEnvelope, ExecRequest,
     FileListRequest, FileListing, FileReadRequest, FileReadResult, FileWriteRequest,
     FileWriteResult, Lease, MAX_LIST_ENTRIES, MAX_MESSAGE_BYTES, MAX_READ_BYTES, MAX_WRITE_BYTES,
-    PROTOCOL_MAJOR, PROTOCOL_MINOR, ProtocolVersion, SandboxSpec, SandboxStatus, Validate, decode,
-    encode, negotiate,
+    PROTOCOL_MAJOR, PROTOCOL_MINOR, ProtocolVersion, SandboxClaim, SandboxSpec, SandboxStatus,
+    Validate, decode, encode, negotiate,
 };
 
 const SPEC_FIXTURE: &[u8] = include_bytes!("../../../protocol/fixtures/sandbox-spec.json");
 const STATUS_FIXTURE: &[u8] = include_bytes!("../../../protocol/fixtures/sandbox-status.json");
 const LEASE_FIXTURE: &[u8] = include_bytes!("../../../protocol/fixtures/lease.json");
+const CLAIM_FIXTURE: &[u8] = include_bytes!("../../../protocol/fixtures/sandbox-claim.json");
 const EXEC_FIXTURE: &[u8] = include_bytes!("../../../protocol/fixtures/exec-request.json");
 const ERROR_FIXTURE: &[u8] = include_bytes!("../../../protocol/fixtures/error-envelope.json");
 const READ_FIXTURE: &[u8] = include_bytes!("../../../protocol/fixtures/file-read-request.json");
@@ -44,6 +45,7 @@ fn golden_fixtures_round_trip_without_information_loss() {
     assert_round_trip::<SandboxSpec>(SPEC_FIXTURE);
     assert_round_trip::<SandboxStatus>(STATUS_FIXTURE);
     assert_round_trip::<Lease>(LEASE_FIXTURE);
+    assert_round_trip::<SandboxClaim>(CLAIM_FIXTURE);
     assert_round_trip::<ExecRequest>(EXEC_FIXTURE);
     assert_round_trip::<ErrorEnvelope>(ERROR_FIXTURE);
     assert_round_trip::<FileReadRequest>(READ_FIXTURE);
@@ -411,4 +413,29 @@ fn file_write_result_is_bounded() {
             "{replacement}"
         );
     }
+}
+
+#[test]
+fn protocol_one_six_fences_data_plane_operations_by_lease() {
+    assert_eq!((PROTOCOL_MAJOR, PROTOCOL_MINOR), (1, 6));
+    let claim: SandboxClaim = decode(CLAIM_FIXTURE).expect("claim fixture should decode");
+    assert_eq!(claim.lease_id, "lease_01");
+    for invalid in [
+        r#"{"version":{"major":1,"minor":6},"sandbox_id":"sbx_01","state":"ready","lease_id":"../x","expires_at_unix_ms":1}"#,
+        r#"{"version":{"major":1,"minor":6},"sandbox_id":"sbx_01","state":"ready","lease_id":"lease_01","expires_at_unix_ms":0}"#,
+        r#"{"version":{"major":1,"minor":6},"sandbox_id":"sbx_01","state":"ready","expires_at_unix_ms":1}"#,
+    ] {
+        let error = decode::<SandboxClaim>(invalid.as_bytes()).expect_err("an invalid claim");
+        assert_eq!(error.envelope().code, ErrorCode::InvalidRequest);
+    }
+    let stale: ErrorEnvelope = decode(
+        br#"{"version":{"major":1,"minor":6},"code":"stale_lease","message":"lease is stale"}"#,
+    )
+    .expect("stale_lease is a stable code");
+    assert_eq!(stale.code, ErrorCode::StaleLease);
+    let conflict: ErrorEnvelope = decode(
+        br#"{"version":{"major":1,"minor":6},"code":"lease_conflict","message":"sandbox has a writer"}"#,
+    )
+    .expect("lease_conflict is a stable code");
+    assert_eq!(conflict.code, ErrorCode::LeaseConflict);
 }

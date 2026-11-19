@@ -26,6 +26,7 @@ type fakeFiles struct {
 	writes   []tahiti.FileWriteRequest
 	contents [][]byte
 	mkdirs   []tahiti.DirectoryCreateRequest
+	leases   []string
 	failWith error
 }
 
@@ -35,40 +36,45 @@ func (f *fakeFiles) calls() int {
 	return len(f.execs) + len(f.reads) + len(f.lists) + len(f.writes) + len(f.mkdirs)
 }
 
-func (f *fakeFiles) Exec(_ context.Context, request tahiti.ExecRequest) error {
+func (f *fakeFiles) Exec(_ context.Context, lease string, request tahiti.ExecRequest) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.leases = append(f.leases, lease)
 	f.execs = append(f.execs, request)
 	return f.failWith
 }
 
-func (f *fakeFiles) ReadFile(_ context.Context, request tahiti.FileReadRequest) (tahiti.FileReadResult, error) {
+func (f *fakeFiles) ReadFile(_ context.Context, lease string, request tahiti.FileReadRequest) (tahiti.FileReadResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.leases = append(f.leases, lease)
 	f.reads = append(f.reads, request)
 	return tahiti.FileReadResult{Version: request.Version, Data: []byte("hello"), Size: 5, Eof: true}, f.failWith
 }
 
-func (f *fakeFiles) ListFiles(_ context.Context, request tahiti.FileListRequest) (tahiti.FileListing, error) {
+func (f *fakeFiles) ListFiles(_ context.Context, lease string, request tahiti.FileListRequest) (tahiti.FileListing, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.leases = append(f.leases, lease)
 	f.lists = append(f.lists, request)
 	return tahiti.FileListing{Version: request.Version, Entries: []tahiti.FileEntry{
 		{Name: "main.rs", Kind: tahiti.EntryFile, Size: 5},
 	}}, f.failWith
 }
 
-func (f *fakeFiles) WriteFile(_ context.Context, request tahiti.FileWriteRequest, content []byte) (tahiti.FileWriteResult, error) {
+func (f *fakeFiles) WriteFile(_ context.Context, lease string, request tahiti.FileWriteRequest, content []byte) (tahiti.FileWriteResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.leases = append(f.leases, lease)
 	f.writes = append(f.writes, request)
 	f.contents = append(f.contents, content)
 	return tahiti.FileWriteResult{Version: request.Version, Size: request.Size, Sha256: request.Sha256}, f.failWith
 }
 
-func (f *fakeFiles) CreateDirectory(_ context.Context, request tahiti.DirectoryCreateRequest) (tahiti.DirectoryCreateResult, error) {
+func (f *fakeFiles) CreateDirectory(_ context.Context, lease string, request tahiti.DirectoryCreateRequest) (tahiti.DirectoryCreateResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.leases = append(f.leases, lease)
 	f.mkdirs = append(f.mkdirs, request)
 	return tahiti.DirectoryCreateResult{Version: request.Version, Created: true}, f.failWith
 }
@@ -93,9 +99,19 @@ func newTool(t *testing.T, files Files) *Tool {
 	if err != nil {
 		t.Fatal(err)
 	}
-	computer, err := New(config, files, NewMemoryApprovals(16))
+	return build(t, config, files, NewMemoryApprovals(16))
+}
+
+// build creates a tool whose runs hold lease_01 on the configured sandbox,
+// as a run under the lifecycle Guard would.
+func build(t *testing.T, config Config, files Files, approvals ApprovalStore) *Tool {
+	t.Helper()
+	computer, err := New(config, files, approvals)
 	if err != nil {
 		t.Fatal(err)
+	}
+	computer.leases = func(_ context.Context, sandboxID string) (string, bool) {
+		return "lease_01", sandboxID == config.SandboxID
 	}
 	return computer
 }
@@ -184,6 +200,58 @@ func TestAnAllowedCommandAndFileOperationCompleteThroughPolicy(t *testing.T) {
 	if files.calls() != 5 {
 		t.Fatalf("calls: %d", files.calls())
 	}
+	for _, lease := range files.leases {
+		if lease != "lease_01" {
+			t.Fatalf("a call did not act under the run's lease: %v", files.leases)
+		}
+	}
+}
+
+func TestWithoutTheRunsLeaseNothingReachesTahiti(t *testing.T) {
+	files := &fakeFiles{}
+	config, err := ParseConfig(operatorConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	approvals := NewMemoryApprovals(16)
+	// New looks the lease up in the run, which this context is not.
+	computer, err := New(config, files, approvals)
+	if err != nil {
+		t.Fatal(err)
+	}
+	status := map[string]any{"argv": []any{"/usr/bin/git", "status"}}
+	if err := approvals.Record("apr_status", ToolName+".exec", ArgumentsDigest("exec", status)); err != nil {
+		t.Fatal(err)
+	}
+	ctx := tool.ContextWithApprovalGrant(withPolicy(tool.PolicyNeedsApproval), tool.ApprovalGrant{
+		ToolName: ToolName, ApprovalID: "apr_status", Reference: ToolName + ".exec",
+		ArgumentsDigest: tool.ArgumentsDigest(ToolName+".exec", status),
+	})
+	audit := &events{}
+	for _, attempt := range []struct {
+		ctx    context.Context
+		action string
+		inputs map[string]any
+	}{
+		{ctx, "exec", status},
+		{withPolicy(tool.PolicyAllow), "read_file", map[string]any{"path": "a"}},
+		{withPolicy(tool.PolicyAllow), "write_file", map[string]any{"path": "a", "content": "x"}},
+	} {
+		_, err := computer.Invoke(audit.context(attempt.ctx), attempt.action, attempt.inputs, nil)
+		if code(err) != CodeLeaseUnavailable {
+			t.Fatalf("%s without a lease: %v", attempt.action, err)
+		}
+		if event := audit.last(); event.Kind != EventDenied || event.Payload["error_code"] != CodeLeaseUnavailable {
+			t.Fatalf("denial event: %+v", event)
+		}
+	}
+	if files.calls() != 0 {
+		t.Fatal("a call without a lease reached Tahiti")
+	}
+	// The refusal came before approval, so the operator's approval is unspent.
+	if err := approvals.Claim(context.Background(), "apr_status", ToolName+".exec", ArgumentsDigest("exec", status)); err != nil {
+		t.Fatalf("a refusal without a lease spent the approval: %v", err)
+	}
 }
 
 func TestDeniedCommandsNeverReachTahiti(t *testing.T) {
@@ -217,7 +285,7 @@ func TestDeniedCommandsNeverReachTahiti(t *testing.T) {
 			files := &fakeFiles{}
 			computer := newTool(t, files)
 			if attempt.config != nil {
-				computer, _ = New(*attempt.config, files, NewMemoryApprovals(16))
+				computer = build(t, *attempt.config, files, NewMemoryApprovals(16))
 			}
 			audit := &events{}
 			_, err := computer.Invoke(audit.context(attempt.ctx), attempt.action, attempt.inputs, nil)
@@ -248,10 +316,7 @@ func TestApprovalsAreRecordedSingleUseAndBoundToTheirRequest(t *testing.T) {
 		t.Fatal(err)
 	}
 	approvals := NewMemoryApprovals(16)
-	computer, err := New(config, files, approvals)
-	if err != nil {
-		t.Fatal(err)
-	}
+	computer := build(t, config, files, approvals)
 	ctx := withPolicy(tool.PolicyNeedsApproval)
 	exec := ToolName + ".exec"
 	status := map[string]any{"argv": []any{"/usr/bin/git", "status"}}
@@ -391,10 +456,7 @@ func TestArgumentsAreRestrictedPerCommand(t *testing.T) {
 		t.Fatal(err)
 	}
 	files := &fakeFiles{}
-	computer, err := New(parsed, files, NewMemoryApprovals(16))
-	if err != nil {
-		t.Fatal(err)
-	}
+	computer := build(t, parsed, files, NewMemoryApprovals(16))
 	ctx := withPolicy(tool.PolicyAllow)
 	for name, argv := range map[string][]any{
 		"subcommand not allowed": {"/usr/bin/git", "push"},
@@ -602,5 +664,12 @@ func TestTahitiFailuresAreReportedByStableKind(t *testing.T) {
 	}
 	if strings.Contains(fmt.Sprintf("%v %+v", err, audit.list), secret) {
 		t.Fatal("a failure echoed its input")
+	}
+
+	// A worker superseded by a resume is refused by Tahiti, not retried.
+	stale := &fakeFiles{failWith: &tahiti.Error{Kind: tahiti.KindServer, Status: 409, Code: "stale_lease"}}
+	_, err = newTool(t, stale).Invoke(audit.context(withPolicy(tool.PolicyAllow)), "list_files", map[string]any{}, nil)
+	if code(err) != CodeTahiti || audit.last().Payload["error_code"] != "server:stale_lease" || stale.calls() != 1 {
+		t.Fatalf("stale lease: %v %+v", err, audit.last())
 	}
 }

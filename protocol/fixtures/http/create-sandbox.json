@@ -1,5 +1,5 @@
 {
-  "description": "Creates a sandbox with a workspace-scoped idempotency key.",
+  "description": "Creates a sandbox with a workspace-scoped idempotency key and returns its lease.",
   "operation": "create_sandbox",
   "input": {
     "idempotency_key": "acquire-01",
@@ -20,7 +20,7 @@
     "method": "POST",
     "path": "/v1/sandboxes",
     "headers": {
-      "tahiti-protocol-version": "1.5",
+      "tahiti-protocol-version": "1.6",
       "content-type": "application/json",
       "idempotency-key": "acquire-01"
     },
@@ -40,7 +40,7 @@
   "response": {
     "status": 200,
     "headers": {
-      "tahiti-protocol-version": "1.5",
+      "tahiti-protocol-version": "1.6",
       "content-type": "application/json"
     },
     "json": {
@@ -49,7 +49,9 @@
         "minor": 0
       },
       "sandbox_id": "sbx_01",
-      "state": "ready"
+      "state": "ready",
+      "lease_id": "lease_01",
+      "expires_at_unix_ms": 1767225600000
     }
   },
   "expect": {
@@ -59,7 +61,9 @@
         "minor": 0
       },
       "sandbox_id": "sbx_01",
-      "state": "ready"
+      "state": "ready",
+      "lease_id": "lease_01",
+      "expires_at_unix_ms": 1767225600000
     }
   }
 }

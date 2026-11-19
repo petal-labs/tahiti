@@ -34,6 +34,7 @@ var allowedRequestHeaders = map[string]bool{
 	"tahiti-protocol-version": true,
 	"idempotency-key":         true,
 	"tahiti-file-write":       true,
+	"tahiti-lease-id":         true,
 }
 
 // Body keys that would assert identity the server derives from mutual TLS.
@@ -199,31 +200,31 @@ func call(ctx context.Context, c *Client, operation string, input fixtureInput) 
 		if err := strictInput(input.Request, &request); err != nil {
 			return nil, err
 		}
-		return nil, c.Exec(ctx, request)
+		return nil, c.Exec(ctx, input.LeaseID, request)
 	case "read_file":
 		var request FileReadRequest
 		if err := strictInput(input.Request, &request); err != nil {
 			return nil, err
 		}
-		return c.ReadFile(ctx, request)
+		return c.ReadFile(ctx, input.LeaseID, request)
 	case "list_files":
 		var request FileListRequest
 		if err := strictInput(input.Request, &request); err != nil {
 			return nil, err
 		}
-		return c.ListFiles(ctx, request)
+		return c.ListFiles(ctx, input.LeaseID, request)
 	case "write_file":
 		var request FileWriteRequest
 		if err := strictInput(input.Request, &request); err != nil {
 			return nil, err
 		}
-		return c.WriteFile(ctx, request, []byte(input.Content))
+		return c.WriteFile(ctx, input.LeaseID, request, []byte(input.Content))
 	case "create_directory":
 		var request DirectoryCreateRequest
 		if err := strictInput(input.Request, &request); err != nil {
 			return nil, err
 		}
-		return c.CreateDirectory(ctx, request)
+		return c.CreateDirectory(ctx, input.LeaseID, request)
 	case "get_lease":
 		return c.GetLease(ctx, input.LeaseID)
 	}

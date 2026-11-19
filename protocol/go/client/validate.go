@@ -172,6 +172,11 @@ func validSandboxStatus(status SandboxStatus) bool {
 	return validVersion(status.Version) && validIdentifier(status.SandboxId) && status.State.Valid()
 }
 
+func validSandboxClaim(claim SandboxClaim) bool {
+	return validVersion(claim.Version) && validIdentifier(claim.SandboxId) && claim.State.Valid() &&
+		validIdentifier(claim.LeaseId) && claim.ExpiresAtUnixMs > 0
+}
+
 func validLease(lease Lease) bool {
 	return validVersion(lease.Version) && validIdentifier(lease.LeaseId) &&
 		validIdentifier(lease.SandboxId) && lease.ExpiresAtUnixMs > 0

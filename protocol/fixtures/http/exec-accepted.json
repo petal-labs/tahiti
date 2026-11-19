@@ -2,6 +2,7 @@
   "description": "Execution is unary: 202 with no body and no stream.",
   "operation": "exec",
   "input": {
+    "lease_id": "lease_exec",
     "request": {
       "version": {
         "major": 1,
@@ -23,7 +24,8 @@
     "method": "POST",
     "path": "/v1/exec",
     "headers": {
-      "tahiti-protocol-version": "1.5",
+      "tahiti-protocol-version": "1.6",
+      "tahiti-lease-id": "lease_exec",
       "content-type": "application/json"
     },
     "json": {
@@ -46,7 +48,7 @@
   "response": {
     "status": 202,
     "headers": {
-      "tahiti-protocol-version": "1.5"
+      "tahiti-protocol-version": "1.6"
     }
   },
   "expect": {

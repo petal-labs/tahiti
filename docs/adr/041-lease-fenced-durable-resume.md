@@ -1,0 +1,138 @@
+# ADR-041: Lease-fenced durable resume
+
+- Status: Accepted
+- Date: 2026-11-18
+
+## Context
+
+A PetalFlow run checkpoints so that another worker can resume it after a
+crash. The worker it replaces may not be dead: it can be partitioned, paused,
+or slow, and wake up later. Resuming must therefore keep the workspace, give
+the resumed worker the only right to act, and leave the old worker unable to
+act at all. ADR-006 and ADR-029 require resume to reauthorize: checkpoint
+state is not authorization.
+
+Protocol 1.5 could not express this:
+- **Identity alone.** Exec and file calls named only a sandbox. Tahiti
+  authorized them by the workload's mutual-TLS identity, which two workers of
+  one run share.
+- **One claim key per run.** ADR-039's `ClaimKey(run, node)` was the same on
+  every resume. The manager replays a key's original lease even after it was
+  released or expired. A resumed worker would get either a lease that can no
+  longer act, or the live lease of the worker it replaced.
+- **No serialization.** PetalFlow's run store has no compare-and-swap, so two
+  workers can resume one run at the same time. Its envelope is reachable by
+  nodes and model output.
+
+The manager already keeps one active lease per sandbox, never reuses a lease
+ID, and checks a lease on every protected operation (ADR-029).
+
+## Decision
+
+### Protocol 1.6: the data plane names its lease
+
+- `createSandbox` returns a `SandboxClaim`: the sandbox status, `lease_id`,
+  and `expires_at_unix_ms`. A replay of the same `Idempotency-Key` returns
+  the same lease.
+- `execSandbox`, `readFile`, `listFiles`, `writeFile`, and `createDirectory`
+  require a `Tahiti-Lease-Id` header.
+- A lease that is released, expired, superseded, or another workload's is
+  refused with 409 `stale_lease`, and nothing is done.
+- `createSandbox` on a sandbox whose active lease belongs to another claim is
+  refused with 409 `lease_conflict`. A sandbox has at most one writer.
+- The lease travels in a header, not the body, because the guest channel
+  embeds the public request models. The lease is host-side authorization and
+  never reaches the guest.
+- A 1.6 server refuses data-plane operations negotiated below 1.6. Both
+  clients treat a data-plane answer negotiated below 1.6 as
+  `incompatible_version`, because that server did not check the lease. A
+  `createSandbox` answer without a lease, as a 1.5 server sends, is
+  `malformed_response`, so an integration cannot obtain a lease from an old
+  server.
+
+### Worker generations and the run binding
+
+The PetalFlow integration keeps a `Binding` per run in a `BindingStore`:
+- `version`, the schema version, which is 1;
+- `generation`, the worker generation allowed to act;
+- `revision`, which increases on every update;
+- one `ClaimRecord` per claim an acquire node made in a generation, with
+  `wanted` (the run holds this sandbox at its checkpoint) and `released`
+  (Tahiti confirmed the release).
+
+`Swap` is compare-and-swap on the revision. `DecodeBinding` is strict:
+- an unknown field or trailing data fails;
+- another schema version fails with `ErrBindingVersion`, even if that version
+  added fields;
+- a claim from a later generation than the binding fails;
+- an invalid sandbox ID fails;
+- sizes are bounded.
+
+The binding holds no lease and no credential. `MemoryBindings` is bounded
+and stores encoded bindings. A deployment that resumes runs on other workers
+supplies a durable store with the same compare-and-swap guarantee, such as a
+row updated where the revision matches.
+
+Claim keys include the generation:
+`ClaimKey(run, node, generation)`. Retries within a generation reuse one
+claim, and a resumed generation never reuses the lease of the generation it
+replaced.
+
+### The Guard
+
+- **Run** creates the binding at generation 1. A run ID that already has a
+  binding fails with `ErrBindingExists`; it must be resumed.
+- **Resume** does these steps in order:
+  1. **Advance.** It takes the next generation with one swap. If another
+     resume won, it fails with `ErrResumeConflict` before any Tahiti call.
+  2. **Reconcile.** It releases every claim of earlier generations that is
+     not confirmed released. If any release fails, the resume stops before
+     claiming. The records stay for the next attempt, which releases them.
+  3. **Reclaim.** It claims again, under the new generation's keys, each
+     sandbox the run still holds.
+  4. **Run.** It resumes PetalFlow's run with the session in its context.
+  5. **Release.** On every exit, it releases its own generation's claims.
+- **Sweep** advances the generation, clears what the run holds, and releases
+  every unreleased claim.
+- **Acquire node.** It records its claim before making it, so a crash in
+  between leaves a record that Resume and Sweep release. It refuses with
+  `ErrSuperseded` when a later generation owns the run. Its lease goes into
+  the run's session, never the envelope.
+- **Completion and release.** A completed run, or a release node, clears
+  `wanted`, so resuming a settled run claims nothing. A failed or paused run
+  keeps it, so its resume claims the same sandboxes again.
+- **Outside a Guard.** Lifecycle nodes fail with `ErrNoGuard`.
+
+The `computer` tool takes its lease from the run with `lifecycle.LeaseFor`.
+Without one it refuses with `lease_unavailable`, before policy and approval,
+so no approval is spent. A stale lease surfaces as
+`tahiti_error: server:stale_lease`.
+
+### Why the workspace survives
+
+A workspace belongs to the authenticated workspace identity and its volume
+(ADR-028), not to a lease. A new lease on the same sandbox attaches the same
+volume after the old compute is reaped (ADR-029), so files written before the
+crash remain.
+
+## Consequences
+
+- **One writer.** A crash and resume never produce two writers. The old
+  worker's lease is released before the new one is granted, the server keeps
+  one active lease per sandbox, and every data-plane call names its lease.
+- **The losing resume.** Of two concurrent resumes, the loser changes
+  nothing.
+- **Takeover.** A later resume supersedes an earlier one; the earlier one's
+  calls fail as `stale_lease`.
+- **After expiry.** A lease that expired after a worker crash cannot act,
+  and resuming releases it harmlessly.
+- **Fail closed.** A resume that cannot release an earlier claim does not
+  proceed, so it can never hand out a second lease.
+
+What remains open:
+- **Lease renewal.** A run that outlives its lease fails with `stale_lease`.
+  No renewal operation is public yet.
+- **No server.** No Tahiti HTTP server implements protocol 1.6 yet. The
+  bridge is verified against fakes that enforce the published lease rules.
+- **Durable store.** `MemoryBindings` serves only one process. Workers on
+  different hosts need a shared durable `BindingStore`.

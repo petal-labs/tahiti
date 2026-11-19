@@ -12,8 +12,10 @@ const (
 	ErrorCodeInternal            ErrorCode = "internal"
 	ErrorCodeInvalidIdentity     ErrorCode = "invalid_identity"
 	ErrorCodeInvalidRequest      ErrorCode = "invalid_request"
+	ErrorCodeLeaseConflict       ErrorCode = "lease_conflict"
 	ErrorCodeMessageTooLarge     ErrorCode = "message_too_large"
 	ErrorCodeMissingCredential   ErrorCode = "missing_credential"
+	ErrorCodeStaleLease          ErrorCode = "stale_lease"
 	ErrorCodeUntrustedIdentity   ErrorCode = "untrusted_identity"
 )
 
@@ -34,9 +36,13 @@ func (e ErrorCode) Valid() bool {
 		return true
 	case ErrorCodeInvalidRequest:
 		return true
+	case ErrorCodeLeaseConflict:
+		return true
 	case ErrorCodeMessageTooLarge:
 		return true
 	case ErrorCodeMissingCredential:
+		return true
+	case ErrorCodeStaleLease:
 		return true
 	case ErrorCodeUntrustedIdentity:
 		return true
@@ -69,16 +75,16 @@ func (e FileKind) Valid() bool {
 	}
 }
 
-// Defines values for SandboxStatusState.
+// Defines values for SandboxState.
 const (
-	Failed  SandboxStatusState = "failed"
-	Pending SandboxStatusState = "pending"
-	Ready   SandboxStatusState = "ready"
-	Stopped SandboxStatusState = "stopped"
+	Failed  SandboxState = "failed"
+	Pending SandboxState = "pending"
+	Ready   SandboxState = "ready"
+	Stopped SandboxState = "stopped"
 )
 
-// Valid indicates whether the value is a known member of the SandboxStatusState enum.
-func (e SandboxStatusState) Valid() bool {
+// Valid indicates whether the value is a known member of the SandboxState enum.
+func (e SandboxState) Valid() bool {
 	switch e {
 	case Failed:
 		return true
@@ -229,6 +235,15 @@ type ProtocolVersion struct {
 	Minor uint16 `json:"minor"`
 }
 
+// SandboxClaim defines model for SandboxClaim.
+type SandboxClaim struct {
+	ExpiresAtUnixMs uint64          `json:"expires_at_unix_ms"`
+	LeaseId         Identifier      `json:"lease_id"`
+	SandboxId       Identifier      `json:"sandbox_id"`
+	State           SandboxState    `json:"state"`
+	Version         ProtocolVersion `json:"version"`
+}
+
 // SandboxSpec defines model for SandboxSpec.
 type SandboxSpec struct {
 	Image     string          `json:"image"`
@@ -237,15 +252,15 @@ type SandboxSpec struct {
 	Version   ProtocolVersion `json:"version"`
 }
 
+// SandboxState defines model for SandboxState.
+type SandboxState string
+
 // SandboxStatus defines model for SandboxStatus.
 type SandboxStatus struct {
-	SandboxId Identifier         `json:"sandbox_id"`
-	State     SandboxStatusState `json:"state"`
-	Version   ProtocolVersion    `json:"version"`
+	SandboxId Identifier      `json:"sandbox_id"`
+	State     SandboxState    `json:"state"`
+	Version   ProtocolVersion `json:"version"`
 }
-
-// SandboxStatusState defines model for SandboxStatus.State.
-type SandboxStatusState string
 
 // Scope defines model for Scope.
 type Scope = string
@@ -255,6 +270,9 @@ type Sha256 = string
 
 // IdempotencyKey defines model for IdempotencyKey.
 type IdempotencyKey = string
+
+// LeaseId defines model for LeaseId.
+type LeaseId = Identifier
 
 // RequestedProtocolVersion defines model for RequestedProtocolVersion.
 type RequestedProtocolVersion = string
@@ -268,8 +286,14 @@ type IncompatibleVersion = ErrorEnvelope
 // InvalidRequest defines model for InvalidRequest.
 type InvalidRequest = ErrorEnvelope
 
+// LeaseConflict defines model for LeaseConflict.
+type LeaseConflict = ErrorEnvelope
+
 // MessageTooLarge defines model for MessageTooLarge.
 type MessageTooLarge = ErrorEnvelope
+
+// StaleLease defines model for StaleLease.
+type StaleLease = ErrorEnvelope
 
 // Unauthenticated defines model for Unauthenticated.
 type Unauthenticated = ErrorEnvelope
@@ -278,30 +302,45 @@ type Unauthenticated = ErrorEnvelope
 type ExecSandboxParams struct {
 	// TahitiProtocolVersion Requested major and minor protocol version.
 	TahitiProtocolVersion RequestedProtocolVersion `json:"Tahiti-Protocol-Version"`
+
+	// TahitiLeaseId The lease from createSandbox that this operation acts under. A server refuses any lease that is not the sandbox's current active lease for the authenticated workload with 409 stale_lease, and refuses data-plane operations negotiated below protocol 1.6. The lease is authorization only: it is never forwarded to the guest.
+	TahitiLeaseId LeaseId `json:"Tahiti-Lease-Id"`
 }
 
 // ListFilesParams defines parameters for ListFiles.
 type ListFilesParams struct {
 	// TahitiProtocolVersion Requested major and minor protocol version.
 	TahitiProtocolVersion RequestedProtocolVersion `json:"Tahiti-Protocol-Version"`
+
+	// TahitiLeaseId The lease from createSandbox that this operation acts under. A server refuses any lease that is not the sandbox's current active lease for the authenticated workload with 409 stale_lease, and refuses data-plane operations negotiated below protocol 1.6. The lease is authorization only: it is never forwarded to the guest.
+	TahitiLeaseId LeaseId `json:"Tahiti-Lease-Id"`
 }
 
 // CreateDirectoryParams defines parameters for CreateDirectory.
 type CreateDirectoryParams struct {
 	// TahitiProtocolVersion Requested major and minor protocol version.
 	TahitiProtocolVersion RequestedProtocolVersion `json:"Tahiti-Protocol-Version"`
+
+	// TahitiLeaseId The lease from createSandbox that this operation acts under. A server refuses any lease that is not the sandbox's current active lease for the authenticated workload with 409 stale_lease, and refuses data-plane operations negotiated below protocol 1.6. The lease is authorization only: it is never forwarded to the guest.
+	TahitiLeaseId LeaseId `json:"Tahiti-Lease-Id"`
 }
 
 // ReadFileParams defines parameters for ReadFile.
 type ReadFileParams struct {
 	// TahitiProtocolVersion Requested major and minor protocol version.
 	TahitiProtocolVersion RequestedProtocolVersion `json:"Tahiti-Protocol-Version"`
+
+	// TahitiLeaseId The lease from createSandbox that this operation acts under. A server refuses any lease that is not the sandbox's current active lease for the authenticated workload with 409 stale_lease, and refuses data-plane operations negotiated below protocol 1.6. The lease is authorization only: it is never forwarded to the guest.
+	TahitiLeaseId LeaseId `json:"Tahiti-Lease-Id"`
 }
 
 // WriteFileParams defines parameters for WriteFile.
 type WriteFileParams struct {
 	// TahitiProtocolVersion Requested major and minor protocol version.
 	TahitiProtocolVersion RequestedProtocolVersion `json:"Tahiti-Protocol-Version"`
+
+	// TahitiLeaseId The lease from createSandbox that this operation acts under. A server refuses any lease that is not the sandbox's current active lease for the authenticated workload with 409 stale_lease, and refuses data-plane operations negotiated below protocol 1.6. The lease is authorization only: it is never forwarded to the guest.
+	TahitiLeaseId LeaseId `json:"Tahiti-Lease-Id"`
 
 	// TahitiFileWrite The write request as compact JSON; the body is the raw content.
 	TahitiFileWrite FileWriteRequest `json:"Tahiti-File-Write"`

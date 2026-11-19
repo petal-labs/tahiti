@@ -1,4 +1,4 @@
-# Tahiti protocol 1.5
+# Tahiti protocol 1.6
 
 The public schema is [`openapi.yaml`](openapi.yaml). JSON request bodies are
 limited to 65,536 bytes and use closed object schemas. Tenant identity is never
@@ -31,6 +31,18 @@ It names the claim by the `Idempotency-Key` used to acquire it, has no body,
 and is idempotent: a claim that is already released, has expired, or never
 existed reports `stopped`. PetalFlow's lifecycle guard relies on this to
 release on every terminal path and after a crash (ADR-039).
+
+Version 1.6 fences the data plane by lease. `createSandbox` returns a
+`SandboxClaim`: the sandbox status plus its `lease_id` and expiry. A replay of
+the same `Idempotency-Key` returns the same lease, even after it was released
+or expired. `execSandbox`, `readFile`, `listFiles`, `writeFile`, and
+`createDirectory` require a `Tahiti-Lease-Id` header naming that lease. A
+lease that is released, expired, superseded, or another workload's fails with
+HTTP 409 and `stale_lease`, and nothing is done. The lease is authorization
+only and never reaches the guest. A 1.6 server refuses data-plane operations
+negotiated below 1.6, and both clients treat a data-plane answer negotiated
+below 1.6 as `incompatible_version`, because that server did not check the
+lease (ADR-041).
 
 Clients send `Tahiti-Protocol-Version: <major>.<minor>`. A server accepts the
 current major and selects the lower supported minor. A different major fails

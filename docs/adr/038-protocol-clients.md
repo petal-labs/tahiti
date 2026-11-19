@@ -25,7 +25,10 @@ an identity header weakens the boundary ADR-009 defines.
   and rejects drift. The wrapper adds what generation does not provide, and
   callers cannot reach the generated client or its request editors.
 - Both clients expose the published operations and nothing else; ADR-039
-  adds `releaseSandbox`. A test in each language compares the client's
+  adds `releaseSandbox`. Since protocol 1.6 (ADR-041), `createSandbox`
+  returns a `SandboxClaim` with its lease, and every data-plane call takes
+  the lease ID it acts under. An invalid lease ID is refused before sending,
+  and a data-plane answer negotiated below 1.6 is `incompatible_version`. A test in each language compares the client's
   operations with every `operationId` in `openapi.yaml`, so a new or renamed
   operation fails both suites.
 

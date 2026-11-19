@@ -20,9 +20,10 @@ type (
 	FileWriteResult        = api.FileWriteResult
 	Lease                  = api.Lease
 	ProtocolVersion        = api.ProtocolVersion
+	SandboxClaim           = api.SandboxClaim
 	SandboxSpec            = api.SandboxSpec
+	SandboxState           = api.SandboxState
 	SandboxStatus          = api.SandboxStatus
-	SandboxStatusState     = api.SandboxStatusState
 )
 
 // Sandbox states and file kinds.

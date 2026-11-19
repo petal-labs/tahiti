@@ -8,7 +8,7 @@
     "method": "GET",
     "path": "/v1/leases/lease_01",
     "headers": {
-      "tahiti-protocol-version": "1.5"
+      "tahiti-protocol-version": "1.6"
     }
   },
   "response": {

@@ -17,6 +17,10 @@ pub enum ErrorCode {
     UntrustedIdentity,
     Forbidden,
     Configuration,
+    /// The named lease is not the sandbox's current active lease.
+    StaleLease,
+    /// The sandbox already has an active lease from another claim.
+    LeaseConflict,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

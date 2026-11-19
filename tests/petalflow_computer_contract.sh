@@ -30,6 +30,8 @@ grep -Fq 'CodePolicyUnavailable' "${ROOT_DIR}/${PACKAGE}/computer.go" ||
   fail 'a missing policy evaluator does not fail closed'
 grep -Fq 't.approvals.Claim(ctx, grant.ApprovalID, reference, audit.digest)' "${ROOT_DIR}/${PACKAGE}/computer.go" ||
   fail 'approvals are not claimed for the exact action and request'
+grep -Fq 'lease, held := t.leases(ctx, t.config.SandboxID)' "${ROOT_DIR}/${PACKAGE}/computer.go" ||
+  fail 'the computer tool does not act under the run lease'
 grep -Fq 'tool.ApprovalGrantForInvocation(ctx, reference, audit.digest)' "${ROOT_DIR}/${PACKAGE}/computer.go" ||
   fail 'approval grants are not bound to the exact invocation'
 grep -Fq 'store.Record(asked.ID, asked.Reference, asked.ArgumentsDigest)' "${ROOT_DIR}/${PACKAGE}/approvals.go" ||
@@ -43,6 +45,8 @@ for test_name in \
   TestArgumentsAreRestrictedPerCommand \
   TestAnOperatorApprovalFlowsThroughPetalFlowExactlyOnce \
   TestAReplayedApprovalForOtherArgumentsNeverReachesTheGuest \
+  TestWithoutTheRunsLeaseNothingReachesTahiti \
+  TestAToolCallAfterReleaseHasNoLeaseAndNeverReachesTheGuest \
   TestTenantSpoofingAndScopeInjectionAreRefused \
   TestPathEscapeIsBlocked \
   TestBroadExecConfigurationIsRefused \

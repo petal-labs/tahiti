@@ -23,7 +23,7 @@ use tokio_rustls::TlsAcceptor;
 
 /// Every header a client may send. Anything else, and in particular any
 /// identity-bearing header, fails the exchange.
-pub const ALLOWED_REQUEST_HEADERS: [&str; 7] = [
+pub const ALLOWED_REQUEST_HEADERS: [&str; 8] = [
     "host",
     "connection",
     "content-type",
@@ -31,6 +31,7 @@ pub const ALLOWED_REQUEST_HEADERS: [&str; 7] = [
     "tahiti-protocol-version",
     "idempotency-key",
     "tahiti-file-write",
+    "tahiti-lease-id",
 ];
 
 /// Body keys that would assert identity the server must derive from mutual

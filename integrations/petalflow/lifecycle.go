@@ -2,6 +2,10 @@
 // and release a Tahiti sandbox, and a Guard that releases every claim a run
 // made on every terminal path (ADR-039).
 //
+// Runs are fenced by lease (ADR-041): each Run or Resume is one worker
+// generation with its own claims and leases, so a resumed run never acts
+// under the lease of the worker it replaced.
+//
 // The nodes are graph lifecycle nodes, never agent tools: they register with
 // IsTool false, take their sandbox, image, and scopes only from the graph
 // definition, and ignore envelope variables, so model output cannot create,
@@ -13,6 +17,7 @@ package lifecycle
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -39,7 +44,7 @@ const (
 // Sandboxes is the part of the Tahiti client the lifecycle uses;
 // *client.Client satisfies it.
 type Sandboxes interface {
-	CreateSandbox(ctx context.Context, idempotencyKey string, spec tahiti.SandboxSpec) (tahiti.SandboxStatus, error)
+	CreateSandbox(ctx context.Context, idempotencyKey string, spec tahiti.SandboxSpec) (tahiti.SandboxClaim, error)
 	ReleaseSandbox(ctx context.Context, idempotencyKey, sandboxID string) (tahiti.SandboxStatus, error)
 }
 
@@ -49,12 +54,17 @@ var _ Sandboxes = (*tahiti.Client)(nil)
 // leave its claim without a run to release it.
 var ErrNoRun = errors.New("tahiti sandbox lifecycle requires a PetalFlow run ID")
 
-// ClaimKey is the idempotency key for the claim an acquire node makes in a
-// run. It depends only on the run and node, so a retried, resumed, or
-// recovered run reuses the same claim instead of making a second one. The
-// digest bounds the key to the protocol's character set and length.
-func ClaimKey(runID, acquireNodeID string) string {
-	digest := sha256.Sum256([]byte(runID + "\x00" + acquireNodeID))
+// ClaimKey is the idempotency key for the claim an acquire node makes in
+// one generation of a run. Retries within a generation reuse one claim. A
+// resume is a new generation with a new key, because Tahiti replays a key's
+// original lease even after it was released or expired: reusing it would
+// hand the resumed worker a lease that can no longer act, or share a live
+// one with the worker it replaced. The digest bounds the key to the
+// protocol's character set and length.
+func ClaimKey(runID, acquireNodeID string, generation uint64) string {
+	var counter [8]byte
+	binary.BigEndian.PutUint64(counter[:], generation)
+	digest := sha256.Sum256([]byte(runID + "\x00" + acquireNodeID + "\x00" + string(counter[:])))
 	return "pf." + hex.EncodeToString(digest[:])
 }
 
