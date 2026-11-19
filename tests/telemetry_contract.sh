@@ -68,7 +68,9 @@ for test_name in \
 done
 
 assert_contains .github/workflows/ci.yml './tests/telemetry_contract.sh'
-assert_contains .github/workflows/ci.yml 'cargo test -p tahiti-telemetry --all-targets'
+assert_contains .github/workflows/ci.yml 'cargo test --workspace --all-targets --all-features'
+# The Go telemetry tests run in the PetalFlow lifecycle job's race-enabled suite.
+assert_contains .github/workflows/ci.yml 'go test -race ./...'
 assert_contains README.md './tests/telemetry_contract.sh'
 assert_contains README.md 'docs/adr/043-telemetry-schema.md'
 

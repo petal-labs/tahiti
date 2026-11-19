@@ -36,8 +36,8 @@ assert_contains crates/tahiti-driver-k8s/src/manifest.rs '"apiVersion": "agents.
 assert_contains crates/tahiti-driver-k8s/src/manifest.rs '"automountServiceAccountToken": false'
 assert_contains crates/tahiti-driver-k8s/src/manifest.rs '"hostNetwork": false'
 assert_contains crates/tahiti-driver-k8s/src/manifest.rs '"privileged": false'
-assert_contains .github/workflows/ci.yml 'name: Kubernetes sandbox driver'
-assert_contains .github/workflows/ci.yml 'cargo test -p tahiti-driver-k8s --all-targets'
+# The driver's tests run in the workspace-wide Unit tests job.
+assert_contains .github/workflows/ci.yml 'cargo test --workspace --all-targets --all-features'
 assert_contains crates/tahiti-driver-k8s/src/manifest.rs 'tahiti.dev/lease'
 # Runtime-enforced budgets are authoritative for guest commands (ADR-014).
 assert_contains crates/tahiti-driver-k8s/src/manifest.rs '"limits": {"cpu": "1", "memory": "1Gi"}'

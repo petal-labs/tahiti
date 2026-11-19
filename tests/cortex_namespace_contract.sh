@@ -68,7 +68,7 @@ for test_name in \
 done
 
 assert_contains .github/workflows/ci.yml './tests/cortex_namespace_contract.sh'
-assert_contains .github/workflows/ci.yml 'cargo test -p tahiti-memory --all-targets'
+assert_contains .github/workflows/ci.yml 'cargo test --workspace --all-targets --all-features'
 assert_contains README.md './tests/cortex_namespace_contract.sh'
 assert_contains README.md 'docs/adr/042-cortex-namespace-broker.md'
 

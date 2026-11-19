@@ -20,5 +20,5 @@ assert_contains runtime/components.json '"sandboxd_image": "registry.k8s.io/agen
 assert_contains runtime/conformance.json '"runtime_classes": ["kata-qemu", "gvisor"]'
 assert_contains docs/adr/005-runtime-selection.md 'No automatic fallback'
 assert_contains runtime/evidence/azure-2026-11-16.json '"passed": true'
-assert_contains .github/workflows/ci.yml 'Runtime feasibility driver contract'
+assert_contains .github/workflows/ci.yml 'cargo test --workspace --all-targets --all-features'
 printf 'runtime feasibility contract passed\n'

@@ -32,7 +32,6 @@ assert_file tests/fixtures/vulnerable/Cargo.lock
 assert_contains .github/workflows/ci.yml 'name: Format$'
 assert_contains .github/workflows/ci.yml 'name: Clippy$'
 assert_contains .github/workflows/ci.yml 'name: Unit tests$'
-assert_contains .github/workflows/ci.yml 'name: Build$'
 assert_contains .github/workflows/ci.yml 'name: Unsafe code policy$'
 assert_contains .github/workflows/ci.yml 'name: Dependency policy$'
 assert_contains .github/workflows/ci.yml 'actions/cache@[0-9a-f]{40}'

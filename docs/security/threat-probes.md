@@ -16,7 +16,8 @@ cargo run --quiet -p tahiti-threat-harness --bin threat-harness -- security/prob
 
 Exit code `0` means all required probes passed, `1` means at least one required
 probe did not pass, and `2` means the registry or invocation was invalid. CI's
-`Threat probes (container-vm)` job runs both commands.
+`Unit tests` job runs both: the harness tests with the rest of the
+workspace, then the registry in its `Run threat probes (container-vm)` step.
 
 ## Registration contract
 

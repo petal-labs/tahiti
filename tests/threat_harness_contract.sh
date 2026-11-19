@@ -30,7 +30,7 @@ assert_file docs/adr/011-threat-probe-harness.md
 
 assert_contains security/probes.json '"THREAT-KNOWN-NEGATIVE-001"'
 assert_contains security/probes.json '"label": "container-vm"'
-assert_contains .github/workflows/ci.yml 'name: Threat probes (container-vm)'
+assert_contains .github/workflows/ci.yml 'name: Run threat probes (container-vm)'
 assert_contains .github/workflows/ci.yml './tests/threat_harness_contract.sh'
 assert_contains .github/workflows/ci.yml 'cargo run --quiet -p tahiti-threat-harness --bin threat-harness -- security/probes.json'
 assert_contains docs/security/threat-probes.md 'THREAT-KNOWN-NEGATIVE-001'
