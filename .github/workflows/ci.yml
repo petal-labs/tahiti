@@ -55,6 +55,8 @@ jobs:
         run: ./tests/telemetry_contract.sh
       - name: Verify supply-chain contract
         run: ./tests/supply_chain_contract.sh
+      - name: Verify egress proxy contract
+        run: ./tests/egress_proxy_contract.sh
 
   format:
     name: Format
@@ -432,29 +434,6 @@ jobs:
         env:
           TAHITI_QUOTA_DIR: /mnt/tahiti-quota
         run: ./scripts/verify-phase2-gate.sh
-
-  egress-proxy:
-    name: Egress proxy identity
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - name: Restore locked Cargo downloads
-        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/registry/src
-            ~/.cargo/git/db
-          key: ${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
-      - name: Verify egress proxy contract
-        run: ./tests/egress_proxy_contract.sh
-      - name: Test identity binding, expiry, rotation, and denial paths
-        run: |
-          cargo test -p tahiti-egress --all-targets
-          cargo test -p tahiti-guest-channel --test guest_egress_credentials
 
   network-baseline:
     name: Network deny-all baseline

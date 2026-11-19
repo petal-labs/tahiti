@@ -25,7 +25,9 @@ assert_contains "${SRC}/proxy.rs" 'WebPkiClientVerifier::builder_with_provider'
 assert_contains "${SRC}/proxy.rs" '.is_active(grant.authorization(), grant.target())'
 assert_contains "${SRC}/policy.rs" 'impl DestinationPolicy for DenyAll'
 assert_contains crates/tahiti-guest-channel/src/egress.rs 'pub const EGRESS_NAME_SUFFIX: &str = ".egress.guest.tahiti.internal";'
-assert_contains .github/workflows/ci.yml 'name: Egress proxy identity'
+# The egress and guest credential tests run in the workspace-wide Unit tests job.
+assert_contains .github/workflows/ci.yml 'cargo test --workspace --all-targets --all-features'
+assert_contains .github/workflows/ci.yml './tests/egress_proxy_contract.sh'
 [[ -f "${ROOT_DIR}/docs/adr/020-egress-dns-and-ip-controls.md" ]] || fail 'missing ADR-020'
 [[ -f "${ROOT_DIR}/crates/tahiti-egress/tests/dns_policy.rs" ]] || fail 'missing DNS policy tests'
 # Literal addresses are never allowlisted, and one unsafe address denies the
