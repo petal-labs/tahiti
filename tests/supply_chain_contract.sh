@@ -62,7 +62,7 @@ for test_name in \
   keys_contexts_and_trust_are_strictly_validated; do
   grep -Fq "fn ${test_name}()" "${ROOT_DIR}/${CRATE}/tests/provenance.rs" || fail "missing test ${test_name}"
 done
-assert_contains .github/workflows/ci.yml 'cargo test -p tahiti-supply-chain --all-targets'
+assert_contains .github/workflows/ci.yml 'cargo test --workspace --all-targets --all-features'
 assert_contains .github/workflows/ci.yml './tests/supply_chain_contract.sh'
 assert_contains README.md './tests/supply_chain_contract.sh'
 assert_contains README.md 'docs/adr/044-image-supply-chain-admission.md'

@@ -27,8 +27,7 @@ assert_file crates/tahiti-driver/tests/lifecycle_contract.rs
 assert_file docs/sandbox-driver.md
 
 assert_contains crates/tahiti-driver/Cargo.toml 'tahiti-protocol = { version = "0.1.0", path = "../tahiti-protocol" }'
-assert_contains .github/workflows/ci.yml 'name: Sandbox driver lifecycle'
-assert_contains .github/workflows/ci.yml 'cargo test -p tahiti-driver --all-targets'
+assert_contains .github/workflows/ci.yml 'cargo test --workspace --all-targets --all-features'
 
 method_count="$(grep -Ec '^[[:space:]]*fn (create|status|destroy)<' "${DRIVER_SOURCE}")"
 [[ "${method_count}" -eq 3 ]] || fail 'trait must expose exactly create, status, and destroy'

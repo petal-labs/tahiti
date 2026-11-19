@@ -29,9 +29,7 @@ grep -Fq 'Idempotency-Key' "${ROOT_DIR}/protocol/openapi.yaml" ||
 grep -Fq 'MAX_RECONCILE_ATTEMPTS' \
   "${ROOT_DIR}/crates/tahiti-manager/src/state.rs" ||
   fail 'bounded reconciliation retries are missing'
-grep -Fq 'name: Persistent manager state' "${ROOT_DIR}/.github/workflows/ci.yml" ||
-  fail 'manager state CI job is missing'
-grep -Fq 'cargo test -p tahiti-manager --all-targets' \
+grep -Fq 'cargo test --workspace --all-targets --all-features' \
   "${ROOT_DIR}/.github/workflows/ci.yml" || fail 'manager tests are missing from CI'
 
 if grep -R -Eq 'println!|dbg!|tracing::|log::' "${ROOT_DIR}/crates/tahiti-manager/src"; then

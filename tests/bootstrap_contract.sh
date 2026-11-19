@@ -37,7 +37,6 @@ assert_contains rust-toolchain.toml '^channel = "1\.100\.0"$'
 assert_contains .github/workflows/ci.yml 'cargo fmt --all --check'
 assert_contains .github/workflows/ci.yml 'cargo clippy --workspace --all-targets --all-features -- -D warnings'
 assert_contains .github/workflows/ci.yml 'cargo test --workspace --all-targets --all-features'
-assert_contains .github/workflows/ci.yml 'cargo build --workspace --all-targets --all-features'
 assert_contains .github/workflows/ci.yml './tests/bootstrap_contract.sh'
 assert_contains .github/workflows/ci.yml './scripts/test-bootstrap-gates.sh'
 

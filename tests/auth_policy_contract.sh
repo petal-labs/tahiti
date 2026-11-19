@@ -27,10 +27,9 @@ if grep -Eq 'tenant|workspace|run' "${ROOT_DIR}/crates/tahiti-auth/src/authentic
   fail 'authorization identity appears in signed workload claims'
 fi
 
-grep -Fq 'name: Authenticated request identity' "${ROOT_DIR}/.github/workflows/ci.yml" ||
-  fail 'authentication CI job is missing'
-grep -Fq 'cargo test -p tahiti-auth --all-targets' \
-  "${ROOT_DIR}/.github/workflows/ci.yml" || fail 'authentication tests are missing from CI'
+# The authentication tests run in the workspace-wide Unit tests job.
+grep -Fq 'cargo test --workspace --all-targets --all-features' "${ROOT_DIR}/.github/workflows/ci.yml" ||
+  fail 'authentication tests are missing from CI'
 
 if grep -R -Eq 'println!|dbg!|tracing::|log::' "${ROOT_DIR}/crates/tahiti-auth/src"; then
   fail 'authentication boundary emits potentially sensitive logs or traces'

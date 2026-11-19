@@ -2,7 +2,7 @@
 
 - Status: Accepted
 - Date: 2026-11-15
-- Amended: 2026-11-19 (supply-chain evidence, ADR-044)
+- Amended: 2026-11-19 (supply-chain evidence, ADR-044; CI job layout)
 
 ## Context
 
@@ -31,6 +31,16 @@ boundary. Cached output must never replace a required verification command.
   include the operating system, architecture, CI job, pinned toolchain, and
   lockfile. Every required command still runs on a cache hit, and partial
   restore keys are prohibited.
+- **Job layout.** Every crate's tests run once, in the workspace-wide
+  `Unit tests` job, and every contract script runs in the contract job. A
+  separate job is justified only when a check needs something that job does
+  not have:
+  - root, a tmpfs quota, `nftables`, or real Chromium;
+  - Go;
+  - an exit gate's exact-name test selection;
+  - supply-chain evidence or signing.
+
+  Per-crate jobs that only rerun `cargo test -p <crate>` are not added.
 - Do not print environments. Expected-failure fixture output is captured in
   an ephemeral directory and removed after each test.
 - Upload exactly two CI artifacts, each kept for 90 days:
