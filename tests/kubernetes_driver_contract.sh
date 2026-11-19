@@ -53,7 +53,7 @@ assert_contains crates/tahiti-driver-k8s/src/driver.rs 'self.ensure_isolation().
 config="${ROOT_DIR}/crates/tahiti-driver-k8s/src/config.rs"
 [[ "$(grep -c '"gvisor"' "${config}")" == 1 && "$(grep -c '"runsc"' "${config}")" == 1 ]] ||
   fail 'gVisor is named outside its single ADR-005 profile'
-grep -B0 '"gvisor"\|"runsc"' "${config}" | grep -vq 'Self::LocalDevelopmentGvisor =>' &&
+grep -E '"(gvisor|runsc)"' "${config}" | grep -vq 'Self::LocalDevelopmentGvisor =>' &&
   fail 'gVisor is reachable outside the local development profile'
 if grep -REl '"(gvisor|runsc|runc)"' "${ROOT_DIR}/crates/tahiti-driver-k8s/src" |
   grep -Ev '/(config|tests)\.rs$' | grep -q .; then
