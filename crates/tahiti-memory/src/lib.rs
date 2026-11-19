@@ -11,6 +11,7 @@ mod broker;
 mod error;
 mod request;
 mod result;
+mod telemetry;
 mod transport;
 mod validation;
 

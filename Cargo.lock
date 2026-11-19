@@ -1576,10 +1576,12 @@ name = "tahiti-artifacts"
 version = "0.1.0"
 dependencies = [
  "rustix",
+ "serde_json",
  "sha2",
  "tahiti-auth",
  "tahiti-driver",
  "tahiti-manager",
+ "tahiti-telemetry",
 ]
 
 [[package]]
@@ -1604,6 +1606,7 @@ dependencies = [
  "tahiti-auth",
  "tahiti-credentials",
  "tahiti-manager",
+ "tahiti-telemetry",
  "zeroize",
 ]
 
@@ -1634,6 +1637,7 @@ dependencies = [
  "tahiti-guest-channel",
  "tahiti-manager",
  "tahiti-protocol",
+ "tahiti-telemetry",
  "tokio",
  "tokio-rustls",
  "zeroize",
@@ -1769,6 +1773,7 @@ dependencies = [
  "tahiti-auth",
  "tahiti-broker",
  "tahiti-manager",
+ "tahiti-telemetry",
 ]
 
 [[package]]
@@ -1778,6 +1783,18 @@ dependencies = [
  "base64 0.22.1",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "tahiti-telemetry"
+version = "0.1.0"
+dependencies = [
+ "getrandom",
+ "hmac",
+ "serde",
+ "serde_json",
+ "sha2",
+ "zeroize",
 ]
 
 [[package]]

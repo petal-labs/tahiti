@@ -74,6 +74,8 @@ cargo test -p tahiti-driver-k8s-spike --all-targets
 (cd integrations/petalflow && go vet ./... && go test -race ./...)
 ./tests/cortex_namespace_contract.sh
 cargo test -p tahiti-memory --all-targets
+./tests/telemetry_contract.sh
+cargo test -p tahiti-telemetry --all-targets
 ```
 
 Bootstrap conventions are recorded in
@@ -99,6 +101,10 @@ Identity- and lease-bound Cortex namespace authorization through a trusted
 memory broker, with versioned namespace bindings, errors, and audit, is
 recorded in
 [`docs/adr/042-cortex-namespace-broker.md`](docs/adr/042-cortex-namespace-broker.md).
+Tahiti telemetry schema v1, keyed and scoped references, the PetalFlow
+OpenTelemetry trace mapping, audit-first Rust telemetry, and the sampling and
+redaction rules are recorded in
+[`docs/adr/043-telemetry-schema.md`](docs/adr/043-telemetry-schema.md).
 Workload authentication and immutable authorization context decisions are in
 [`docs/adr/002-workload-authentication.md`](docs/adr/002-workload-authentication.md)
 and [`docs/adr/003-authorization-context.md`](docs/adr/003-authorization-context.md).

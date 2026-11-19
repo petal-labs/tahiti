@@ -52,6 +52,13 @@ impl ArtifactScope {
             &[&self.tenant, &self.workspace],
         )
     }
+
+    /// Returns the workspace binding that artifact audit records carry, so
+    /// other components can scope artifact references the same way.
+    #[must_use]
+    pub fn workspace_binding(&self) -> String {
+        self.binding()
+    }
 }
 
 impl fmt::Debug for ArtifactScope {
