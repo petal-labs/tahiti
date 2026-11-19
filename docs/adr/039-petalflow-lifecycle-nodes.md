@@ -126,7 +126,7 @@ which is bounded by the lease and closed by Resume or Sweep.
 The Guard releases every acquire node's claim after every run, which costs
 one release call per acquire node even when a release node already ran.
 
-The integration module depends on PetalFlow v1.0.0 and takes the Tahiti Go
+The integration module depends on PetalFlow v1.1.0 and takes the Tahiti Go
 client from this repository through a `replace` directive. A separate
 release of the client module is needed before code outside this repository
 can import it without one.

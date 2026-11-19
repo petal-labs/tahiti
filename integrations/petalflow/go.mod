@@ -3,7 +3,7 @@ module github.com/petal-labs/tahiti/integrations/petalflow
 go 1.27.1
 
 require (
-	github.com/petal-labs/petalflow v1.0.0
+	github.com/petal-labs/petalflow v1.1.0
 	github.com/petal-labs/tahiti/protocol/go v0.0.0
 )
 

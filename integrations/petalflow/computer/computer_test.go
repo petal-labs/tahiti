@@ -156,8 +156,9 @@ func TestAnAllowedCommandAndFileOperationCompleteThroughPolicy(t *testing.T) {
 		t.Fatalf("exec request: %+v", exec)
 	}
 	event := audit.last()
+	statusArgs := map[string]any{"argv": []any{"/usr/bin/git", "status", "--short"}, "cwd": "src"}
 	if event.Kind != EventCompleted || event.Payload["action"] != "exec" || event.Payload["decision"] != "allow" ||
-		event.Payload["sandbox_id"] != "sbx_01" || event.Payload["request_digest"] == "" {
+		event.Payload["sandbox_id"] != "sbx_01" || event.Payload["arguments_digest"] != tool.ArgumentsDigest(ToolName+".exec", statusArgs) {
 		t.Fatalf("audit event: %+v", event)
 	}
 
@@ -252,62 +253,88 @@ func TestApprovalsAreRecordedSingleUseAndBoundToTheirRequest(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := withPolicy(tool.PolicyNeedsApproval)
-	grant := func(id string) context.Context {
-		return tool.ContextWithApprovalGrant(ctx, tool.ApprovalGrant{ToolName: ToolName, ApprovalID: id, DecidedBy: "operator"})
-	}
+	exec := ToolName + ".exec"
 	status := map[string]any{"argv": []any{"/usr/bin/git", "status"}}
 	diff := map[string]any{"argv": []any{"/usr/bin/git", "diff"}}
+	// bound is the grant PetalFlow's tool node attaches after approval of
+	// reference with args.
+	bound := func(id, reference string, args map[string]any) context.Context {
+		return tool.ContextWithApprovalGrant(ctx, tool.ApprovalGrant{
+			ToolName: ToolName, ApprovalID: id, DecidedBy: "operator",
+			Reference: reference, ArgumentsDigest: tool.ArgumentsDigest(reference, args),
+		})
+	}
+	record := func(id, reference string, args map[string]any) {
+		t.Helper()
+		if err := approvals.Record(id, reference, tool.ArgumentsDigest(reference, args)); err != nil {
+			t.Fatal(err)
+		}
+	}
 	invoke := func(ctx context.Context, inputs map[string]any) string {
 		_, err := computer.Invoke(ctx, "exec", inputs, nil)
 		return code(err)
 	}
 
-	if got := invoke(grant("apr_forged"), status); got != CodeApprovalNotGranted {
+	if ArgumentsDigest("exec", status) != tool.ArgumentsDigest(exec, status) {
+		t.Fatal("the tool's digest must be PetalFlow's")
+	}
+	if got := invoke(bound("apr_forged", exec, status), status); got != CodeApprovalNotGranted {
 		t.Fatalf("a grant no operator recorded: %q", got)
 	}
-	if err := approvals.Record("apr_read", ToolName+".read_file", ""); err != nil {
-		t.Fatal(err)
+	record("apr_read", ToolName+".read_file", status)
+	if got := invoke(bound("apr_read", ToolName+".read_file", status), status); got != CodeApprovalNotGranted {
+		t.Fatalf("a grant for read_file used for exec: %q", got)
 	}
-	if got := invoke(grant("apr_read"), status); got != CodeApprovalNotGranted {
-		t.Fatalf("an approval for read_file used for exec: %q", got)
+	if got := invoke(bound("apr_read", exec, status), status); got != CodeApprovalNotGranted {
+		t.Fatalf("an approval recorded for read_file used for exec: %q", got)
 	}
-	if err := approvals.Record("apr_exec", ToolName+".exec", ""); err != nil {
-		t.Fatal(err)
+
+	record("apr_status", exec, status)
+	legacy := tool.ContextWithApprovalGrant(ctx, tool.ApprovalGrant{ToolName: ToolName, ApprovalID: "apr_status"})
+	if got := invoke(legacy, status); got != CodeApprovalNotGranted {
+		t.Fatalf("an unbound legacy grant: %q", got)
 	}
-	if got := invoke(grant("apr_exec"), status); got != "" {
-		t.Fatalf("an approved exec failed: %q", got)
+	if got := invoke(bound("apr_status", exec, status), diff); got != CodeApprovalNotGranted {
+		t.Fatalf("a grant moved to other arguments: %q", got)
 	}
-	if got := invoke(grant("apr_exec"), status); got != CodeApprovalReplayed {
-		t.Fatalf("a replayed approval: %q", got)
-	}
-	if got := invoke(grant("apr_exec"), diff); got != CodeApprovalReplayed {
-		t.Fatalf("a replayed approval with other arguments: %q", got)
-	}
-	if err := approvals.Record("apr_exact", ToolName+".exec", RequestDigest("exec", status)); err != nil {
-		t.Fatal(err)
-	}
-	if got := invoke(grant("apr_exact"), diff); got != CodeApprovalNotGranted {
-		t.Fatalf("an approval for other arguments: %q", got)
-	}
-	if got := invoke(grant("apr_exact"), status); got != "" {
+	if got := invoke(bound("apr_status", exec, status), status); got != "" {
 		t.Fatalf("an approval for exactly these arguments failed: %q", got)
 	}
-	foreign := tool.ContextWithApprovalGrant(ctx, tool.ApprovalGrant{ToolName: "other_tool", ApprovalID: "apr_exec"})
+	if got := invoke(bound("apr_status", exec, status), status); got != CodeApprovalReplayed {
+		t.Fatalf("a replayed approval: %q", got)
+	}
+
+	// A grant that matches its invocation but not the recorded approval was
+	// not what the operator approved; the attempt spends the approval.
+	record("apr_swapped", exec, status)
+	if got := invoke(bound("apr_swapped", exec, diff), diff); got != CodeApprovalNotGranted {
+		t.Fatalf("an approval for other arguments: %q", got)
+	}
+	if got := invoke(bound("apr_swapped", exec, status), status); got != CodeApprovalReplayed {
+		t.Fatalf("a mismatched attempt must spend the approval: %q", got)
+	}
+
+	foreign := tool.ContextWithApprovalGrant(ctx, tool.ApprovalGrant{
+		ToolName: "other_tool", ApprovalID: "apr_status", Reference: exec, ArgumentsDigest: tool.ArgumentsDigest(exec, status),
+	})
 	if got := invoke(foreign, status); got != CodeApprovalRequired {
 		t.Fatalf("another tool's grant: %q", got)
 	}
-	if len(files.execs) != 2 {
+	if len(files.execs) != 1 {
 		t.Fatalf("approvals let %d execs through", len(files.execs))
 	}
 
+	if err := approvals.Record("apr_any", exec, ""); err == nil {
+		t.Fatal("an approval must be bound to its arguments")
+	}
 	full := NewMemoryApprovals(1)
-	if err := full.Record("apr_a", ToolName+".exec", ""); err != nil {
+	if err := full.Record("apr_a", exec, ArgumentsDigest("exec", status)); err != nil {
 		t.Fatal(err)
 	}
-	if err := full.Record("apr_b", ToolName+".exec", ""); err == nil {
+	if err := full.Record("apr_b", exec, ArgumentsDigest("exec", status)); err == nil {
 		t.Fatal("a full store must refuse new approvals")
 	}
-	if err := approvals.Record("apr_exec", ToolName+".exec", ""); err == nil {
+	if err := approvals.Record("apr_status", exec, ArgumentsDigest("exec", status)); err == nil {
 		t.Fatal("a used approval cannot be recorded again")
 	}
 }
@@ -318,20 +345,31 @@ func TestOnlyOperatorApprovedComputerRequestsAreRecorded(t *testing.T) {
 	handler := RecordApprovals(func(_ context.Context, request any) (any, error) {
 		return &nodes.ToolApprovalResponse{Decision: decision}, nil
 	}, approvals)
-	ask := func(id, reference string) {
-		if _, err := handler(context.Background(), &nodes.ToolApprovalRequest{ID: id, ToolName: ToolName, Reference: reference}); err != nil {
+	const digest = "sha256:approved"
+	ask := func(id, reference, digest string) error {
+		_, err := handler(context.Background(), &nodes.ToolApprovalRequest{ID: id, ToolName: ToolName, Reference: reference, ArgumentsDigest: digest})
+		return err
+	}
+	for _, request := range [][3]string{
+		{"apr_exec", ToolName + ".exec", digest},
+		{"apr_other", "other_tool.run", digest},
+	} {
+		if err := ask(request[0], request[1], request[2]); err != nil {
 			t.Fatal(err)
 		}
 	}
-	ask("apr_exec", ToolName+".exec")
-	ask("apr_other", "other_tool.run")
-	decision = nodes.ToolApprovalDecisionRejected
-	ask("apr_rejected", ToolName+".exec")
-	if err := approvals.Claim(context.Background(), "apr_exec", ToolName+".exec", "digest"); err != nil {
-		t.Fatalf("an approved request was not recorded: %v", err)
+	if err := ask("apr_unbound", ToolName+".exec", ""); err == nil {
+		t.Fatal("an approval request without an arguments digest must fail")
 	}
-	for _, id := range []string{"apr_other", "apr_rejected"} {
-		if err := approvals.Claim(context.Background(), id, ToolName+".exec", "digest"); !errors.Is(err, ErrApprovalNotGranted) {
+	decision = nodes.ToolApprovalDecisionRejected
+	if err := ask("apr_rejected", ToolName+".exec", digest); err != nil {
+		t.Fatal(err)
+	}
+	if err := approvals.Claim(context.Background(), "apr_exec", ToolName+".exec", digest); err != nil {
+		t.Fatalf("an approved request was not recorded with its digest: %v", err)
+	}
+	for _, id := range []string{"apr_other", "apr_unbound", "apr_rejected"} {
+		if err := approvals.Claim(context.Background(), id, ToolName+".exec", digest); !errors.Is(err, ErrApprovalNotGranted) {
 			t.Fatalf("%s: %v", id, err)
 		}
 	}

@@ -31,7 +31,7 @@ if grep -Eiq '"(runtime_?class|policy|privileged|tenant_?id)"' \
 fi
 # The Tahiti client comes from this repository, and PetalFlow is pinned.
 assert_contains "${MODULE}/go.mod" 'replace github.com/petal-labs/tahiti/protocol/go => ../../protocol/go'
-assert_contains "${MODULE}/go.mod" 'github.com/petal-labs/petalflow v1.0.0'
+assert_contains "${MODULE}/go.mod" 'github.com/petal-labs/petalflow v1.1.0'
 assert_contains protocol/openapi.yaml 'operationId: releaseSandbox'
 
 for test_name in \

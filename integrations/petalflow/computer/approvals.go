@@ -13,18 +13,19 @@ import (
 // Approval failures.
 var (
 	// ErrApprovalNotGranted means no operator approved this approval ID for
-	// this action, or for these arguments.
+	// this action and these arguments.
 	ErrApprovalNotGranted = errors.New("approval not granted for this request")
 	// ErrApprovalReplayed means the approval was already used.
 	ErrApprovalReplayed = errors.New("approval already used")
 )
 
-// ApprovalStore holds the approvals operators granted. A PetalFlow grant
-// names only a tool and an approval ID, so the store is what binds it:
-// Claim succeeds once, and only for an approval recorded for this exact
-// reference ("computer.exec") and, when one was recorded, this exact
-// request digest. A deployment that resumes runs across workers supplies a
-// durable store backed by its approval records.
+// ApprovalStore holds the approvals operators granted. PetalFlow binds a
+// grant to its reference and arguments digest, and the store checks that
+// binding against what the operator approved: Claim succeeds once, and only
+// for an approval recorded for this exact reference ("computer.exec") and
+// arguments digest (see ArgumentsDigest). A claim with other arguments
+// spends the approval. A deployment that resumes runs across workers
+// supplies a durable store backed by its approval records.
 type ApprovalStore interface {
 	Claim(ctx context.Context, approvalID, reference, requestDigest string) error
 }
@@ -49,14 +50,13 @@ func NewMemoryApprovals(limit int) *MemoryApprovals {
 	return &MemoryApprovals{limit: limit, approvals: map[string]*approval{}}
 }
 
-// Record stores an operator's approval of approvalID for reference, and
-// for requestDigest (see RequestDigest) when the approver saw the
-// arguments; an empty digest approves any arguments for one use.
-func (m *MemoryApprovals) Record(approvalID, reference, requestDigest string) error {
+// Record stores an operator's approval of approvalID for reference and
+// the arguments with argumentsDigest (see ArgumentsDigest).
+func (m *MemoryApprovals) Record(approvalID, reference, argumentsDigest string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if approvalID == "" || !strings.HasPrefix(reference, ToolName+".") {
-		return errors.New("an approval needs an ID and a computer reference")
+	if approvalID == "" || !strings.HasPrefix(reference, ToolName+".") || argumentsDigest == "" {
+		return errors.New("an approval needs an ID, a computer reference, and an arguments digest")
 	}
 	if _, seen := m.approvals[approvalID]; seen {
 		return errors.New("approval ID already recorded")
@@ -64,12 +64,12 @@ func (m *MemoryApprovals) Record(approvalID, reference, requestDigest string) er
 	if len(m.approvals) >= m.limit {
 		return errors.New("approval store is full")
 	}
-	m.approvals[approvalID] = &approval{reference: reference, digest: requestDigest}
+	m.approvals[approvalID] = &approval{reference: reference, digest: argumentsDigest}
 	return nil
 }
 
 // Claim implements ApprovalStore.
-func (m *MemoryApprovals) Claim(_ context.Context, approvalID, reference, requestDigest string) error {
+func (m *MemoryApprovals) Claim(_ context.Context, approvalID, reference, argumentsDigest string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	recorded, found := m.approvals[approvalID]
@@ -78,16 +78,18 @@ func (m *MemoryApprovals) Claim(_ context.Context, approvalID, reference, reques
 		return ErrApprovalNotGranted
 	case recorded.used:
 		return ErrApprovalReplayed
-	case recorded.digest != "" && recorded.digest != requestDigest:
-		return ErrApprovalNotGranted
 	}
 	recorded.used = true
+	if recorded.digest != argumentsDigest {
+		return ErrApprovalNotGranted
+	}
 	return nil
 }
 
 // RecordApprovals wraps PetalFlow's tool-approval handler: when an operator
 // approves a computer request, its approval ID is recorded for the exact
-// reference it was requested for. Install the result with
+// reference and arguments digest it was requested for. An approved request
+// without a digest cannot be bound, so it fails. Install the result with
 // runtime.ContextWithToolApprovalHandler.
 func RecordApprovals(handler runtime.ToolApprovalHandler, store *MemoryApprovals) runtime.ToolApprovalHandler {
 	return func(ctx context.Context, request any) (any, error) {
@@ -100,7 +102,7 @@ func RecordApprovals(handler runtime.ToolApprovalHandler, store *MemoryApprovals
 		if !isRequest || !isResponse || !decided.Approved() || !strings.HasPrefix(asked.Reference, ToolName+".") {
 			return response, nil
 		}
-		if err := store.Record(asked.ID, asked.Reference, ""); err != nil {
+		if err := store.Record(asked.ID, asked.Reference, asked.ArgumentsDigest); err != nil {
 			return nil, err
 		}
 		return response, nil
