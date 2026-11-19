@@ -1761,6 +1761,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tahiti-memory"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tahiti-auth",
+ "tahiti-broker",
+ "tahiti-manager",
+]
+
+[[package]]
 name = "tahiti-protocol"
 version = "0.1.0"
 dependencies = [
