@@ -375,21 +375,26 @@ jobs:
         with:
           name: supply-chain-evidence
           path: ${{ runner.temp }}/supply-chain-evidence
-      # The only secret in this workflow. The tool refuses a key that is not
-      # the committed public key's, and never prints it.
+      # Build without the secret, so no build script or dependency compile
+      # step ever runs with the signing key in its environment.
+      - name: Build the provenance tool
+        run: |
+          cargo build --quiet --locked --release -p tahiti-supply-chain --bin tahiti-provenance
+          install -m 0755 target/release/tahiti-provenance "${RUNNER_TEMP}/tahiti-provenance"
+      # The only secret in this workflow, given only to the prebuilt tool.
+      # The tool refuses a key that is not the committed public key's, and
+      # never prints it.
       - name: Sign SLSA provenance for the evidence
         env:
           TAHITI_PROVENANCE_SIGNING_KEY: ${{ secrets.TAHITI_PROVENANCE_SIGNING_KEY }}
         run: |
           mkdir -p "${RUNNER_TEMP}/supply-chain-provenance"
-          cargo run --quiet --locked -p tahiti-supply-chain --bin tahiti-provenance -- \
-            sign "${RUNNER_TEMP}/supply-chain-evidence" security/provenance/ci-signing-key.json \
-            "${RUNNER_TEMP}/supply-chain-provenance/provenance.dsse.json"
+          "${RUNNER_TEMP}/tahiti-provenance" sign "${RUNNER_TEMP}/supply-chain-evidence" \
+            security/provenance/ci-signing-key.json "${RUNNER_TEMP}/supply-chain-provenance/provenance.dsse.json"
       - name: Verify the provenance against the committed public key
         run: |
-          cargo run --quiet --locked -p tahiti-supply-chain --bin tahiti-provenance -- \
-            verify "${RUNNER_TEMP}/supply-chain-evidence" security/provenance/ci-signing-key.json \
-            "${RUNNER_TEMP}/supply-chain-provenance/provenance.dsse.json"
+          "${RUNNER_TEMP}/tahiti-provenance" verify "${RUNNER_TEMP}/supply-chain-evidence" \
+            security/provenance/ci-signing-key.json "${RUNNER_TEMP}/supply-chain-provenance/provenance.dsse.json"
       - name: Retain the signed provenance
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

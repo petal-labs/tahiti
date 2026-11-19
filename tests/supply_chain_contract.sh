@@ -42,7 +42,11 @@ assert_contains scripts/supply-chain-evidence.sh 'the output directory must be o
 
 assert_contains .github/workflows/ci.yml 'name: Supply-chain evidence'
 assert_contains .github/workflows/ci.yml 'name: Supply-chain signed provenance'
-assert_contains .github/workflows/ci.yml 'cargo run --quiet --locked -p tahiti-supply-chain --bin tahiti-provenance -- '
+assert_contains .github/workflows/ci.yml 'cargo build --quiet --locked --release -p tahiti-supply-chain --bin tahiti-provenance'
+# The signing step runs only the prebuilt tool: nothing compiles while the
+# key is in the environment.
+grep -A6 'TAHITI_PROVENANCE_SIGNING_KEY: ' "${ROOT_DIR}/.github/workflows/ci.yml" | grep -Eq 'cargo|rustc|make ' &&
+  fail 'code is compiled while the signing key is in the environment'
 assert_contains .github/workflows/ci.yml 'security/provenance/ci-signing-key.json'
 [[ -f "${ROOT_DIR}/security/provenance/ci-signing-key.json" ]] || fail 'missing the committed CI provenance key'
 grep -Fq '"builder_id": "https://github.com/petal-labs/tahiti/.github/workflows/ci.yml@refs/heads/main"' \

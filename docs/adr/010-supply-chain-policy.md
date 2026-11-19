@@ -56,6 +56,9 @@ boundary. Cached output must never replace a required verification command.
   job. That step signs SLSA provenance for the evidence (ADR-044). The key's
   public half is committed in `security/provenance/ci-signing-key.json`.
   The signing tool refuses any other key and never prints it.
+- **No compiling with the key.** The tool is built in an earlier step that
+  has no secret. Only the prebuilt binary runs with the key, so no build
+  script or dependency compile ever sees it.
 - **Why not GitHub attestations.** They are not available for this private
   repository on its current plan.
 
