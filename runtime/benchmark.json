@@ -5,14 +5,14 @@
     { "profile": "production" },
     { "profile": "local-development-gvisor", "acknowledge_not_production": true }
   ],
-  "workload_image": "registry.test/tahiti-bench-workload@sha256:0000000000000000000000000000000000000000000000000000000000000000",
-  "browser_image": "registry.test/tahiti-bench-browser@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+  "workload_image": "registry.tahiti.test/tahiti-bench-workload@sha256:2e2fe13718904a89f7827407947ca5a370463be634b709b6a6135bab46697ccb",
+  "browser_image": "registry.tahiti.test/tahiti-bench-browser@sha256:c7b348650a37807d795123042beef93dd1561a0cb972b151596ab73d4e3b4222",
   "cold_starts": 30,
   "warm_starts": 30,
   "exec_samples": 200,
   "filesystem_samples": 50,
   "filesystem_mib": 16,
   "browser_samples": 30,
-  "max_density": 24,
+  "max_density": 32,
   "timeout_seconds": 300
 }

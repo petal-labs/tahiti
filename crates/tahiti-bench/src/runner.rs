@@ -47,7 +47,13 @@ pub struct Density {
     /// From the first create until all `ready` sandboxes were ready.
     pub ready_after_ms: f64,
     pub sandboxes_per_minute: f64,
+    /// What the ready sandboxes' runtimes report, summed. Under a VM
+    /// runtime this excludes the VMs themselves.
     pub total: Usage,
+    /// How much the node's own use grew with the ready sandboxes running.
+    pub node_increase: Usage,
+    pub node_memory_mib_per_sandbox: f64,
+    pub node_cpu_millicores_per_sandbox: f64,
 }
 
 /// One runtime profile's measurements. Every sandbox they came from passed
@@ -96,6 +102,7 @@ pub fn run_profile(
         prefix: format!("bench-{}", backend.profile().label()),
         live: RefCell::new(Vec::new()),
         verified: RefCell::new(0),
+        node: RefCell::new(None),
     };
     let report = run.measure();
     run.destroy_all();
@@ -110,6 +117,7 @@ struct Run<'a> {
     prefix: String,
     live: RefCell<Vec<String>>,
     verified: RefCell<u32>,
+    node: RefCell<Option<String>>,
 }
 
 impl Run<'_> {
@@ -220,9 +228,25 @@ impl Run<'_> {
     }
 
     fn verify(&self, sandbox: &str) -> Result<(), BenchError> {
-        verify_controls(&self.guest.pod(sandbox)?, self.backend.profile())?;
+        let pod = self.guest.pod(sandbox)?;
+        verify_controls(&pod, self.backend.profile())?;
         *self.verified.borrow_mut() += 1;
+        // The attested baseline node is the only one sandboxes schedule on.
+        let node = pod["spec"]["nodeName"].as_str().unwrap_or_default();
+        self.node
+            .borrow_mut()
+            .get_or_insert_with(|| node.to_owned());
         Ok(())
+    }
+
+    fn node_usage(&self) -> Result<Usage, BenchError> {
+        let node = self
+            .node
+            .borrow()
+            .clone()
+            .ok_or_else(|| BenchError::new(BenchErrorCode::SandboxNotFound))?;
+        self.guest.settle();
+        self.guest.node_usage(&node)
     }
 
     fn stop(&self, sandbox: &str) -> Result<(), BenchError> {
@@ -239,6 +263,7 @@ impl Run<'_> {
         let sandboxes: Vec<String> = (0..config.max_density)
             .map(|index| format!("{}-density-{index:02}", self.prefix))
             .collect();
+        let baseline = self.node_usage()?;
         let started = Instant::now();
         for sandbox in &sandboxes {
             self.create(sandbox, &config.workload_image)?;
@@ -276,16 +301,33 @@ impl Run<'_> {
             total.memory_mib += usage.memory_mib;
             count += 1;
         }
+        let loaded = self.node_usage()?;
         for sandbox in &sandboxes {
             self.stop(sandbox)?;
         }
         let ready_after_ms = milliseconds(ready_after);
+        let node_increase = Usage {
+            cpu_millicores: loaded
+                .cpu_millicores
+                .saturating_sub(baseline.cpu_millicores),
+            memory_mib: loaded.memory_mib.saturating_sub(baseline.memory_mib),
+        };
+        let per_sandbox = |total: u64| {
+            if count == 0 {
+                0.0
+            } else {
+                f64::from(u32::try_from(total).unwrap_or(u32::MAX)) / f64::from(count)
+            }
+        };
         Ok(Density {
             requested: config.max_density,
             ready: count,
             ready_after_ms,
             sandboxes_per_minute: f64::from(count) * 60_000.0 / ready_after_ms.max(1.0),
             total,
+            node_increase,
+            node_memory_mib_per_sandbox: per_sandbox(node_increase.memory_mib),
+            node_cpu_millicores_per_sandbox: per_sandbox(node_increase.cpu_millicores),
         })
     }
 

@@ -76,6 +76,7 @@ struct FakeGuest {
     weaken: Option<fn(&mut Value)>,
     fail_exec_after: Option<usize>,
     execs: Cell<usize>,
+    node_samples: Cell<u64>,
 }
 
 impl FakeGuest {
@@ -85,6 +86,7 @@ impl FakeGuest {
             weaken: None,
             fail_exec_after: None,
             execs: Cell::new(0),
+            node_samples: Cell::new(0),
         }
     }
 }
@@ -126,6 +128,19 @@ impl Guest for FakeGuest {
             memory_mib: 42,
         })
     }
+
+    /// The node uses 500 MiB more on the second sample than the first.
+    fn node_usage(&self, node: &str) -> Result<Usage, BenchError> {
+        assert_eq!(node, "", "the fake API schedules pods on no named node");
+        let sample = self.node_samples.get();
+        self.node_samples.set(sample + 1);
+        Ok(Usage {
+            cpu_millicores: 100 + 40 * sample,
+            memory_mib: 1_000 + 500 * sample,
+        })
+    }
+
+    fn settle(&self) {}
 }
 
 fn kata() -> FakeKubernetes {
@@ -178,6 +193,12 @@ fn a_production_run_measures_every_metric_with_every_control_verified() {
     assert_eq!(report.density.requested, config.max_density);
     assert_eq!(report.density.ready, config.max_density);
     assert!(report.density.sandboxes_per_minute > 0.0);
+    // The node-level cost of each co-resident sandbox, including what a VM
+    // runtime adds outside the guest: (1500 - 1000) MiB over 4 sandboxes.
+    assert_eq!(report.density.node_increase.memory_mib, 500);
+    assert_eq!(report.density.node_increase.cpu_millicores, 40);
+    assert!((report.density.node_memory_mib_per_sandbox - 125.0).abs() < f64::EPSILON);
+    assert!((report.density.node_cpu_millicores_per_sandbox - 10.0).abs() < f64::EPSILON);
     assert_eq!(report.idle.memory_mib, 42);
 
     // Every sandbox the benchmark created went through the production

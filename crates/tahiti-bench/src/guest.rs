@@ -12,6 +12,9 @@ use serde_json::Value;
 use crate::{BenchError, BenchErrorCode};
 
 const POLL: Duration = Duration::from_millis(5);
+/// Longer than two Metrics Server resolutions (15 seconds by default), so
+/// the next sample reflects what is running now.
+const METRICS_SETTLE: Duration = Duration::from_secs(45);
 /// Bounds what a guest command may print; output is checked, never stored.
 const MAX_OUTPUT_BYTES: usize = 1 << 20;
 
@@ -45,12 +48,24 @@ pub trait Guest {
     /// Returns `sandbox_not_found` unless exactly one pod exists.
     fn pod(&self, sandbox: &str) -> Result<Value, BenchError>;
 
-    /// The sandbox pod's current CPU and memory use.
+    /// The sandbox pod's current CPU and memory use, as seen by its
+    /// container runtime. Under a VM runtime this is inside the guest.
     ///
     /// # Errors
     ///
     /// Returns `timed_out` when no metrics sample arrives in time.
     fn usage(&self, sandbox: &str) -> Result<Usage, BenchError>;
+
+    /// The whole node's current CPU and memory use, including what a VM
+    /// runtime adds outside its guests.
+    ///
+    /// # Errors
+    ///
+    /// Returns `timed_out` when no metrics sample arrives in time.
+    fn node_usage(&self, node: &str) -> Result<Usage, BenchError>;
+
+    /// Waits until the next metrics sample reflects what is running now.
+    fn settle(&self);
 }
 
 /// The live guest: `kubectl` against the pinned context, in the benchmark
@@ -171,12 +186,33 @@ impl Guest for Kubectl {
             "/apis/metrics.k8s.io/v1beta1/namespaces/{}/pods/{pod}",
             self.namespace
         );
-        let deadline = Instant::now() + self.timeout;
         // Metrics Server publishes a pod's first sample some seconds after it
         // becomes ready.
+        self.sample(&path, parse_usage)
+    }
+
+    fn node_usage(&self, node: &str) -> Result<Usage, BenchError> {
+        if !valid_name(node) {
+            return Err(BenchError::new(BenchErrorCode::SandboxNotFound));
+        }
+        self.sample(
+            &format!("/apis/metrics.k8s.io/v1beta1/nodes/{node}"),
+            parse_node_usage,
+        )
+    }
+
+    fn settle(&self) {
+        thread::sleep(METRICS_SETTLE);
+    }
+}
+
+impl Kubectl {
+    /// Polls a metrics path until it parses, within the timeout.
+    fn sample(&self, path: &str, parse: fn(&[u8]) -> Option<Usage>) -> Result<Usage, BenchError> {
+        let deadline = Instant::now() + self.timeout;
         loop {
-            if let Ok((_elapsed, output)) = self.run(&["get", "--raw", &path])
-                && let Some(usage) = parse_usage(&output)
+            if let Ok((_elapsed, output)) = self.run(&["get", "--raw", path])
+                && let Some(usage) = parse(&output)
             {
                 return Ok(usage);
             }
@@ -215,6 +251,15 @@ pub(crate) fn parse_usage(document: &[u8]) -> Option<Usage> {
     Some(usage)
 }
 
+/// Reads a `NodeMetrics` document.
+pub(crate) fn parse_node_usage(document: &[u8]) -> Option<Usage> {
+    let metrics: Value = serde_json::from_slice(document).ok()?;
+    Some(Usage {
+        cpu_millicores: cpu_millicores(metrics["usage"]["cpu"].as_str()?)?,
+        memory_mib: memory_mib(metrics["usage"]["memory"].as_str()?)?,
+    })
+}
+
 fn cpu_millicores(quantity: &str) -> Option<u64> {
     if let Some(nanos) = quantity.strip_suffix('n') {
         return nanos
@@ -245,7 +290,7 @@ fn memory_mib(quantity: &str) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Usage, parse_usage, valid_name};
+    use super::{Usage, parse_node_usage, parse_usage, valid_name};
 
     #[test]
     fn metrics_quantities_are_summed_across_containers() {
@@ -266,6 +311,14 @@ mod tests {
             None
         );
         assert_eq!(parse_usage(b"not json"), None);
+        assert_eq!(
+            parse_node_usage(br#"{"usage": {"cpu": "1250m", "memory": "2Gi"}}"#),
+            Some(Usage {
+                cpu_millicores: 1_250,
+                memory_mib: 2_048
+            })
+        );
+        assert_eq!(parse_node_usage(br#"{"usage": {}}"#), None);
     }
 
     #[test]
