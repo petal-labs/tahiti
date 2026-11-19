@@ -13,21 +13,30 @@ use crate::{
 
 const POLL: Duration = Duration::from_millis(100);
 
-/// Renders a page in a fresh headless browser and prints its DOM, which
-/// must contain the marker. It needs no network and leaves nothing behind
-/// outside `/tmp`.
-const BROWSER_ARGV: &[&str] = &[
-    "/usr/bin/env",
-    "HOME=/tmp",
-    "/headless-shell/headless-shell",
-    "--headless",
-    "--no-sandbox",
-    "--disable-gpu",
-    "--disable-dev-shm-usage",
-    "--user-data-dir=/tmp/tahiti-bench-browser",
-    "--dump-dom",
-    "data:text/html,<p>tahiti-bench-ready</p>",
-];
+/// Launches a fresh headless browser and waits until its `DevTools` endpoint
+/// answers on loopback, which is when a broker can drive it. It needs no
+/// network, uses a new profile in `/tmp` each time, and removes it.
+const BROWSER_SCRIPT: &str = r#"profile="$(mktemp -d /tmp/tahiti-bench-browser.XXXXXX)"
+HOME=/tmp /headless-shell/headless-shell --no-sandbox --use-gl=angle --use-angle=swiftshader \
+  --disable-dev-shm-usage --user-data-dir="${profile}" --remote-debugging-address=127.0.0.1 \
+  --remote-debugging-port=9223 about:blank >/dev/null 2>&1 &
+browser=$!
+for _attempt in $(seq 1 1200); do
+  if exec 3<>/dev/tcp/127.0.0.1/9223; then
+    printf 'GET /json/version HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n' >&3
+    if grep -q '"Browser"' <&3; then
+      exec 3>&-
+      kill "${browser}"; wait "${browser}"; rm -rf "${profile}"
+      echo tahiti-bench-ready
+      exit 0
+    fi
+    exec 3>&-
+  fi 2>/dev/null
+  sleep 0.025
+done
+kill "${browser}"; wait "${browser}"; rm -rf "${profile}"
+exit 1"#;
+const BROWSER_ARGV: &[&str] = &["/usr/bin/bash", "-c", BROWSER_SCRIPT];
 const BROWSER_MARKER: &str = "tahiti-bench-ready";
 
 /// How many sandboxes reached `Ready` together, and how fast.
@@ -58,7 +67,7 @@ pub struct ProfileReport {
     /// A synced write of `filesystem_mib` to the workspace volume.
     pub filesystem_ms: Distribution,
     pub filesystem_mib_per_s: Distribution,
-    /// A fresh headless browser rendering one page.
+    /// A fresh headless browser launched until its `DevTools` endpoint answers.
     pub browser_ms: Distribution,
     /// One idle workload sandbox.
     pub idle: Usage,
