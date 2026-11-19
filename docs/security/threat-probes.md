@@ -52,8 +52,11 @@ The initial `container-vm` registration is
 `security/fixtures/known-negative.txt` escape sentinel and proves the harness
 can find a known negative fixture without exposing its content in the report.
 
-Future boundary suites should use explicit labels such as `guest-root`, `ssrf`,
-`cross-tenant`, `credential`, `lease`, `browser`, and `node-loss`. A new probe
+Cross-tenant probes of the in-process boundaries (filesystem, network, SSRF,
+credentials, browser, leases, audit, runtime, and node) run in the separate
+`tahiti-red-team` suite, which shares this report schema. See
+[`red-team.md`](red-team.md). Command probes for other boundaries should use
+explicit labels such as `guest-root` and `node-loss`. A new probe
 requires its executable and fixture, an entry in `security/probes.json`, tests
 for its success and failure behavior, and a matching labeled CI job when the
 probe needs a distinct runner or isolation boundary.

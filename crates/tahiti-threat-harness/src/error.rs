@@ -25,7 +25,9 @@ impl HarnessError {
         }
     }
 
-    pub(crate) const fn registry_unavailable() -> Self {
+    /// Creates the stable error used when the registry cannot be read.
+    #[must_use]
+    pub const fn registry_unavailable() -> Self {
         Self {
             code: HarnessErrorCode::RegistryUnavailable,
             message: "probe registry is unavailable",
