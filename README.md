@@ -70,6 +70,7 @@ TAHITI_REQUIRE_CHROMIUM=1 TAHITI_CHROMIUM=<absolute chromium binary> cargo test 
 cargo test -p tahiti-threat-harness --all-targets
 cargo run --quiet -p tahiti-threat-harness --bin threat-harness -- security/probes.json
 cargo test -p tahiti-driver-k8s-spike --all-targets
+./scripts/qualify-kata-profile.sh <exact-kube-context> <namespace> <probe image@sha256:...> <evidence.json>  # live Kata cluster only
 (cd protocol/go && go generate ./... && go test ./...)
 ./tests/petalflow_lifecycle_contract.sh
 ./tests/petalflow_computer_contract.sh
@@ -114,6 +115,10 @@ redaction rules are recorded in
 Digest-pinned, signed, provenance-, SBOM-, and vulnerability-checked image
 admission, revocation, and the CI SBOM and provenance evidence are recorded in
 [`docs/adr/044-image-supply-chain-admission.md`](docs/adr/044-image-supply-chain-admission.md).
+The enforced Kata production profile, its typed ADR-005 development
+alternative, RuntimeClass handler preflight, runtime identity audit,
+compatibility, upgrades, operating limits, and live qualification are in
+[`docs/kata-production-profile.md`](docs/kata-production-profile.md).
 Workload authentication and immutable authorization context decisions are in
 [`docs/adr/002-workload-authentication.md`](docs/adr/002-workload-authentication.md)
 and [`docs/adr/003-authorization-context.md`](docs/adr/003-authorization-context.md).

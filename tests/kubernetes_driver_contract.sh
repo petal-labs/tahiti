@@ -25,7 +25,13 @@ assert_file crates/tahiti-driver-k8s/src/driver.rs
 assert_file crates/tahiti-driver-k8s/src/manifest.rs
 assert_file crates/tahiti-driver-k8s/src/tests.rs
 
-assert_contains crates/tahiti-driver-k8s/src/config.rs 'pub(crate) const RUNTIME_CLASS: &str = "kata-qemu";'
+# Production is the default profile and is pinned to Kata's own handler.
+assert_contains crates/tahiti-driver-k8s/src/config.rs 'Self::with_profile(namespace.into(), RuntimeProfile::Production)'
+[[ "$(grep -c 'Self::Production => "kata-qemu",' "${ROOT_DIR}/crates/tahiti-driver-k8s/src/config.rs")" == 2 ]] ||
+  fail 'the production profile is not pinned to the kata-qemu class and handler'
+# Every create proves the runtime before anything exists.
+[[ "$(grep -c 'self.verify_runtime(' "${ROOT_DIR}/crates/tahiti-driver-k8s/src/driver.rs")" == 2 ]] ||
+  fail 'a create path skips the RuntimeClass preflight'
 assert_contains crates/tahiti-driver-k8s/src/manifest.rs '"apiVersion": "agents.x-k8s.io/v1beta1"'
 assert_contains crates/tahiti-driver-k8s/src/manifest.rs '"automountServiceAccountToken": false'
 assert_contains crates/tahiti-driver-k8s/src/manifest.rs '"hostNetwork": false'
@@ -41,9 +47,30 @@ assert_contains crates/tahiti-driver-k8s/src/driver.rs 'impl ReconcileDriver for
 assert_contains crates/tahiti-driver-k8s/src/manifest.rs '"policyTypes": ["Ingress", "Egress"]'
 assert_contains crates/tahiti-driver-k8s/src/driver.rs 'self.ensure_isolation().await?;'
 
-if grep -REq 'RuntimeClass.*(gvisor|runc)|runtime_class.*(gvisor|runc)' \
-  "${ROOT_DIR}/crates/tahiti-driver-k8s/src"; then
+# ADR-005 permits exactly one non-Kata runtime: gVisor, behind the typed
+# local-development profile in config.rs. No other source names a runtime,
+# and runc is never named at all.
+config="${ROOT_DIR}/crates/tahiti-driver-k8s/src/config.rs"
+[[ "$(grep -c '"gvisor"' "${config}")" == 1 && "$(grep -c '"runsc"' "${config}")" == 1 ]] ||
+  fail 'gVisor is named outside its single ADR-005 profile'
+grep -E '"(gvisor|runsc)"' "${config}" | grep -vq 'Self::LocalDevelopmentGvisor =>' &&
+  fail 'gVisor is reachable outside the local development profile'
+if grep -REl '"(gvisor|runsc|runc)"' "${ROOT_DIR}/crates/tahiti-driver-k8s/src" |
+  grep -Ev '/(config|tests)\.rs$' | grep -q .; then
   fail 'production driver contains a weaker runtime fallback'
 fi
+if grep -Fq '"runc"' "${config}"; then
+  fail 'runc is configurable'
+fi
+
+# The Kata production profile is qualified live and documented (ADR-005).
+assert_file crates/tahiti-driver-k8s/tests/kata_qualification.rs
+assert_file scripts/qualify-kata-profile.sh
+assert_file docs/kata-production-profile.md
+assert_contains scripts/qualify-kata-profile.sh 'kubectl config view --raw --minify --context "${CONTEXT}"'
+assert_contains scripts/qualify-kata-profile.sh '[[ "${handler}" == kata-qemu ]]'
+assert_contains crates/tahiti-driver-k8s/tests/kata_qualification.rs 'observed.guest_kernel, observed.node_kernel,'
+assert_contains docs/adr/005-runtime-selection.md 'docs/kata-production-profile.md'
+assert_contains README.md 'docs/kata-production-profile.md'
 
 printf 'Kubernetes driver contract passed\n'
