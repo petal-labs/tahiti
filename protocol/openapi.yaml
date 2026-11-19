@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: Tahiti Sandbox Protocol
-  version: 1.5.0
+  version: 1.6.0
   description: |
     Versioned control-plane models for Tahiti sandboxes. Tenant identity is
     derived from authenticated transport context and is never accepted in a
@@ -23,20 +23,25 @@ paths:
               $ref: "#/components/schemas/SandboxSpec"
       responses:
         "200":
-          description: Current sandbox status
+          description: >-
+            The claim: the sandbox status and the lease that the data-plane
+            operations must name. A replay of the same Idempotency-Key returns
+            the same lease, even after it was released or expired.
           headers:
             Tahiti-Protocol-Version:
               $ref: "#/components/headers/NegotiatedProtocolVersion"
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/SandboxStatus"
+                $ref: "#/components/schemas/SandboxClaim"
         "400":
           $ref: "#/components/responses/InvalidRequest"
         "401":
           $ref: "#/components/responses/Unauthenticated"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/LeaseConflict"
         "413":
           $ref: "#/components/responses/MessageTooLarge"
         "426":
@@ -80,6 +85,7 @@ paths:
       operationId: execSandbox
       parameters:
         - $ref: "#/components/parameters/RequestedProtocolVersion"
+        - $ref: "#/components/parameters/LeaseId"
       requestBody:
         required: true
         content:
@@ -98,6 +104,8 @@ paths:
           $ref: "#/components/responses/Unauthenticated"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/StaleLease"
         "413":
           $ref: "#/components/responses/MessageTooLarge"
         "426":
@@ -107,6 +115,7 @@ paths:
       operationId: readFile
       parameters:
         - $ref: "#/components/parameters/RequestedProtocolVersion"
+        - $ref: "#/components/parameters/LeaseId"
       requestBody:
         required: true
         content:
@@ -129,6 +138,8 @@ paths:
           $ref: "#/components/responses/Unauthenticated"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/StaleLease"
         "413":
           $ref: "#/components/responses/MessageTooLarge"
         "426":
@@ -138,6 +149,7 @@ paths:
       operationId: listFiles
       parameters:
         - $ref: "#/components/parameters/RequestedProtocolVersion"
+        - $ref: "#/components/parameters/LeaseId"
       requestBody:
         required: true
         content:
@@ -160,6 +172,8 @@ paths:
           $ref: "#/components/responses/Unauthenticated"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/StaleLease"
         "413":
           $ref: "#/components/responses/MessageTooLarge"
         "426":
@@ -173,6 +187,7 @@ paths:
         failure the target is left unchanged. Requires the `fs.write` scope.
       parameters:
         - $ref: "#/components/parameters/RequestedProtocolVersion"
+        - $ref: "#/components/parameters/LeaseId"
         - name: Tahiti-File-Write
           in: header
           required: true
@@ -205,6 +220,8 @@ paths:
           $ref: "#/components/responses/Unauthenticated"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/StaleLease"
         "413":
           $ref: "#/components/responses/MessageTooLarge"
         "426":
@@ -214,6 +231,7 @@ paths:
       operationId: createDirectory
       parameters:
         - $ref: "#/components/parameters/RequestedProtocolVersion"
+        - $ref: "#/components/parameters/LeaseId"
       requestBody:
         required: true
         content:
@@ -236,6 +254,8 @@ paths:
           $ref: "#/components/responses/Unauthenticated"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/StaleLease"
         "413":
           $ref: "#/components/responses/MessageTooLarge"
         "426":
@@ -282,6 +302,18 @@ components:
         minLength: 1
         maxLength: 128
         pattern: "^[A-Za-z0-9._-]+$"
+    LeaseId:
+      name: Tahiti-Lease-Id
+      in: header
+      required: true
+      description: >-
+        The lease from createSandbox that this operation acts under. A server
+        refuses any lease that is not the sandbox's current active lease for
+        the authenticated workload with 409 stale_lease, and refuses
+        data-plane operations negotiated below protocol 1.6. The lease is
+        authorization only: it is never forwarded to the guest.
+      schema:
+        $ref: "#/components/schemas/Identifier"
     RequestedProtocolVersion:
       name: Tahiti-Protocol-Version
       in: header
@@ -326,6 +358,22 @@ components:
             $ref: "#/components/schemas/ErrorEnvelope"
     Forbidden:
       description: The verified workload is not authorized for this resource.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+    LeaseConflict:
+      description: >-
+        The sandbox already has an active lease from another claim; a sandbox
+        has at most one writer.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+    StaleLease:
+      description: >-
+        The named lease is released, expired, superseded, or not this
+        workload's; nothing was done.
       content:
         application/json:
           schema:
@@ -376,6 +424,9 @@ components:
           uniqueItems: true
           items:
             $ref: "#/components/schemas/Scope"
+    SandboxState:
+      type: string
+      enum: [pending, ready, stopped, failed]
     SandboxStatus:
       type: object
       additionalProperties: false
@@ -386,8 +437,24 @@ components:
         sandbox_id:
           $ref: "#/components/schemas/Identifier"
         state:
-          type: string
-          enum: [pending, ready, stopped, failed]
+          $ref: "#/components/schemas/SandboxState"
+    SandboxClaim:
+      type: object
+      additionalProperties: false
+      required: [version, sandbox_id, state, lease_id, expires_at_unix_ms]
+      properties:
+        version:
+          $ref: "#/components/schemas/ProtocolVersion"
+        sandbox_id:
+          $ref: "#/components/schemas/Identifier"
+        state:
+          $ref: "#/components/schemas/SandboxState"
+        lease_id:
+          $ref: "#/components/schemas/Identifier"
+        expires_at_unix_ms:
+          type: integer
+          format: uint64
+          minimum: 1
     Lease:
       type: object
       additionalProperties: false
@@ -664,6 +731,8 @@ components:
         - untrusted_identity
         - forbidden
         - configuration
+        - stale_lease
+        - lease_conflict
     ErrorEnvelope:
       type: object
       additionalProperties: false

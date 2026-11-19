@@ -2,6 +2,7 @@
   "description": "Lists a directory.",
   "operation": "list_files",
   "input": {
+    "lease_id": "lease_list",
     "request": {
       "version": {
         "major": 1,
@@ -18,7 +19,8 @@
     "method": "POST",
     "path": "/v1/files/list",
     "headers": {
-      "tahiti-protocol-version": "1.5",
+      "tahiti-protocol-version": "1.6",
+      "tahiti-lease-id": "lease_list",
       "content-type": "application/json"
     },
     "json": {
@@ -36,7 +38,7 @@
   "response": {
     "status": 200,
     "headers": {
-      "tahiti-protocol-version": "1.5",
+      "tahiti-protocol-version": "1.6",
       "content-type": "application/json"
     },
     "json": {

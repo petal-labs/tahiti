@@ -50,6 +50,30 @@ impl Validate for SandboxStatus {
     }
 }
 
+/// The answer to `createSandbox`: the sandbox status and the lease that the
+/// data-plane operations name in `Tahiti-Lease-Id`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SandboxClaim {
+    pub version: ProtocolVersion,
+    pub sandbox_id: String,
+    pub state: SandboxState,
+    pub lease_id: String,
+    pub expires_at_unix_ms: u64,
+}
+
+impl Validate for SandboxClaim {
+    fn validate(&self) -> Result<(), ProtocolError> {
+        self.version.validate()?;
+        validate_identifier(&self.sandbox_id)?;
+        validate_identifier(&self.lease_id)?;
+        if self.expires_at_unix_ms == 0 {
+            return Err(ProtocolError::invalid_request());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Lease {

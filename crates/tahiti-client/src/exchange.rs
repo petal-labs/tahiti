@@ -13,13 +13,14 @@ use crate::{ClientError, ClientErrorKind, endpoint::Endpoint};
 
 pub(crate) const VERSION_HEADER: &str = "tahiti-protocol-version";
 
-/// What a successful response must look like.
+/// What a successful response must look like: its status, a JSON body or
+/// none, and the lowest negotiated minor the operation accepts.
 #[derive(Clone, Copy)]
 pub(crate) enum Expect {
     /// The status and a JSON body.
-    Json(StatusCode),
+    Json(StatusCode, u16),
     /// The status and no body.
-    Empty(StatusCode),
+    Empty(StatusCode, u16),
 }
 
 /// Sends one request on its own connection and returns the checked success
@@ -80,9 +81,9 @@ async fn read_bounded(body: hyper::body::Incoming) -> Result<Bytes, ClientError>
 /// their stable error.
 fn accept(parts: &Parts, body: Bytes, expect: Expect) -> Result<Bytes, ClientError> {
     let malformed = || ClientError::of(ClientErrorKind::MalformedResponse);
-    let (status, json) = match expect {
-        Expect::Json(status) => (status, true),
-        Expect::Empty(status) => (status, false),
+    let (status, json, min_minor) = match expect {
+        Expect::Json(status, min_minor) => (status, true, min_minor),
+        Expect::Empty(status, min_minor) => (status, false, min_minor),
     };
     if parts.status == StatusCode::UPGRADE_REQUIRED {
         return Err(ClientError::of(ClientErrorKind::IncompatibleVersion));
@@ -97,7 +98,7 @@ fn accept(parts: &Parts, body: Bytes, expect: Expect) -> Result<Bytes, ClientErr
     if parts.status != status {
         return Err(malformed());
     }
-    negotiated(&parts.headers)?;
+    negotiated(&parts.headers, min_minor)?;
     let shaped = if json {
         is_json(&parts.headers)
     } else {
@@ -110,8 +111,10 @@ fn accept(parts: &Parts, body: Bytes, expect: Expect) -> Result<Bytes, ClientErr
 }
 
 /// The negotiated version must be this major and at most this minor: the
-/// server selects the lower of the two minors.
-fn negotiated(headers: &HeaderMap) -> Result<(), ClientError> {
+/// server selects the lower of the two minors. Below `min_minor` the server
+/// lacks a guarantee the operation depends on, which is an incompatible
+/// version.
+fn negotiated(headers: &HeaderMap, min_minor: u16) -> Result<(), ClientError> {
     let malformed = || ClientError::of(ClientErrorKind::MalformedResponse);
     let value = headers
         .get(VERSION_HEADER)
@@ -130,6 +133,9 @@ fn negotiated(headers: &HeaderMap) -> Result<(), ClientError> {
     }
     if minor > PROTOCOL_MINOR {
         return Err(malformed());
+    }
+    if minor < min_minor {
+        return Err(ClientError::of(ClientErrorKind::IncompatibleVersion));
     }
     Ok(())
 }

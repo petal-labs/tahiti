@@ -62,11 +62,12 @@ How the nodes keep model output out of the lifecycle:
 
 ### Claim keys
 
-`ClaimKey(run ID, acquire node ID)` is `pf.` followed by the SHA-256 of the
-pair, in hex:
+`ClaimKey(run ID, acquire node ID, generation)` is `pf.` followed by the
+SHA-256 of the three, in hex:
 - it fits the protocol's key alphabet and length;
-- it depends only on the run and the node, so a retried node, rerun, resumed
-  run, or recovery sweep names the same claim;
+- a retried node within a worker generation names the same claim;
+- each resume is a new generation with its own keys (ADR-041), because
+  Tahiti replays a key's original lease even after it was released;
 - create deduplicates on it, and release finds the claim by it;
 - the server scopes keys by the authenticated tenant and workspace.
 
@@ -95,9 +96,12 @@ The release phase:
 
 A worker that dies before the Guard returns leaves its claims live until
 their server-side lease expires; the lease is the last line of defense.
-`Guard.Resume` on the next worker releases them when the resumed run ends.
-`Guard.Sweep` releases the claims of a run that will not continue. Both can
-rebuild the claim keys from the run ID and graph alone, without saved state.
+ADR-041 supersedes this section's original design. The Guard records each
+run's worker generations and claims in a `Binding`. `Guard.Resume` takes
+the next generation by compare-and-swap, and releases the earlier
+generations' claims before claiming again. `Guard.Sweep` releases the claims
+of a run that will not continue, and supersedes any worker still running
+it.
 
 ### Correlation
 
@@ -114,8 +118,9 @@ the run ID on any `tahiti.*` event emitted without one, such as the
 `computer` tool's audit events (ADR-040), which run where the run ID is not
 visible.
 
-Events carry only the sandbox ID, its state, and, for failures, the client's
-stable error kind. They never carry error text or claim keys.
+Events carry only the sandbox ID, its state, the worker generation, and, for
+failures, the client's stable error kind (with the server's code, such as
+`server:stale_lease`). They never carry error text, claim keys, or leases.
 
 ## Consequences
 

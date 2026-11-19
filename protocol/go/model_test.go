@@ -46,6 +46,11 @@ func TestGeneratedModelsReadGoldenProtocolValues(t *testing.T) {
 		t.Fatalf("unexpected lease: %#v", lease)
 	}
 
+	claim := readFixture[SandboxClaim](t, "sandbox-claim.json")
+	if claim.LeaseId != "lease_01" || claim.State != Ready || claim.ExpiresAtUnixMs != 1_794_787_200_000 {
+		t.Fatalf("unexpected sandbox claim: %#v", claim)
+	}
+
 	execRequest := readFixture[ExecRequest](t, "exec-request.json")
 	if len(execRequest.Argv) != 2 || execRequest.Argv[1] != "hello" ||
 		execRequest.Cwd == nil || *execRequest.Cwd != "src" {
@@ -127,6 +132,8 @@ func TestGeneratedEnumsValidateKnownValues(t *testing.T) {
 		ErrorCodeInvalidRequest,
 		ErrorCodeMessageTooLarge,
 		ErrorCodeMissingCredential,
+		ErrorCodeLeaseConflict,
+		ErrorCodeStaleLease,
 		ErrorCodeUntrustedIdentity,
 	} {
 		if !code.Valid() {
@@ -137,12 +144,12 @@ func TestGeneratedEnumsValidateKnownValues(t *testing.T) {
 		t.Fatal("unknown error code must be invalid")
 	}
 
-	for _, state := range []SandboxStatusState{Failed, Pending, Ready, Stopped} {
+	for _, state := range []SandboxState{Failed, Pending, Ready, Stopped} {
 		if !state.Valid() {
 			t.Fatalf("generated sandbox state should be valid: %q", state)
 		}
 	}
-	if SandboxStatusState("unknown").Valid() {
+	if SandboxState("unknown").Valid() {
 		t.Fatal("unknown sandbox state must be invalid")
 	}
 }

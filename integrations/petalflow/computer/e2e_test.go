@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -23,11 +24,16 @@ import (
 	tahiti "github.com/petal-labs/tahiti/protocol/go/client"
 )
 
-// tahitiServer answers the protocol and records what reached it.
+// tahitiServer answers the protocol and records what reached it. Like a
+// 1.6 server, it refuses any data-plane call whose lease is not the
+// sandbox's current one.
 type tahitiServer struct {
 	mu       sync.Mutex
 	requests []string
 	bodies   map[string]map[string]any
+	current  string
+	leases   []string
+	claims   int
 }
 
 func (s *tahitiServer) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
@@ -41,25 +47,40 @@ func (s *tahitiServer) ServeHTTP(writer http.ResponseWriter, request *http.Reque
 		_ = json.Unmarshal(body, &decoded)
 	}
 	s.bodies[request.URL.Path] = decoded
-	s.mu.Unlock()
-
-	writer.Header().Set("Tahiti-Protocol-Version", "1.5")
-	version := map[string]any{"major": 1, "minor": 5}
+	writer.Header().Set("Tahiti-Protocol-Version", "1.6")
+	version := map[string]any{"major": 1, "minor": 6}
+	if strings.HasPrefix(request.URL.Path, "/v1/exec") || strings.HasPrefix(request.URL.Path, "/v1/files/") {
+		lease := request.Header.Get("Tahiti-Lease-Id")
+		s.leases = append(s.leases, lease)
+		if lease == "" || lease != s.current {
+			s.mu.Unlock()
+			writer.Header().Set("Content-Type", "application/json")
+			writer.WriteHeader(http.StatusConflict)
+			_ = json.NewEncoder(writer).Encode(map[string]any{"version": version, "code": "stale_lease", "message": "lease is stale"})
+			return
+		}
+	}
 	var reply map[string]any
 	switch {
+	case request.URL.Path == "/v1/sandboxes":
+		s.claims++
+		s.current = fmt.Sprintf("lease_%02d", s.claims)
+		reply = map[string]any{"version": version, "sandbox_id": "sbx_01", "state": "ready", "lease_id": s.current, "expires_at_unix_ms": 1}
+	case strings.HasSuffix(request.URL.Path, "/release"):
+		s.current = ""
+		reply = map[string]any{"version": version, "sandbox_id": "sbx_01", "state": "stopped"}
 	case request.URL.Path == "/v1/exec":
+		s.mu.Unlock()
 		writer.WriteHeader(http.StatusAccepted)
 		return
-	case request.URL.Path == "/v1/sandboxes":
-		reply = map[string]any{"version": version, "sandbox_id": "sbx_01", "state": "ready"}
-	case strings.HasSuffix(request.URL.Path, "/release"):
-		reply = map[string]any{"version": version, "sandbox_id": "sbx_01", "state": "stopped"}
 	case request.URL.Path == "/v1/files/write":
 		reply = map[string]any{"version": version, "size": decoded["size"], "sha256": decoded["sha256"], "modified_unix_ms": 1}
 	default:
+		s.mu.Unlock()
 		writer.WriteHeader(http.StatusNotFound)
 		return
 	}
+	s.mu.Unlock()
 	writer.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(writer).Encode(reply)
 }
@@ -152,7 +173,7 @@ func run(t *testing.T, client *tahiti.Client, g graph.Graph, runID string) (*rec
 	opts := runtime.DefaultRunOptions()
 	opts.RunID = runID
 	opts.EventHandler = events.handle
-	_, err := lifecycle.Guard{Sandboxes: client}.Run(allowComputer(), runtime.NewRuntime(), g, nil, opts)
+	_, err := lifecycle.Guard{Sandboxes: client, Bindings: lifecycle.NewMemoryBindings(4)}.Run(allowComputer(), runtime.NewRuntime(), g, nil, opts)
 	return events, err
 }
 
@@ -180,6 +201,9 @@ func TestAnAgentRunExecutesAndWritesThroughPolicyAndTheClient(t *testing.T) {
 	}
 	if write := server.bodies["/v1/files/write"]; write["path"] != "notes.txt" || write["scopes"].([]any)[0] != "fs.write" {
 		t.Fatalf("write header: %v", write)
+	}
+	if strings.Join(server.leases, ",") != "lease_01,lease_01" {
+		t.Fatalf("data-plane calls must act under the run's lease: %v", server.leases)
 	}
 	completed := events.of(computer.EventCompleted)
 	if len(completed) != 2 {
@@ -239,7 +263,7 @@ func TestAnOperatorApprovalFlowsThroughPetalFlowExactlyOnce(t *testing.T) {
 	opts := runtime.DefaultRunOptions()
 	opts.RunID = "run-approved"
 	opts.EventHandler = events.handle
-	if _, err := (lifecycle.Guard{Sandboxes: client}).Run(ctx, runtime.NewRuntime(), g, nil, opts); err != nil {
+	if _, err := (lifecycle.Guard{Sandboxes: client, Bindings: lifecycle.NewMemoryBindings(4)}).Run(ctx, runtime.NewRuntime(), g, nil, opts); err != nil {
 		t.Fatal(err)
 	}
 	if len(asked) != 1 || asked[0] != "computer.exec" {
@@ -290,7 +314,7 @@ func TestAReplayedApprovalForOtherArgumentsNeverReachesTheGuest(t *testing.T) {
 	opts := runtime.DefaultRunOptions()
 	opts.RunID = "run-replayed"
 	opts.EventHandler = events.handle
-	if _, err := (lifecycle.Guard{Sandboxes: client}).Run(ctx, runtime.NewRuntime(), g, nil, opts); err == nil {
+	if _, err := (lifecycle.Guard{Sandboxes: client, Bindings: lifecycle.NewMemoryBindings(4)}).Run(ctx, runtime.NewRuntime(), g, nil, opts); err == nil {
 		t.Fatal("an approval for other arguments must fail the run")
 	}
 	if server.paths() != "/v1/sandboxes,/v1/sandboxes/sbx_01/release" {
@@ -303,5 +327,29 @@ func TestAReplayedApprovalForOtherArgumentsNeverReachesTheGuest(t *testing.T) {
 	build := computer.ArgumentsDigest("exec", map[string]any{"argv": []any{"/usr/bin/cargo", "build"}})
 	if err := approvals.Claim(context.Background(), "apr_build", "computer.exec", build); !errors.Is(err, computer.ErrApprovalReplayed) {
 		t.Fatalf("the misused approval must be spent: %v", err)
+	}
+}
+
+// Once the run releases its sandbox it holds no lease, so a later tool call
+// is refused before it reaches Tahiti.
+func TestAToolCallAfterReleaseHasNoLeaseAndNeverReachesTheGuest(t *testing.T) {
+	server, client, governed := setup(t)
+	g, err := graph.NewGraphBuilder("released").
+		AddNode(lifecycle.NewAcquireNode("acquire", lifecycle.AcquireConfig{SandboxID: "sbx_01", Image: "img", Scopes: []string{}}, client)).
+		Edge(lifecycle.NewReleaseNode("release", lifecycle.ReleaseConfig{Acquire: "acquire"}, client)).
+		Edge(toolNode(t, governed, "late", "computer.exec", map[string]any{"argv": []any{"/usr/bin/cargo", "build"}})).
+		Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	events, err := run(t, client, g, "run-released")
+	if err == nil {
+		t.Fatal("a call after release must fail the run")
+	}
+	if strings.Contains(server.paths(), "/v1/exec") {
+		t.Fatalf("a call without a lease reached Tahiti: %s", server.paths())
+	}
+	if denied := events.of(computer.EventDenied); len(denied) != 1 || denied[0].Payload["error_code"] != computer.CodeLeaseUnavailable {
+		t.Fatalf("denial events: %+v", denied)
 	}
 }

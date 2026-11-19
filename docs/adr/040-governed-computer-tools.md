@@ -124,8 +124,15 @@ Each step below runs before anything reaches Tahiti:
      action, is `approval_not_granted`. So is one recorded for other
      arguments, and that attempt spends the approval;
    - an approval is claimed once; reuse is `approval_replayed`.
-5. **Protocol.** The Tahiti client validates the request again and sends it.
-   Tahiti authorizes it by mutual TLS and lease.
+5. **Protocol.** The Tahiti client validates the request again and sends it
+   under the run's lease. Tahiti authorizes it by mutual TLS and lease.
+
+Between the inputs and the policy, the tool takes the lease the run holds
+on its sandbox from the lifecycle Guard's session (ADR-041). Outside a
+Guard, before the sandbox is acquired, or after it is released, there is no
+lease. The tool then refuses with `lease_unavailable`, before policy and
+approval, so no approval is spent. A worker that a resume superseded is
+refused by Tahiti as `tahiti_error: server:stale_lease`.
 
 The sandbox comes from configuration, and the scope from the action, never
 from the model. The adapter imports no HTTP or process package; a contract
@@ -171,7 +178,7 @@ be used again, so the action needs a fresh approval. That fails closed.
 
 ### Results and limits
 
-- **exec** returns `accepted: true` only. Protocol 1.5's exec is unary and
+- **exec** returns `accepted: true` only. Protocol 1.6's exec is unary and
   has no output stream, so programs report through workspace files.
 - **read_file** returns at most 32,768 bytes per call: `text` for UTF-8,
   otherwise `data_base64`, with the offset, size, and end-of-file flag.
@@ -192,6 +199,7 @@ Errors carry a stable code:
 - `approval_not_granted`
 - `approval_replayed`
 - `approval_unavailable`
+- `lease_unavailable`
 - `tahiti_error`
 
 A `tahiti_error` also carries the client's stable kind, such as

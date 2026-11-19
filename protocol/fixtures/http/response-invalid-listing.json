@@ -2,6 +2,7 @@
   "description": "Responses are validated, not only parsed: listings must be sorted.",
   "operation": "list_files",
   "input": {
+    "lease_id": "lease_01",
     "request": {
       "version": {
         "major": 1,
@@ -18,7 +19,8 @@
     "method": "POST",
     "path": "/v1/files/list",
     "headers": {
-      "tahiti-protocol-version": "1.5",
+      "tahiti-protocol-version": "1.6",
+      "tahiti-lease-id": "lease_01",
       "content-type": "application/json"
     },
     "json": {
@@ -36,7 +38,7 @@
   "response": {
     "status": 200,
     "headers": {
-      "tahiti-protocol-version": "1.5",
+      "tahiti-protocol-version": "1.6",
       "content-type": "application/json"
     },
     "json": {

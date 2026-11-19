@@ -31,19 +31,22 @@ type fakeTahiti struct {
 
 func newFake() *fakeTahiti { return &fakeTahiti{live: map[string]string{}} }
 
-func (f *fakeTahiti) CreateSandbox(ctx context.Context, key string, spec tahiti.SandboxSpec) (tahiti.SandboxStatus, error) {
+func (f *fakeTahiti) CreateSandbox(ctx context.Context, key string, spec tahiti.SandboxSpec) (tahiti.SandboxClaim, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if ctx.Err() != nil {
-		return tahiti.SandboxStatus{}, &tahiti.Error{Kind: tahiti.KindCancelled}
+		return tahiti.SandboxClaim{}, &tahiti.Error{Kind: tahiti.KindCancelled}
 	}
 	f.creates = append(f.creates, key)
 	f.specs = append(f.specs, spec)
 	f.live[key] = spec.SandboxId
 	if f.failAfterClaim {
-		return tahiti.SandboxStatus{}, &tahiti.Error{Kind: tahiti.KindTransport}
+		return tahiti.SandboxClaim{}, &tahiti.Error{Kind: tahiti.KindTransport}
 	}
-	return tahiti.SandboxStatus{Version: spec.Version, SandboxId: spec.SandboxId, State: tahiti.SandboxReady}, nil
+	return tahiti.SandboxClaim{
+		Version: spec.Version, SandboxId: spec.SandboxId, State: tahiti.SandboxReady,
+		LeaseId: "lease_01", ExpiresAtUnixMs: 1,
+	}, nil
 }
 
 func (f *fakeTahiti) ReleaseSandbox(ctx context.Context, key, sandboxID string) (tahiti.SandboxStatus, error) {
@@ -82,6 +85,11 @@ func lifecycleGraph(t *testing.T, sandboxes Sandboxes, work func(context.Context
 		t.Fatal(err)
 	}
 	return g
+}
+
+// guardFor is a Guard with its own binding store.
+func guardFor(sandboxes Sandboxes) Guard {
+	return Guard{Sandboxes: sandboxes, Bindings: NewMemoryBindings(64)}
 }
 
 func passThrough(_ context.Context, env *core.Envelope) (*core.Envelope, error) { return env, nil }
@@ -126,14 +134,14 @@ func TestAGuardedRunClaimsAndReleasesWithCorrelatedEvents(t *testing.T) {
 		return env, nil
 	})
 	events := &recorder{}
-	guard := Guard{Sandboxes: fake}
+	guard := guardFor(fake)
 	if _, err := guard.Run(context.Background(), runtime.NewRuntime(), g, nil, options("run-ok", events)); err != nil {
 		t.Fatal(err)
 	}
 	if fake.liveClaims() != 0 {
 		t.Fatal("the claim outlived the run")
 	}
-	if len(fake.creates) != 1 || fake.creates[0] != ClaimKey("run-ok", "acquire") {
+	if len(fake.creates) != 1 || fake.creates[0] != ClaimKey("run-ok", "acquire", 1) {
 		t.Fatalf("claims made: %v", fake.creates)
 	}
 	if sandbox, _ := sawSandbox.(map[string]any); sandbox["sandbox_id"] != "sbx_01" || sandbox["state"] != "ready" {
@@ -183,7 +191,7 @@ func TestEveryTerminalPathReleasesTheClaim(t *testing.T) {
 					return nil, ctx.Err()
 				}
 			}
-			_, err := Guard{Sandboxes: fake}.Run(ctx, runtime.NewRuntime(), lifecycleGraph(t, fake, work), nil, options("run-"+name, nil))
+			_, err := guardFor(fake).Run(ctx, runtime.NewRuntime(), lifecycleGraph(t, fake, work), nil, options("run-"+name, nil))
 			if err == nil {
 				t.Fatal("the run should fail")
 			}
@@ -195,7 +203,7 @@ func TestEveryTerminalPathReleasesTheClaim(t *testing.T) {
 
 	t.Run("runtime panic", func(t *testing.T) {
 		fake := newFake()
-		fake.live[ClaimKey("run-panic", "acquire")] = "sbx_01"
+		fake.live[ClaimKey("run-panic", "acquire", 1)] = "sbx_01"
 		defer func() {
 			if recover() == nil {
 				t.Fatal("the panic must propagate after release")
@@ -204,7 +212,7 @@ func TestEveryTerminalPathReleasesTheClaim(t *testing.T) {
 				t.Fatal("a runtime panic leaked a live claim")
 			}
 		}()
-		_, _ = Guard{Sandboxes: fake}.Run(context.Background(), panickingRuntime{}, lifecycleGraph(t, fake, passThrough), nil, options("run-panic", nil))
+		_, _ = guardFor(fake).Run(context.Background(), panickingRuntime{}, lifecycleGraph(t, fake, passThrough), nil, options("run-panic", nil))
 	})
 }
 
@@ -212,7 +220,7 @@ func TestAFailedAcquireThatClaimedIsStillReleased(t *testing.T) {
 	fake := newFake()
 	fake.failAfterClaim = true
 	events := &recorder{}
-	_, err := Guard{Sandboxes: fake}.Run(context.Background(), runtime.NewRuntime(), lifecycleGraph(t, fake, passThrough), nil, options("run-lost-reply", events))
+	_, err := guardFor(fake).Run(context.Background(), runtime.NewRuntime(), lifecycleGraph(t, fake, passThrough), nil, options("run-lost-reply", events))
 	if err == nil || fake.liveClaims() != 0 {
 		t.Fatalf("err=%v live=%d", err, fake.liveClaims())
 	}
@@ -227,10 +235,18 @@ func TestRetriesAndRerunsReuseOneClaim(t *testing.T) {
 	node := NewAcquireNode("acquire", sandboxConfig, fake)
 	env := core.NewEnvelope()
 	env.Trace.RunID = "run-retry"
+	guard := guardFor(fake)
+	if err := guard.Bindings.Create(context.Background(), Binding{Version: BindingVersion, RunID: "run-retry", Generation: 1, Revision: 1}); err != nil {
+		t.Fatal(err)
+	}
+	ctx := withSession(context.Background(), guard.session("run-retry", 1))
 	for range 3 {
-		if _, err := node.Run(context.Background(), env); err != nil {
+		if _, err := node.Run(ctx, env); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if lease, ok := LeaseFor(ctx, "sbx_01"); !ok || lease != "lease_01" {
+		t.Fatalf("the run does not hold its lease: %q", lease)
 	}
 	if len(fake.creates) != 3 || fake.creates[0] != fake.creates[1] || fake.creates[1] != fake.creates[2] {
 		t.Fatalf("retries used different keys: %v", fake.creates)
@@ -238,39 +254,72 @@ func TestRetriesAndRerunsReuseOneClaim(t *testing.T) {
 	if fake.liveClaims() != 1 {
 		t.Fatalf("retries made %d claims", fake.liveClaims())
 	}
-	if ClaimKey("run-retry", "acquire") == ClaimKey("run-other", "acquire") ||
-		ClaimKey("run-retry", "acquire") == ClaimKey("run-retry", "acquire_2") {
+	if ClaimKey("run-retry", "acquire", 1) == ClaimKey("run-other", "acquire", 1) ||
+		ClaimKey("run-retry", "acquire", 1) == ClaimKey("run-retry", "acquire_2", 1) {
 		t.Fatal("claim keys must differ across runs and nodes")
 	}
-	if _, err := node.Run(context.Background(), core.NewEnvelope()); !errors.Is(err, ErrNoRun) {
+	if _, err := node.Run(ctx, core.NewEnvelope()); !errors.Is(err, ErrNoRun) {
 		t.Fatalf("an acquire outside a run must fail closed: %v", err)
+	}
+	other := core.NewEnvelope()
+	other.Trace.RunID = "run-other"
+	if _, err := node.Run(ctx, other); err == nil {
+		t.Fatal("an acquire in another run's Guard must fail closed")
 	}
 }
 
 func TestACrashedRunIsReleasedBySweepOrResume(t *testing.T) {
-	fake := newFake()
-	g := lifecycleGraph(t, fake, func(context.Context, *core.Envelope) (*core.Envelope, error) {
-		return nil, errors.New("worker lost")
-	})
-	// No Guard: the worker died before it could release.
-	_, _ = runtime.NewRuntime().Run(context.Background(), g, nil, options("run-crashed", nil))
-	if fake.liveClaims() != 1 {
-		t.Fatalf("setup: expected the crash to leave one claim, got %d", fake.liveClaims())
-	}
-	if err := (Guard{Sandboxes: fake}).Sweep(context.Background(), g, "run-crashed", nil); err != nil {
-		t.Fatal(err)
-	}
-	if fake.liveClaims() != 0 {
-		t.Fatal("sweep left the abandoned claim live")
-	}
-
-	fake.live[ClaimKey("run-resumed", "acquire")] = "sbx_01"
-	resumed := resumingRuntime{}
-	if _, err := (Guard{Sandboxes: fake}).Resume(context.Background(), resumed, g, "run-resumed", options("", nil)); err != nil {
-		t.Fatal(err)
-	}
-	if fake.liveClaims() != 0 {
-		t.Fatal("resume left the claim live")
+	for _, recovery := range []string{"sweep", "resume"} {
+		t.Run(recovery, func(t *testing.T) {
+			fake := newFake()
+			stalled, wake := make(chan struct{}), make(chan struct{})
+			g := lifecycleGraph(t, fake, func(context.Context, *core.Envelope) (*core.Envelope, error) {
+				close(stalled)
+				<-wake
+				return nil, errors.New("worker lost")
+			})
+			guard := guardFor(fake)
+			old := make(chan error, 1)
+			go func() {
+				_, err := guard.Run(context.Background(), runtime.NewRuntime(), g, nil, options("run-crashed", nil))
+				old <- err
+			}()
+			<-stalled
+			if fake.liveClaims() != 1 {
+				t.Fatalf("setup: expected the stalled worker to hold one claim, got %d", fake.liveClaims())
+			}
+			var err error
+			if recovery == "sweep" {
+				err = guard.Sweep(context.Background(), g, "run-crashed", nil)
+			} else {
+				_, err = guard.Resume(context.Background(), resumingRuntime{}, g, "run-crashed", options("", nil))
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if fake.liveClaims() != 0 {
+				t.Fatalf("%s left a claim live", recovery)
+			}
+			binding, _ := guard.Bindings.Load(context.Background(), "run-crashed")
+			if binding.Generation != 2 {
+				t.Fatalf("%s did not supersede the stalled worker: generation %d", recovery, binding.Generation)
+			}
+			close(wake)
+			<-old
+			if fake.liveClaims() != 0 {
+				t.Fatal("the stalled worker claimed again after it was superseded")
+			}
+			if recovery == "sweep" {
+				// A swept run holds nothing, so even a later resume claims nothing.
+				creates := len(fake.creates)
+				if _, err := guard.Resume(context.Background(), resumingRuntime{}, g, "run-crashed", options("", nil)); err != nil {
+					t.Fatal(err)
+				}
+				if len(fake.creates) != creates {
+					t.Fatalf("a swept run was claimed again: %v", fake.creates[creates:])
+				}
+			}
+		})
 	}
 }
 
@@ -290,7 +339,7 @@ func TestTransientReleaseFailuresAreRetriedAndPersistentOnesReported(t *testing.
 	fake := newFake()
 	fake.releaseFailures = 2
 	g := lifecycleGraph(t, fake, passThrough)
-	guard := Guard{Sandboxes: fake, ReleaseAttempts: 3}
+	guard := Guard{Sandboxes: fake, Bindings: NewMemoryBindings(4), ReleaseAttempts: 3}
 	if _, err := guard.Run(context.Background(), runtime.NewRuntime(), g, nil, options("run-flaky", nil)); err == nil {
 		t.Fatal("the release node's transport failure fails the run")
 	}
@@ -302,7 +351,7 @@ func TestTransientReleaseFailuresAreRetriedAndPersistentOnesReported(t *testing.
 	fake.releaseFailures = 100
 	events := &recorder{}
 	g = lifecycleGraph(t, fake, passThrough)
-	guard = Guard{Sandboxes: fake, ReleaseAttempts: 2, ReleaseTimeout: time.Second}
+	guard = Guard{Sandboxes: fake, Bindings: NewMemoryBindings(4), ReleaseAttempts: 2, ReleaseTimeout: time.Second}
 	_, err := guard.Run(context.Background(), runtime.NewRuntime(), g, nil, options("run-down", events))
 	if err == nil || !strings.Contains(err.Error(), "release sandbox claim of acquire") {
 		t.Fatalf("a persistent release failure must be reported: %v", err)
@@ -332,7 +381,7 @@ func TestModelOutputCannotReshapeTheSandbox(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := (Guard{Sandboxes: fake}).Run(context.Background(), runtime.NewRuntime(), g, nil, options("run-injected", nil)); err != nil {
+	if _, err := guardFor(fake).Run(context.Background(), runtime.NewRuntime(), g, nil, options("run-injected", nil)); err != nil {
 		t.Fatal(err)
 	}
 	spec := fake.specs[0]
@@ -340,7 +389,7 @@ func TestModelOutputCannotReshapeTheSandbox(t *testing.T) {
 		t.Fatalf("model output reshaped the request: %+v", spec)
 	}
 	for _, key := range fake.creates {
-		if key != ClaimKey("run-injected", "acquire") {
+		if key != ClaimKey("run-injected", "acquire", 1) {
 			t.Fatalf("model output chose the claim key: %s", key)
 		}
 	}
@@ -410,7 +459,7 @@ func TestDefinitionsAreClosedAndChecked(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := (Guard{Sandboxes: fake}).Run(context.Background(), runtime.NewRuntime(), g, nil, options("run-hydrated", nil)); err != nil {
+	if _, err := guardFor(fake).Run(context.Background(), runtime.NewRuntime(), g, nil, options("run-hydrated", nil)); err != nil {
 		t.Fatal(err)
 	}
 	if fake.liveClaims() != 0 || len(fake.creates) != 1 {
@@ -423,7 +472,7 @@ func TestDefinitionsAreClosedAndChecked(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := (Guard{Sandboxes: fake}).Run(context.Background(), runtime.NewRuntime(), orphan, nil, options("run-orphan", nil)); err == nil {
+	if _, err := guardFor(fake).Run(context.Background(), runtime.NewRuntime(), orphan, nil, options("run-orphan", nil)); err == nil {
 		t.Fatal("a release that names no acquire node must not run")
 	}
 }
@@ -457,7 +506,7 @@ func TestTheGuardCorrelatesTahitiEventsWithTheRun(t *testing.T) {
 		decorated = true
 		return next
 	}
-	if _, err := (Guard{Sandboxes: fake}).Run(context.Background(), runtime.NewRuntime(), g, nil, opts); err != nil {
+	if _, err := guardFor(fake).Run(context.Background(), runtime.NewRuntime(), g, nil, opts); err != nil {
 		t.Fatal(err)
 	}
 	if !decorated {

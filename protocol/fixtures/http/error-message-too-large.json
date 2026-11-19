@@ -2,6 +2,7 @@
   "description": "The server's size refusal is reported by code.",
   "operation": "exec",
   "input": {
+    "lease_id": "lease_01",
     "request": {
       "version": {
         "major": 1,
@@ -23,7 +24,8 @@
     "method": "POST",
     "path": "/v1/exec",
     "headers": {
-      "tahiti-protocol-version": "1.5",
+      "tahiti-protocol-version": "1.6",
+      "tahiti-lease-id": "lease_01",
       "content-type": "application/json"
     },
     "json": {
@@ -46,7 +48,7 @@
   "response": {
     "status": 413,
     "headers": {
-      "tahiti-protocol-version": "1.5",
+      "tahiti-protocol-version": "1.6",
       "content-type": "application/json"
     },
     "json": {

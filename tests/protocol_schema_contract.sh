@@ -20,7 +20,8 @@ for file in \
   crates/tahiti-client/src/lib.rs \
   crates/tahiti-client/tests/conformance.rs \
   docs/adr/009-control-protocol.md \
-  docs/adr/038-protocol-clients.md; do
+  docs/adr/038-protocol-clients.md \
+  docs/adr/041-lease-fenced-durable-resume.md; do
   [[ -f "${ROOT_DIR}/${file}" ]] || fail "missing ${file}"
 done
 
@@ -30,6 +31,12 @@ grep -Fq '#/components/parameters/IdempotencyKey' "${ROOT_DIR}/protocol/openapi.
   fail 'sandbox acquisition does not require an idempotency key'
 [[ "$(grep -Ec '^[[:space:]]+additionalProperties: false$' "${ROOT_DIR}/protocol/openapi.yaml")" -ge 6 ]] ||
   fail 'public object schemas are not closed'
+# Every data-plane operation names the lease it acts under (ADR-041).
+[[ "$(grep -Fc -- '- $ref: "#/components/parameters/LeaseId"' "${ROOT_DIR}/protocol/openapi.yaml")" -eq 5 ]] ||
+  fail 'a data-plane operation does not require Tahiti-Lease-Id'
+for code in stale_lease lease_conflict; do
+  grep -Eq "^[[:space:]]+- ${code}$" "${ROOT_DIR}/protocol/openapi.yaml" || fail "missing error code ${code}"
+done
 
 if grep -R -Eq 'tenant_?id' "${ROOT_DIR}/protocol/openapi.yaml" \
   "${ROOT_DIR}/crates/tahiti-protocol/src" "${ROOT_DIR}/crates/tahiti-client/src" \
@@ -46,7 +53,9 @@ done
 [[ "$(find "${ROOT_DIR}/protocol/fixtures/http" -name '*.json' | wc -l)" -ge 30 ]] ||
   fail 'shared golden HTTP exchanges are missing'
 for fixture in incompatible-major-426 response-too-large response-unknown-field \
-  request-tenant-field request-sandbox-tenant-field; do
+  request-tenant-field request-sandbox-tenant-field error-stale-lease error-lease-conflict \
+  request-missing-lease-id request-invalid-lease-id exec-negotiated-below-lease-fencing \
+  response-claim-without-lease; do
   [[ -f "${ROOT_DIR}/protocol/fixtures/http/${fixture}.json" ]] ||
     fail "missing golden exchange ${fixture}"
 done

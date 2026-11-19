@@ -2,6 +2,7 @@
   "description": "No request can carry tenant identity; the typed model refuses it.",
   "operation": "exec",
   "input": {
+    "lease_id": "lease_01",
     "request": {
       "version": {
         "major": 1,

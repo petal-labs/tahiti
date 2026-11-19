@@ -24,6 +24,7 @@ async fn call(client: &Client, operation: &str, input: &Value) -> Result<Value, 
         serde_json::to_value(value).expect("result JSON")
     }
     let request = &input["request"];
+    let lease = input["lease_id"].as_str().unwrap_or_default();
     match operation {
         "create_sandbox" => {
             let key = IdempotencyKey::new(input["idempotency_key"].as_str().expect("key"))?;
@@ -43,35 +44,38 @@ async fn call(client: &Client, operation: &str, input: &Value) -> Result<Value, 
         }
         "exec" => {
             let exec: ExecRequest = typed(request)?;
-            client.exec(&exec).await.map(|()| Value::Null)
+            client.exec(lease, &exec).await.map(|()| Value::Null)
         }
         "read_file" => {
             let read: FileReadRequest = typed(request)?;
-            client.read_file(&read).await.map(|value| json(&value))
+            client
+                .read_file(lease, &read)
+                .await
+                .map(|value| json(&value))
         }
         "list_files" => {
             let list: FileListRequest = typed(request)?;
-            client.list_files(&list).await.map(|value| json(&value))
+            client
+                .list_files(lease, &list)
+                .await
+                .map(|value| json(&value))
         }
         "write_file" => {
             let write: FileWriteRequest = typed(request)?;
             let content = input["content"].as_str().expect("content").as_bytes();
             client
-                .write_file(&write, content)
+                .write_file(lease, &write, content)
                 .await
                 .map(|value| json(&value))
         }
         "create_directory" => {
             let mkdir: DirectoryCreateRequest = typed(request)?;
             client
-                .create_directory(&mkdir)
+                .create_directory(lease, &mkdir)
                 .await
                 .map(|value| json(&value))
         }
-        "get_lease" => {
-            let lease_id = input["lease_id"].as_str().expect("lease id");
-            client.get_lease(lease_id).await.map(|value| json(&value))
-        }
+        "get_lease" => client.get_lease(lease).await.map(|value| json(&value)),
         other => panic!("unknown operation {other}"),
     }
 }

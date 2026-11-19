@@ -25,8 +25,10 @@ const (
 	ErrorCodeInternal            ErrorCode = "internal"
 	ErrorCodeInvalidIdentity     ErrorCode = "invalid_identity"
 	ErrorCodeInvalidRequest      ErrorCode = "invalid_request"
+	ErrorCodeLeaseConflict       ErrorCode = "lease_conflict"
 	ErrorCodeMessageTooLarge     ErrorCode = "message_too_large"
 	ErrorCodeMissingCredential   ErrorCode = "missing_credential"
+	ErrorCodeStaleLease          ErrorCode = "stale_lease"
 	ErrorCodeUntrustedIdentity   ErrorCode = "untrusted_identity"
 )
 
@@ -47,9 +49,13 @@ func (e ErrorCode) Valid() bool {
 		return true
 	case ErrorCodeInvalidRequest:
 		return true
+	case ErrorCodeLeaseConflict:
+		return true
 	case ErrorCodeMessageTooLarge:
 		return true
 	case ErrorCodeMissingCredential:
+		return true
+	case ErrorCodeStaleLease:
 		return true
 	case ErrorCodeUntrustedIdentity:
 		return true
@@ -82,16 +88,16 @@ func (e FileKind) Valid() bool {
 	}
 }
 
-// Defines values for SandboxStatusState.
+// Defines values for SandboxState.
 const (
-	Failed  SandboxStatusState = "failed"
-	Pending SandboxStatusState = "pending"
-	Ready   SandboxStatusState = "ready"
-	Stopped SandboxStatusState = "stopped"
+	Failed  SandboxState = "failed"
+	Pending SandboxState = "pending"
+	Ready   SandboxState = "ready"
+	Stopped SandboxState = "stopped"
 )
 
-// Valid indicates whether the value is a known member of the SandboxStatusState enum.
-func (e SandboxStatusState) Valid() bool {
+// Valid indicates whether the value is a known member of the SandboxState enum.
+func (e SandboxState) Valid() bool {
 	switch e {
 	case Failed:
 		return true
@@ -242,6 +248,15 @@ type ProtocolVersion struct {
 	Minor uint16 `json:"minor"`
 }
 
+// SandboxClaim defines model for SandboxClaim.
+type SandboxClaim struct {
+	ExpiresAtUnixMs uint64          `json:"expires_at_unix_ms"`
+	LeaseId         Identifier      `json:"lease_id"`
+	SandboxId       Identifier      `json:"sandbox_id"`
+	State           SandboxState    `json:"state"`
+	Version         ProtocolVersion `json:"version"`
+}
+
 // SandboxSpec defines model for SandboxSpec.
 type SandboxSpec struct {
 	Image     string          `json:"image"`
@@ -250,15 +265,15 @@ type SandboxSpec struct {
 	Version   ProtocolVersion `json:"version"`
 }
 
+// SandboxState defines model for SandboxState.
+type SandboxState string
+
 // SandboxStatus defines model for SandboxStatus.
 type SandboxStatus struct {
-	SandboxId Identifier         `json:"sandbox_id"`
-	State     SandboxStatusState `json:"state"`
-	Version   ProtocolVersion    `json:"version"`
+	SandboxId Identifier      `json:"sandbox_id"`
+	State     SandboxState    `json:"state"`
+	Version   ProtocolVersion `json:"version"`
 }
-
-// SandboxStatusState defines model for SandboxStatus.State.
-type SandboxStatusState string
 
 // Scope defines model for Scope.
 type Scope = string
@@ -268,6 +283,9 @@ type Sha256 = string
 
 // IdempotencyKey defines model for IdempotencyKey.
 type IdempotencyKey = string
+
+// LeaseId defines model for LeaseId.
+type LeaseId = Identifier
 
 // RequestedProtocolVersion defines model for RequestedProtocolVersion.
 type RequestedProtocolVersion = string
@@ -281,8 +299,14 @@ type IncompatibleVersion = ErrorEnvelope
 // InvalidRequest defines model for InvalidRequest.
 type InvalidRequest = ErrorEnvelope
 
+// LeaseConflict defines model for LeaseConflict.
+type LeaseConflict = ErrorEnvelope
+
 // MessageTooLarge defines model for MessageTooLarge.
 type MessageTooLarge = ErrorEnvelope
+
+// StaleLease defines model for StaleLease.
+type StaleLease = ErrorEnvelope
 
 // Unauthenticated defines model for Unauthenticated.
 type Unauthenticated = ErrorEnvelope
@@ -291,30 +315,45 @@ type Unauthenticated = ErrorEnvelope
 type ExecSandboxParams struct {
 	// TahitiProtocolVersion Requested major and minor protocol version.
 	TahitiProtocolVersion RequestedProtocolVersion `json:"Tahiti-Protocol-Version"`
+
+	// TahitiLeaseId The lease from createSandbox that this operation acts under. A server refuses any lease that is not the sandbox's current active lease for the authenticated workload with 409 stale_lease, and refuses data-plane operations negotiated below protocol 1.6. The lease is authorization only: it is never forwarded to the guest.
+	TahitiLeaseId LeaseId `json:"Tahiti-Lease-Id"`
 }
 
 // ListFilesParams defines parameters for ListFiles.
 type ListFilesParams struct {
 	// TahitiProtocolVersion Requested major and minor protocol version.
 	TahitiProtocolVersion RequestedProtocolVersion `json:"Tahiti-Protocol-Version"`
+
+	// TahitiLeaseId The lease from createSandbox that this operation acts under. A server refuses any lease that is not the sandbox's current active lease for the authenticated workload with 409 stale_lease, and refuses data-plane operations negotiated below protocol 1.6. The lease is authorization only: it is never forwarded to the guest.
+	TahitiLeaseId LeaseId `json:"Tahiti-Lease-Id"`
 }
 
 // CreateDirectoryParams defines parameters for CreateDirectory.
 type CreateDirectoryParams struct {
 	// TahitiProtocolVersion Requested major and minor protocol version.
 	TahitiProtocolVersion RequestedProtocolVersion `json:"Tahiti-Protocol-Version"`
+
+	// TahitiLeaseId The lease from createSandbox that this operation acts under. A server refuses any lease that is not the sandbox's current active lease for the authenticated workload with 409 stale_lease, and refuses data-plane operations negotiated below protocol 1.6. The lease is authorization only: it is never forwarded to the guest.
+	TahitiLeaseId LeaseId `json:"Tahiti-Lease-Id"`
 }
 
 // ReadFileParams defines parameters for ReadFile.
 type ReadFileParams struct {
 	// TahitiProtocolVersion Requested major and minor protocol version.
 	TahitiProtocolVersion RequestedProtocolVersion `json:"Tahiti-Protocol-Version"`
+
+	// TahitiLeaseId The lease from createSandbox that this operation acts under. A server refuses any lease that is not the sandbox's current active lease for the authenticated workload with 409 stale_lease, and refuses data-plane operations negotiated below protocol 1.6. The lease is authorization only: it is never forwarded to the guest.
+	TahitiLeaseId LeaseId `json:"Tahiti-Lease-Id"`
 }
 
 // WriteFileParams defines parameters for WriteFile.
 type WriteFileParams struct {
 	// TahitiProtocolVersion Requested major and minor protocol version.
 	TahitiProtocolVersion RequestedProtocolVersion `json:"Tahiti-Protocol-Version"`
+
+	// TahitiLeaseId The lease from createSandbox that this operation acts under. A server refuses any lease that is not the sandbox's current active lease for the authenticated workload with 409 stale_lease, and refuses data-plane operations negotiated below protocol 1.6. The lease is authorization only: it is never forwarded to the guest.
+	TahitiLeaseId LeaseId `json:"Tahiti-Lease-Id"`
 
 	// TahitiFileWrite The write request as compact JSON; the body is the raw content.
 	TahitiFileWrite FileWriteRequest `json:"Tahiti-File-Write"`
@@ -730,6 +769,15 @@ func NewExecSandboxRequestWithBody(server string, params *ExecSandboxParams, con
 
 		req.Header.Set("Tahiti-Protocol-Version", headerParam0)
 
+		var headerParam1 string
+
+		headerParam1, err = runtime.StyleParamWithOptions("simple", false, "Tahiti-Lease-Id", params.TahitiLeaseId, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationHeader, Type: "string", Format: ""})
+		if err != nil {
+			return nil, err
+		}
+
+		req.Header.Set("Tahiti-Lease-Id", headerParam1)
+
 	}
 
 	return req, nil
@@ -782,6 +830,15 @@ func NewListFilesRequestWithBody(server string, params *ListFilesParams, content
 		}
 
 		req.Header.Set("Tahiti-Protocol-Version", headerParam0)
+
+		var headerParam1 string
+
+		headerParam1, err = runtime.StyleParamWithOptions("simple", false, "Tahiti-Lease-Id", params.TahitiLeaseId, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationHeader, Type: "string", Format: ""})
+		if err != nil {
+			return nil, err
+		}
+
+		req.Header.Set("Tahiti-Lease-Id", headerParam1)
 
 	}
 
@@ -836,6 +893,15 @@ func NewCreateDirectoryRequestWithBody(server string, params *CreateDirectoryPar
 
 		req.Header.Set("Tahiti-Protocol-Version", headerParam0)
 
+		var headerParam1 string
+
+		headerParam1, err = runtime.StyleParamWithOptions("simple", false, "Tahiti-Lease-Id", params.TahitiLeaseId, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationHeader, Type: "string", Format: ""})
+		if err != nil {
+			return nil, err
+		}
+
+		req.Header.Set("Tahiti-Lease-Id", headerParam1)
+
 	}
 
 	return req, nil
@@ -889,6 +955,15 @@ func NewReadFileRequestWithBody(server string, params *ReadFileParams, contentTy
 
 		req.Header.Set("Tahiti-Protocol-Version", headerParam0)
 
+		var headerParam1 string
+
+		headerParam1, err = runtime.StyleParamWithOptions("simple", false, "Tahiti-Lease-Id", params.TahitiLeaseId, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationHeader, Type: "string", Format: ""})
+		if err != nil {
+			return nil, err
+		}
+
+		req.Header.Set("Tahiti-Lease-Id", headerParam1)
+
 	}
 
 	return req, nil
@@ -933,14 +1008,23 @@ func NewWriteFileRequestWithBody(server string, params *WriteFileParams, content
 
 		var headerParam1 string
 
-		var headerParamBuf1 []byte
-		headerParamBuf1, err = json.Marshal(params.TahitiFileWrite)
+		headerParam1, err = runtime.StyleParamWithOptions("simple", false, "Tahiti-Lease-Id", params.TahitiLeaseId, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationHeader, Type: "string", Format: ""})
 		if err != nil {
 			return nil, err
 		}
-		headerParam1 = string(headerParamBuf1)
 
-		req.Header.Set("Tahiti-File-Write", headerParam1)
+		req.Header.Set("Tahiti-Lease-Id", headerParam1)
+
+		var headerParam2 string
+
+		var headerParamBuf2 []byte
+		headerParamBuf2, err = json.Marshal(params.TahitiFileWrite)
+		if err != nil {
+			return nil, err
+		}
+		headerParam2 = string(headerParamBuf2)
+
+		req.Header.Set("Tahiti-File-Write", headerParam2)
 
 	}
 
@@ -1246,6 +1330,8 @@ type ExecSandboxResponse struct {
 	JSON401 *Unauthenticated
 	// JSON403 the response for an HTTP 403 `application/json` response
 	JSON403 *Forbidden
+	// JSON409 the response for an HTTP 409 `application/json` response
+	JSON409 *StaleLease
 	// JSON413 the response for an HTTP 413 `application/json` response
 	JSON413 *MessageTooLarge
 	// JSON426 the response for an HTTP 426 `application/json` response
@@ -1267,6 +1353,11 @@ func (r ExecSandboxResponse) GetJSON401() *Unauthenticated {
 // GetJSON403 returns the response for an HTTP 403 `application/json` response
 func (r ExecSandboxResponse) GetJSON403() *Forbidden {
 	return r.JSON403
+}
+
+// GetJSON409 returns the response for an HTTP 409 `application/json` response
+func (r ExecSandboxResponse) GetJSON409() *StaleLease {
+	return r.JSON409
 }
 
 // GetJSON413 returns the response for an HTTP 413 `application/json` response
@@ -1324,6 +1415,8 @@ type ListFilesResponse struct {
 	JSON401 *Unauthenticated
 	// JSON403 the response for an HTTP 403 `application/json` response
 	JSON403 *Forbidden
+	// JSON409 the response for an HTTP 409 `application/json` response
+	JSON409 *StaleLease
 	// JSON413 the response for an HTTP 413 `application/json` response
 	JSON413 *MessageTooLarge
 	// JSON426 the response for an HTTP 426 `application/json` response
@@ -1350,6 +1443,11 @@ func (r ListFilesResponse) GetJSON401() *Unauthenticated {
 // GetJSON403 returns the response for an HTTP 403 `application/json` response
 func (r ListFilesResponse) GetJSON403() *Forbidden {
 	return r.JSON403
+}
+
+// GetJSON409 returns the response for an HTTP 409 `application/json` response
+func (r ListFilesResponse) GetJSON409() *StaleLease {
+	return r.JSON409
 }
 
 // GetJSON413 returns the response for an HTTP 413 `application/json` response
@@ -1407,6 +1505,8 @@ type CreateDirectoryResponse struct {
 	JSON401 *Unauthenticated
 	// JSON403 the response for an HTTP 403 `application/json` response
 	JSON403 *Forbidden
+	// JSON409 the response for an HTTP 409 `application/json` response
+	JSON409 *StaleLease
 	// JSON413 the response for an HTTP 413 `application/json` response
 	JSON413 *MessageTooLarge
 	// JSON426 the response for an HTTP 426 `application/json` response
@@ -1433,6 +1533,11 @@ func (r CreateDirectoryResponse) GetJSON401() *Unauthenticated {
 // GetJSON403 returns the response for an HTTP 403 `application/json` response
 func (r CreateDirectoryResponse) GetJSON403() *Forbidden {
 	return r.JSON403
+}
+
+// GetJSON409 returns the response for an HTTP 409 `application/json` response
+func (r CreateDirectoryResponse) GetJSON409() *StaleLease {
+	return r.JSON409
 }
 
 // GetJSON413 returns the response for an HTTP 413 `application/json` response
@@ -1490,6 +1595,8 @@ type ReadFileResponse struct {
 	JSON401 *Unauthenticated
 	// JSON403 the response for an HTTP 403 `application/json` response
 	JSON403 *Forbidden
+	// JSON409 the response for an HTTP 409 `application/json` response
+	JSON409 *StaleLease
 	// JSON413 the response for an HTTP 413 `application/json` response
 	JSON413 *MessageTooLarge
 	// JSON426 the response for an HTTP 426 `application/json` response
@@ -1516,6 +1623,11 @@ func (r ReadFileResponse) GetJSON401() *Unauthenticated {
 // GetJSON403 returns the response for an HTTP 403 `application/json` response
 func (r ReadFileResponse) GetJSON403() *Forbidden {
 	return r.JSON403
+}
+
+// GetJSON409 returns the response for an HTTP 409 `application/json` response
+func (r ReadFileResponse) GetJSON409() *StaleLease {
+	return r.JSON409
 }
 
 // GetJSON413 returns the response for an HTTP 413 `application/json` response
@@ -1573,6 +1685,8 @@ type WriteFileResponse struct {
 	JSON401 *Unauthenticated
 	// JSON403 the response for an HTTP 403 `application/json` response
 	JSON403 *Forbidden
+	// JSON409 the response for an HTTP 409 `application/json` response
+	JSON409 *StaleLease
 	// JSON413 the response for an HTTP 413 `application/json` response
 	JSON413 *MessageTooLarge
 	// JSON426 the response for an HTTP 426 `application/json` response
@@ -1599,6 +1713,11 @@ func (r WriteFileResponse) GetJSON401() *Unauthenticated {
 // GetJSON403 returns the response for an HTTP 403 `application/json` response
 func (r WriteFileResponse) GetJSON403() *Forbidden {
 	return r.JSON403
+}
+
+// GetJSON409 returns the response for an HTTP 409 `application/json` response
+func (r WriteFileResponse) GetJSON409() *StaleLease {
+	return r.JSON409
 }
 
 // GetJSON413 returns the response for an HTTP 413 `application/json` response
@@ -1725,13 +1844,15 @@ type CreateSandboxResponse struct {
 	Body         []byte
 	HTTPResponse *http.Response
 	// JSON200 the response for an HTTP 200 `application/json` response
-	JSON200 *SandboxStatus
+	JSON200 *SandboxClaim
 	// JSON400 the response for an HTTP 400 `application/json` response
 	JSON400 *InvalidRequest
 	// JSON401 the response for an HTTP 401 `application/json` response
 	JSON401 *Unauthenticated
 	// JSON403 the response for an HTTP 403 `application/json` response
 	JSON403 *Forbidden
+	// JSON409 the response for an HTTP 409 `application/json` response
+	JSON409 *LeaseConflict
 	// JSON413 the response for an HTTP 413 `application/json` response
 	JSON413 *MessageTooLarge
 	// JSON426 the response for an HTTP 426 `application/json` response
@@ -1741,7 +1862,7 @@ type CreateSandboxResponse struct {
 }
 
 // GetJSON200 returns the response for an HTTP 200 `application/json` response
-func (r CreateSandboxResponse) GetJSON200() *SandboxStatus {
+func (r CreateSandboxResponse) GetJSON200() *SandboxClaim {
 	return r.JSON200
 }
 
@@ -1758,6 +1879,11 @@ func (r CreateSandboxResponse) GetJSON401() *Unauthenticated {
 // GetJSON403 returns the response for an HTTP 403 `application/json` response
 func (r CreateSandboxResponse) GetJSON403() *Forbidden {
 	return r.JSON403
+}
+
+// GetJSON409 returns the response for an HTTP 409 `application/json` response
+func (r CreateSandboxResponse) GetJSON409() *LeaseConflict {
+	return r.JSON409
 }
 
 // GetJSON413 returns the response for an HTTP 413 `application/json` response
@@ -2066,6 +2192,13 @@ func ParseExecSandboxResponse(rsp *http.Response) (*ExecSandboxResponse, error) 
 		}
 		response.JSON403 = &dest
 
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 409:
+		var dest StaleLease
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON409 = &dest
+
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 413:
 		var dest MessageTooLarge
 		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
@@ -2139,6 +2272,13 @@ func ParseListFilesResponse(rsp *http.Response) (*ListFilesResponse, error) {
 			return nil, err
 		}
 		response.JSON403 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 409:
+		var dest StaleLease
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON409 = &dest
 
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 413:
 		var dest MessageTooLarge
@@ -2214,6 +2354,13 @@ func ParseCreateDirectoryResponse(rsp *http.Response) (*CreateDirectoryResponse,
 		}
 		response.JSON403 = &dest
 
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 409:
+		var dest StaleLease
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON409 = &dest
+
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 413:
 		var dest MessageTooLarge
 		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
@@ -2288,6 +2435,13 @@ func ParseReadFileResponse(rsp *http.Response) (*ReadFileResponse, error) {
 		}
 		response.JSON403 = &dest
 
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 409:
+		var dest StaleLease
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON409 = &dest
+
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 413:
 		var dest MessageTooLarge
 		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
@@ -2361,6 +2515,13 @@ func ParseWriteFileResponse(rsp *http.Response) (*WriteFileResponse, error) {
 			return nil, err
 		}
 		response.JSON403 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 409:
+		var dest StaleLease
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON409 = &dest
 
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 413:
 		var dest MessageTooLarge
@@ -2476,7 +2637,7 @@ func ParseCreateSandboxResponse(rsp *http.Response) (*CreateSandboxResponse, err
 
 	switch {
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
-		var dest SandboxStatus
+		var dest SandboxClaim
 		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
 			return nil, err
 		}
@@ -2502,6 +2663,13 @@ func ParseCreateSandboxResponse(rsp *http.Response) (*CreateSandboxResponse, err
 			return nil, err
 		}
 		response.JSON403 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 409:
+		var dest LeaseConflict
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON409 = &dest
 
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 413:
 		var dest MessageTooLarge

@@ -24,6 +24,7 @@ import (
 
 	"github.com/petal-labs/petalflow/runtime"
 	"github.com/petal-labs/petalflow/tool"
+	lifecycle "github.com/petal-labs/tahiti/integrations/petalflow"
 	tahiti "github.com/petal-labs/tahiti/protocol/go/client"
 )
 
@@ -48,6 +49,7 @@ const (
 	CodeApprovalNotGranted  = "approval_not_granted"
 	CodeApprovalReplayed    = "approval_replayed"
 	CodeApprovalUnavailable = "approval_unavailable"
+	CodeLeaseUnavailable    = "lease_unavailable"
 	CodeTahiti              = "tahiti_error"
 )
 
@@ -70,16 +72,42 @@ func (e *Error) Error() string {
 func (e *Error) Unwrap() error { return e.cause }
 
 // Files is the part of the Tahiti client the tool uses; *client.Client
-// satisfies it.
+// satisfies it. Every call names the lease it acts under (protocol 1.6).
 type Files interface {
-	Exec(ctx context.Context, request tahiti.ExecRequest) error
-	ReadFile(ctx context.Context, request tahiti.FileReadRequest) (tahiti.FileReadResult, error)
-	ListFiles(ctx context.Context, request tahiti.FileListRequest) (tahiti.FileListing, error)
-	WriteFile(ctx context.Context, request tahiti.FileWriteRequest, content []byte) (tahiti.FileWriteResult, error)
-	CreateDirectory(ctx context.Context, request tahiti.DirectoryCreateRequest) (tahiti.DirectoryCreateResult, error)
+	Exec(ctx context.Context, leaseID string, request tahiti.ExecRequest) error
+	ReadFile(ctx context.Context, leaseID string, request tahiti.FileReadRequest) (tahiti.FileReadResult, error)
+	ListFiles(ctx context.Context, leaseID string, request tahiti.FileListRequest) (tahiti.FileListing, error)
+	WriteFile(ctx context.Context, leaseID string, request tahiti.FileWriteRequest, content []byte) (tahiti.FileWriteResult, error)
+	CreateDirectory(ctx context.Context, leaseID string, request tahiti.DirectoryCreateRequest) (tahiti.DirectoryCreateResult, error)
 }
 
 var _ Files = (*tahiti.Client)(nil)
+
+// leased binds one invocation's lease to every call it makes.
+type leased struct {
+	files Files
+	lease string
+}
+
+func (l leased) Exec(ctx context.Context, request tahiti.ExecRequest) error {
+	return l.files.Exec(ctx, l.lease, request)
+}
+
+func (l leased) ReadFile(ctx context.Context, request tahiti.FileReadRequest) (tahiti.FileReadResult, error) {
+	return l.files.ReadFile(ctx, l.lease, request)
+}
+
+func (l leased) ListFiles(ctx context.Context, request tahiti.FileListRequest) (tahiti.FileListing, error) {
+	return l.files.ListFiles(ctx, l.lease, request)
+}
+
+func (l leased) WriteFile(ctx context.Context, request tahiti.FileWriteRequest, content []byte) (tahiti.FileWriteResult, error) {
+	return l.files.WriteFile(ctx, l.lease, request, content)
+}
+
+func (l leased) CreateDirectory(ctx context.Context, request tahiti.DirectoryCreateRequest) (tahiti.DirectoryCreateResult, error) {
+	return l.files.CreateDirectory(ctx, l.lease, request)
+}
 
 // Tool is the governed computer tool. It implements PetalFlow's NativeTool.
 type Tool struct {
@@ -87,13 +115,15 @@ type Tool struct {
 	files     Files
 	approvals ApprovalStore
 	actions   map[string]action
+	// leases finds the lease the run holds on a sandbox.
+	leases func(ctx context.Context, sandboxID string) (string, bool)
 }
 
 // action builds one operation: it validates inputs into a call that, when
 // run, performs the Tahiti request.
 type action struct {
 	spec  tool.ActionSpec
-	build func(Config, inputs) (func(context.Context, Files) (map[string]any, error), error)
+	build func(Config, inputs) (func(context.Context, leased) (map[string]any, error), error)
 }
 
 // New creates the tool from operator configuration.
@@ -101,7 +131,7 @@ func New(config Config, files Files, approvals ApprovalStore) (*Tool, error) {
 	if files == nil || approvals == nil {
 		return nil, errors.New("the computer tool needs a Tahiti client and an approval store")
 	}
-	return &Tool{config: config, files: files, approvals: approvals, actions: actions()}, nil
+	return &Tool{config: config, files: files, approvals: approvals, actions: actions(), leases: lifecycle.LeaseFor}, nil
 }
 
 // Name implements tool.NativeTool.
@@ -127,10 +157,17 @@ func (t *Tool) Invoke(ctx context.Context, name string, raw map[string]any, conf
 		return nil, audit.deny(&Error{Code: CodeInvalidInput})
 	}
 	audit.digest = ArgumentsDigest(name, raw)
+	// The lease comes from the run under the lifecycle Guard, never from
+	// the model or the envelope. Without one nothing is sent, and no
+	// approval is spent.
+	lease, held := t.leases(ctx, t.config.SandboxID)
+	if !held {
+		return nil, audit.deny(&Error{Code: CodeLeaseUnavailable})
+	}
 	if err := t.authorize(ctx, &audit, selected.spec); err != nil {
 		return nil, audit.deny(err)
 	}
-	outputs, err := call(ctx, t.files)
+	outputs, err := call(ctx, leased{files: t.files, lease: lease})
 	if err != nil {
 		return nil, audit.fail(err)
 	}

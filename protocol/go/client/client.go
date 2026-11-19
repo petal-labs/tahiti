@@ -34,8 +34,13 @@ import (
 // The protocol version this client requests.
 const (
 	ProtocolMajor = 1
-	ProtocolMinor = 5
+	ProtocolMinor = 6
 )
+
+// LeaseFencedMinor is the first minor whose servers fence data-plane
+// operations by lease. A data-plane answer negotiated below it fails with
+// KindIncompatibleVersion: that server did not check the lease.
+const LeaseFencedMinor = 6
 
 // DefaultTimeout bounds one call, from connect to the last response byte.
 const DefaultTimeout = 30 * time.Second
@@ -111,19 +116,21 @@ func New(config Config) (*Client, error) {
 }
 
 // CreateSandbox acquires a sandbox (createSandbox), deduplicated by the
-// workspace-scoped idempotencyKey.
-func (c *Client) CreateSandbox(ctx context.Context, idempotencyKey string, spec SandboxSpec) (SandboxStatus, error) {
-	var status SandboxStatus
+// workspace-scoped idempotencyKey. The claim names the lease that the
+// data-plane operations must present; a replay of the same key returns the
+// same lease, even after it was released or expired.
+func (c *Client) CreateSandbox(ctx context.Context, idempotencyKey string, spec SandboxSpec) (SandboxClaim, error) {
+	var claim SandboxClaim
 	spec.Scopes = nonNil(spec.Scopes)
 	if !validIdempotencyKey(idempotencyKey) || !validSandboxSpec(spec) {
-		return status, invalidRequest()
+		return claim, invalidRequest()
 	}
 	body, err := encode(spec)
 	if err != nil {
-		return status, err
+		return claim, err
 	}
 	params := &api.CreateSandboxParams{TahitiProtocolVersion: versionHeader, IdempotencyKey: idempotencyKey}
-	return status, decodeJSON(ctx, &status, validSandboxStatus, func() (*http.Response, error) {
+	return claim, decodeJSON(ctx, &claim, validSandboxClaim, 0, func() (*http.Response, error) {
 		return c.api.CreateSandboxWithBody(ctx, params, "application/json", bytes.NewReader(body))
 	})
 }
@@ -137,99 +144,99 @@ func (c *Client) ReleaseSandbox(ctx context.Context, idempotencyKey, sandboxID s
 		return status, invalidRequest()
 	}
 	params := &api.ReleaseSandboxParams{TahitiProtocolVersion: versionHeader, IdempotencyKey: idempotencyKey}
-	return status, decodeJSON(ctx, &status, validSandboxStatus, func() (*http.Response, error) {
+	return status, decodeJSON(ctx, &status, validSandboxStatus, 0, func() (*http.Response, error) {
 		return c.api.ReleaseSandbox(ctx, sandboxID, params)
 	})
 }
 
-// Exec starts a command (execSandbox). Execution is unary: the server accepts
-// it with no body and no output stream (ADR-009).
-func (c *Client) Exec(ctx context.Context, request ExecRequest) error {
+// Exec starts a command (execSandbox) under leaseID. Execution is unary: the
+// server accepts it with no body and no output stream (ADR-009).
+func (c *Client) Exec(ctx context.Context, leaseID string, request ExecRequest) error {
 	request.Scopes = nonNil(request.Scopes)
-	if !validExecRequest(request) {
+	if !validIdentifier(leaseID) || !validExecRequest(request) {
 		return invalidRequest()
 	}
 	body, err := encode(request)
 	if err != nil {
 		return err
 	}
-	params := &api.ExecSandboxParams{TahitiProtocolVersion: versionHeader}
+	params := &api.ExecSandboxParams{TahitiProtocolVersion: versionHeader, TahitiLeaseId: leaseID}
 	response, err := do(ctx, func() (*http.Response, error) {
 		return c.api.ExecSandboxWithBody(ctx, params, "application/json", bytes.NewReader(body))
 	})
 	if err != nil {
 		return err
 	}
-	_, err = accept(response, http.StatusAccepted, false)
+	_, err = accept(response, http.StatusAccepted, false, LeaseFencedMinor)
 	return err
 }
 
-// ReadFile reads one bounded byte range (readFile).
-func (c *Client) ReadFile(ctx context.Context, request FileReadRequest) (FileReadResult, error) {
+// ReadFile reads one bounded byte range (readFile) under leaseID.
+func (c *Client) ReadFile(ctx context.Context, leaseID string, request FileReadRequest) (FileReadResult, error) {
 	var result FileReadResult
 	request.Scopes = nonNil(request.Scopes)
-	if !validFileReadRequest(request) {
+	if !validIdentifier(leaseID) || !validFileReadRequest(request) {
 		return result, invalidRequest()
 	}
 	body, err := encode(request)
 	if err != nil {
 		return result, err
 	}
-	params := &api.ReadFileParams{TahitiProtocolVersion: versionHeader}
-	return result, decodeJSON(ctx, &result, validFileReadResult, func() (*http.Response, error) {
+	params := &api.ReadFileParams{TahitiProtocolVersion: versionHeader, TahitiLeaseId: leaseID}
+	return result, decodeJSON(ctx, &result, validFileReadResult, LeaseFencedMinor, func() (*http.Response, error) {
 		return c.api.ReadFileWithBody(ctx, params, "application/json", bytes.NewReader(body))
 	})
 }
 
-// ListFiles lists one directory (listFiles).
-func (c *Client) ListFiles(ctx context.Context, request FileListRequest) (FileListing, error) {
+// ListFiles lists one directory (listFiles) under leaseID.
+func (c *Client) ListFiles(ctx context.Context, leaseID string, request FileListRequest) (FileListing, error) {
 	var listing FileListing
 	request.Scopes = nonNil(request.Scopes)
-	if !validFileListRequest(request) {
+	if !validIdentifier(leaseID) || !validFileListRequest(request) {
 		return listing, invalidRequest()
 	}
 	body, err := encode(request)
 	if err != nil {
 		return listing, err
 	}
-	params := &api.ListFilesParams{TahitiProtocolVersion: versionHeader}
-	return listing, decodeJSON(ctx, &listing, validFileListing, func() (*http.Response, error) {
+	params := &api.ListFilesParams{TahitiProtocolVersion: versionHeader, TahitiLeaseId: leaseID}
+	return listing, decodeJSON(ctx, &listing, validFileListing, LeaseFencedMinor, func() (*http.Response, error) {
 		return c.api.ListFilesWithBody(ctx, params, "application/json", bytes.NewReader(body))
 	})
 }
 
-// WriteFile atomically writes content (writeFile), which must match the
-// request's declared size and SHA-256.
-func (c *Client) WriteFile(ctx context.Context, request FileWriteRequest, content []byte) (FileWriteResult, error) {
+// WriteFile atomically writes content (writeFile) under leaseID. The
+// content must match the request's declared size and SHA-256.
+func (c *Client) WriteFile(ctx context.Context, leaseID string, request FileWriteRequest, content []byte) (FileWriteResult, error) {
 	var result FileWriteResult
 	request.Scopes = nonNil(request.Scopes)
 	digest := sha256.Sum256(content)
-	if !validFileWriteRequest(request) || uint64(len(content)) != request.Size ||
+	if !validIdentifier(leaseID) || !validFileWriteRequest(request) || uint64(len(content)) != request.Size ||
 		hex.EncodeToString(digest[:]) != request.Sha256 {
 		return result, invalidRequest()
 	}
 	if _, err := encode(request); err != nil {
 		return result, err
 	}
-	params := &api.WriteFileParams{TahitiProtocolVersion: versionHeader, TahitiFileWrite: request}
-	return result, decodeJSON(ctx, &result, validFileWriteResult, func() (*http.Response, error) {
+	params := &api.WriteFileParams{TahitiProtocolVersion: versionHeader, TahitiLeaseId: leaseID, TahitiFileWrite: request}
+	return result, decodeJSON(ctx, &result, validFileWriteResult, LeaseFencedMinor, func() (*http.Response, error) {
 		return c.api.WriteFileWithBody(ctx, params, "application/octet-stream", bytes.NewReader(content))
 	})
 }
 
-// CreateDirectory creates one directory (createDirectory).
-func (c *Client) CreateDirectory(ctx context.Context, request DirectoryCreateRequest) (DirectoryCreateResult, error) {
+// CreateDirectory creates one directory (createDirectory) under leaseID.
+func (c *Client) CreateDirectory(ctx context.Context, leaseID string, request DirectoryCreateRequest) (DirectoryCreateResult, error) {
 	var result DirectoryCreateResult
 	request.Scopes = nonNil(request.Scopes)
-	if !validDirectoryCreateRequest(request) {
+	if !validIdentifier(leaseID) || !validDirectoryCreateRequest(request) {
 		return result, invalidRequest()
 	}
 	body, err := encode(request)
 	if err != nil {
 		return result, err
 	}
-	params := &api.CreateDirectoryParams{TahitiProtocolVersion: versionHeader}
-	return result, decodeJSON(ctx, &result, validDirectoryCreateResult, func() (*http.Response, error) {
+	params := &api.CreateDirectoryParams{TahitiProtocolVersion: versionHeader, TahitiLeaseId: leaseID}
+	return result, decodeJSON(ctx, &result, validDirectoryCreateResult, LeaseFencedMinor, func() (*http.Response, error) {
 		return c.api.CreateDirectoryWithBody(ctx, params, "application/json", bytes.NewReader(body))
 	})
 }
@@ -241,19 +248,19 @@ func (c *Client) GetLease(ctx context.Context, leaseID string) (Lease, error) {
 		return lease, invalidRequest()
 	}
 	params := &api.GetLeaseParams{TahitiProtocolVersion: versionHeader}
-	return lease, decodeJSON(ctx, &lease, validLease, func() (*http.Response, error) {
+	return lease, decodeJSON(ctx, &lease, validLease, 0, func() (*http.Response, error) {
 		return c.api.GetLease(ctx, leaseID, params)
 	})
 }
 
 // decodeJSON runs send and decodes a 200 JSON body into result, which must
-// then satisfy valid.
-func decodeJSON[T any](ctx context.Context, result *T, valid func(T) bool, send func() (*http.Response, error)) error {
+// then satisfy valid; the answer must be negotiated at minMinor or above.
+func decodeJSON[T any](ctx context.Context, result *T, valid func(T) bool, minMinor uint64, send func() (*http.Response, error)) error {
 	response, err := do(ctx, send)
 	if err != nil {
 		return err
 	}
-	body, err := accept(response, http.StatusOK, true)
+	body, err := accept(response, http.StatusOK, true, minMinor)
 	if err != nil {
 		return err
 	}
@@ -284,9 +291,10 @@ func do(ctx context.Context, send func() (*http.Response, error)) (*http.Respons
 	}
 }
 
-// accept checks status, negotiated version, media type, and size, maps
-// refusals to their stable error, and returns the success body.
-func accept(response *http.Response, status int, json bool) ([]byte, error) {
+// accept checks status, negotiated version (at least minMinor), media type,
+// and size, maps refusals to their stable error, and returns the success
+// body.
+func accept(response *http.Response, status int, json bool, minMinor uint64) ([]byte, error) {
 	defer response.Body.Close()
 	if response.ContentLength > maxMessageBytes {
 		return nil, failure(KindResponseTooLarge)
@@ -311,7 +319,7 @@ func accept(response *http.Response, status int, json bool) ([]byte, error) {
 	if response.StatusCode != status {
 		return nil, malformed()
 	}
-	if err := negotiated(response.Header); err != nil {
+	if err := negotiated(response.Header, minMinor); err != nil {
 		return nil, err
 	}
 	if json && !isJSON(response.Header) || !json && len(body) != 0 {
@@ -321,8 +329,9 @@ func accept(response *http.Response, status int, json bool) ([]byte, error) {
 }
 
 // negotiated requires this major and at most this minor: the server selects
-// the lower of the two minors.
-func negotiated(header http.Header) error {
+// the lower of the two minors. Below minMinor the server lacks a guarantee
+// the operation depends on, which is an incompatible version.
+func negotiated(header http.Header, minMinor uint64) error {
 	values := header.Values("Tahiti-Protocol-Version")
 	if len(values) != 1 {
 		return malformed()
@@ -345,6 +354,9 @@ func negotiated(header http.Header) error {
 	}
 	if minorValue > ProtocolMinor {
 		return malformed()
+	}
+	if minorValue < minMinor {
+		return failure(KindIncompatibleVersion)
 	}
 	return nil
 }

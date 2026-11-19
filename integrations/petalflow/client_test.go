@@ -49,10 +49,12 @@ func (s *tahitiServer) ServeHTTP(writer http.ResponseWriter, request *http.Reque
 		return
 	}
 	writer.Header().Set("Content-Type", "application/json")
-	writer.Header().Set("Tahiti-Protocol-Version", "1.5")
-	_ = json.NewEncoder(writer).Encode(map[string]any{
-		"version": map[string]any{"major": 1, "minor": 5}, "sandbox_id": sandboxID, "state": state,
-	})
+	writer.Header().Set("Tahiti-Protocol-Version", "1.6")
+	reply := map[string]any{"version": map[string]any{"major": 1, "minor": 6}, "sandbox_id": sandboxID, "state": state}
+	if request.URL.Path == "/v1/sandboxes" {
+		reply["lease_id"], reply["expires_at_unix_ms"] = "lease_01", 1
+	}
+	_ = json.NewEncoder(writer).Encode(reply)
 }
 
 func TestTheGeneratedClientDrivesTheLifecycleThroughAFailedRun(t *testing.T) {
@@ -70,7 +72,7 @@ func TestTheGeneratedClientDrivesTheLifecycleThroughAFailedRun(t *testing.T) {
 		return nil, errors.New("agent step failed")
 	})
 	events := &recorder{}
-	_, err = Guard{Sandboxes: client}.Run(context.Background(), runtime.NewRuntime(), g, nil, options("run-e2e", events))
+	_, err = guardFor(client).Run(context.Background(), runtime.NewRuntime(), g, nil, options("run-e2e", events))
 	if err == nil || !strings.Contains(err.Error(), "agent step failed") {
 		t.Fatalf("the run's own error must surface: %v", err)
 	}

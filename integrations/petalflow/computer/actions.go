@@ -14,7 +14,7 @@ import (
 	tahiti "github.com/petal-labs/tahiti/protocol/go/client"
 )
 
-type call = func(context.Context, Files) (map[string]any, error)
+type call = func(context.Context, leased) (map[string]any, error)
 
 func version() tahiti.ProtocolVersion {
 	return tahiti.ProtocolVersion{Major: tahiti.ProtocolMajor, Minor: tahiti.ProtocolMinor}
@@ -127,7 +127,7 @@ func buildExec(config Config, in inputs) (call, error) {
 	if timeout != nil {
 		request.TimeoutMs = uint32(*timeout)
 	}
-	return func(ctx context.Context, files Files) (map[string]any, error) {
+	return func(ctx context.Context, files leased) (map[string]any, error) {
 		if err := files.Exec(ctx, request); err != nil {
 			return nil, err
 		}
@@ -158,7 +158,7 @@ func buildRead(config Config, in inputs) (call, error) {
 	if limit != nil {
 		request.MaxBytes = uint32(*limit)
 	}
-	return func(ctx context.Context, files Files) (map[string]any, error) {
+	return func(ctx context.Context, files leased) (map[string]any, error) {
 		result, err := files.ReadFile(ctx, request)
 		if err != nil {
 			return nil, err
@@ -182,7 +182,7 @@ func buildList(config Config, in inputs) (call, error) {
 		return nil, errInvalidInput
 	}
 	request := tahiti.FileListRequest{Version: version(), SandboxId: config.SandboxID, Path: path, Scopes: []string{"fs.read"}}
-	return func(ctx context.Context, files Files) (map[string]any, error) {
+	return func(ctx context.Context, files leased) (map[string]any, error) {
 		listing, err := files.ListFiles(ctx, request)
 		if err != nil {
 			return nil, err
@@ -217,7 +217,7 @@ func buildWrite(config Config, in inputs) (call, error) {
 		Version: version(), SandboxId: config.SandboxID, Path: *path, Size: uint64(len(body)),
 		Sha256: hex.EncodeToString(sum[:]), Overwrite: overwrite, Scopes: []string{"fs.write"},
 	}
-	return func(ctx context.Context, files Files) (map[string]any, error) {
+	return func(ctx context.Context, files leased) (map[string]any, error) {
 		result, err := files.WriteFile(ctx, request, body)
 		if err != nil {
 			return nil, err
@@ -241,7 +241,7 @@ func buildMkdir(config Config, in inputs) (call, error) {
 	request := tahiti.DirectoryCreateRequest{
 		Version: version(), SandboxId: config.SandboxID, Path: *path, Parents: parents, Scopes: []string{"fs.write"},
 	}
-	return func(ctx context.Context, files Files) (map[string]any, error) {
+	return func(ctx context.Context, files leased) (map[string]any, error) {
 		result, err := files.CreateDirectory(ctx, request)
 		if err != nil {
 			return nil, err

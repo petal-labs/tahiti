@@ -2,6 +2,7 @@
   "description": "Content must match the declared size and SHA-256 before it is sent.",
   "operation": "write_file",
   "input": {
+    "lease_id": "lease_01",
     "request": {
       "version": {
         "major": 1,
