@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/tahiti", "crates/tahiti-artifacts", "crates/tahiti-auth", "crates/tahiti-broker", "crates/tahiti-browser", "crates/tahiti-client", "crates/tahiti-credentials", "crates/tahiti-driver", "crates/tahiti-driver-k8s", "crates/tahiti-driver-k8s-spike", "crates/tahiti-egress", "crates/tahiti-egress-probe", "crates/tahiti-guest-channel", "crates/tahiti-manager", "crates/tahiti-protocol", "crates/tahiti-threat-harness", "crates/tahiti-workspace"]
+members = ["crates/tahiti", "crates/tahiti-artifacts", "crates/tahiti-auth", "crates/tahiti-broker", "crates/tahiti-browser", "crates/tahiti-client", "crates/tahiti-credentials", "crates/tahiti-driver", "crates/tahiti-driver-k8s", "crates/tahiti-driver-k8s-spike", "crates/tahiti-egress", "crates/tahiti-egress-probe", "crates/tahiti-guest-channel", "crates/tahiti-manager", "crates/tahiti-memory", "crates/tahiti-protocol", "crates/tahiti-threat-harness", "crates/tahiti-workspace"]
 resolver = "3"
 
 [workspace.package]
