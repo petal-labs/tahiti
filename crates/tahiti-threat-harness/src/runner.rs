@@ -35,6 +35,7 @@ fn run_probe(base: &Path, probe: &ProbeSpec) -> ProbeResult {
         label: probe.label.clone(),
         required: probe.required,
         status,
+        evidence: None,
     }
 }
 

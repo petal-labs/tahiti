@@ -69,6 +69,9 @@ TAHITI_REQUIRE_CHROMIUM=1 TAHITI_CHROMIUM=<absolute chromium binary> cargo test 
 TAHITI_REQUIRE_CHROMIUM=1 TAHITI_CHROMIUM=<absolute chromium binary> cargo test -p tahiti-browser --test downloads_live
 cargo test -p tahiti-threat-harness --all-targets
 cargo run --quiet -p tahiti-threat-harness --bin threat-harness -- security/probes.json
+./tests/red_team_contract.sh
+cargo test -p tahiti-red-team --all-targets
+cargo run --quiet -p tahiti-red-team --bin red-team -- security/red-team.json
 cargo test -p tahiti-driver-k8s-spike --all-targets
 ./scripts/qualify-kata-profile.sh <exact-kube-context> <namespace> <probe image@sha256:...> <evidence.json>  # live Kata cluster only
 (cd protocol/go && go generate ./... && go test ./...)
@@ -129,6 +132,10 @@ are documented in [`docs/manager-state.md`](docs/manager-state.md).
 Threat probe registration and fail-closed outcome policy are documented in
 [`docs/security/threat-probes.md`](docs/security/threat-probes.md) and
 [`docs/adr/011-threat-probe-harness.md`](docs/adr/011-threat-probe-harness.md).
+The automated cross-tenant red-team suite, its probes, and its injected-
+vulnerability proof are documented in
+[`docs/security/red-team.md`](docs/security/red-team.md) and
+[`docs/adr/045-cross-tenant-red-team.md`](docs/adr/045-cross-tenant-red-team.md).
 Runtime conformance and the fail-closed Kata default are documented in
 [`docs/runtime-feasibility.md`](docs/runtime-feasibility.md) and
 [`docs/adr/005-runtime-selection.md`](docs/adr/005-runtime-selection.md).

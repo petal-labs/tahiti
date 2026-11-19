@@ -18,6 +18,29 @@ pub struct ProbeResult {
     pub label: String,
     pub required: bool,
     pub status: ProbeStatus,
+    /// Redacted per-fixture evidence from in-process probes. Command probes
+    /// report none, so their output stays unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<ProbeEvidence>,
+}
+
+/// What one probe checked, by fixture direction. It carries fixture labels
+/// and stable codes only: never identities, payloads, or secrets.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ProbeEvidence {
+    pub fixtures: Vec<FixtureEvidence>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct FixtureEvidence {
+    pub attacker: String,
+    pub victim: String,
+    pub assertions: u32,
+    pub passed: u32,
+    /// Denial codes the boundary returned to the attack attempts.
+    pub denials: Vec<String>,
+    /// Names of the assertions that did not hold.
+    pub failed: Vec<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -37,7 +60,9 @@ pub struct SuiteReport {
 }
 
 impl SuiteReport {
-    pub(crate) fn completed(suite_id: String, results: Vec<ProbeResult>) -> Self {
+    /// Builds a completed report: it passes only when every required probe passed.
+    #[must_use]
+    pub fn completed(suite_id: String, results: Vec<ProbeResult>) -> Self {
         let passed = results
             .iter()
             .all(|result| !result.required || result.status == ProbeStatus::Passed);
@@ -69,7 +94,7 @@ impl SuiteReport {
 mod tests {
     use crate::{HarnessError, HarnessErrorCode};
 
-    use super::{ProbeResult, ProbeStatus, SuiteReport};
+    use super::{FixtureEvidence, ProbeEvidence, ProbeResult, ProbeStatus, SuiteReport};
 
     fn result(required: bool, status: ProbeStatus) -> ProbeResult {
         ProbeResult {
@@ -77,6 +102,7 @@ mod tests {
             label: "container-vm".to_owned(),
             required,
             status,
+            evidence: None,
         }
     }
 
@@ -99,6 +125,35 @@ mod tests {
             SuiteReport::completed("suite".to_owned(), vec![result(false, ProbeStatus::Failed)]);
         assert!(report.passed);
         assert_eq!(report.results[0].status, ProbeStatus::Failed);
+    }
+
+    #[test]
+    fn evidence_is_typed_and_omitted_when_absent() {
+        let plain = serde_json::to_value(result(true, ProbeStatus::Passed)).expect("JSON");
+        assert!(plain.get("evidence").is_none());
+
+        let mut probed = result(true, ProbeStatus::Passed);
+        probed.evidence = Some(ProbeEvidence {
+            fixtures: vec![FixtureEvidence {
+                attacker: "fixture-a".to_owned(),
+                victim: "fixture-b".to_owned(),
+                assertions: 2,
+                passed: 2,
+                denials: vec!["not_found".to_owned()],
+                failed: Vec::new(),
+            }],
+        });
+        assert_eq!(
+            serde_json::to_value(probed).expect("JSON")["evidence"],
+            serde_json::json!({"fixtures": [{
+                "attacker": "fixture-a",
+                "victim": "fixture-b",
+                "assertions": 2,
+                "passed": 2,
+                "denials": ["not_found"],
+                "failed": [],
+            }]})
+        );
     }
 
     #[test]
