@@ -3,11 +3,16 @@ use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 use rustls_pki_types::{CertificateDer, ServerName, pem::PemObject};
 use serde_json::Value;
 use tahiti_auth::{AuthorizationContext, IdentityBinding};
+use tahiti_driver::{
+    CancellationToken, ReconcileDriver, ReconcileFuture, ReconcileObservation, ReconcileTarget,
+};
 use tahiti_guest_channel::{
     GuestBundle, GuestChannelClient, GuestChannelErrorCode, GuestCredentialIssuer, GuestServer,
     IssuedCredentials, MAX_CREDENTIAL_LIFETIME_MS, StartupEnvironment,
 };
-use tahiti_manager::{FakeClock, LeaseManager, LeaseRequest, LeaseTarget, MemoryStateStore};
+use tahiti_manager::{
+    FakeClock, LeaseManager, LeaseRequest, LeaseTarget, MemoryLifecycleAuditSink, MemoryStateStore,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -17,6 +22,28 @@ const NOW_MS: u64 = 1_800_000_000_000;
 const LEASE_MS: u64 = 600_000;
 
 type Manager = LeaseManager<MemoryStateStore, FakeClock>;
+
+/// A cluster on which the released sandbox is already gone.
+struct AbsentSandbox;
+
+impl ReconcileDriver for AbsentSandbox {
+    fn observe<'a>(
+        &'a self,
+        _target: &'a ReconcileTarget,
+        _cancellation: &'a CancellationToken,
+    ) -> ReconcileFuture<'a, Option<ReconcileObservation>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn reap<'a>(
+        &'a self,
+        _target: &'a ReconcileTarget,
+        _observation: &'a ReconcileObservation,
+        _cancellation: &'a CancellationToken,
+    ) -> ReconcileFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+}
 
 struct Fixture {
     clock: FakeClock,
@@ -153,6 +180,15 @@ async fn mismatched_lease_is_denied() {
         .manager
         .release(&alice, &first)
         .expect("release first lease");
+    fixture
+        .manager
+        .reconcile_once(
+            &AbsentSandbox,
+            &MemoryLifecycleAuditSink::new(),
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("reconcile released sandbox");
     let second = fixture.acquire(&alice, "lease-2", "sandbox-1");
     let (_second_bundle, second_credential) = fixture.issue(&alice, &second).into_parts();
 

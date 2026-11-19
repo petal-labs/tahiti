@@ -267,6 +267,7 @@ struct ClusterState {
     sandboxes: BTreeMap<String, Value>,
     submitted: Vec<Value>,
     deletes: usize,
+    failing_deletes: usize,
     misrouted: bool,
     next_uid: u64,
 }
@@ -279,6 +280,7 @@ impl ClusterState {
             sandboxes: BTreeMap::new(),
             submitted: Vec::new(),
             deletes: 0,
+            failing_deletes: 0,
             misrouted: false,
             next_uid: 1,
         }
@@ -359,6 +361,13 @@ impl ClusterState {
     }
 
     fn delete(&mut self, name: &str) -> (StatusCode, Value) {
+        if self.failing_deletes > 0 {
+            self.failing_deletes -= 1;
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                status_body(500, "InternalError"),
+            );
+        }
         match self.sandboxes.remove(name) {
             Some(resource) => {
                 self.deletes += 1;
@@ -385,26 +394,32 @@ fn not_found() -> (StatusCode, Value) {
     (StatusCode::NOT_FOUND, status_body(404, "NotFound"))
 }
 
-/// The real Kubernetes sandbox driver, over a real `kube` client whose
-/// transport is the in-process API above.
-pub struct ProductionCluster {
-    driver: KubernetesSandboxDriver,
+/// An in-process Kubernetes API that the real driver talks to through a
+/// real `kube` client. Tests make it hostile or failing.
+#[derive(Clone)]
+pub struct FakeKubernetes {
     state: Arc<Mutex<ClusterState>>,
-    audit: Arc<InMemoryRuntimeAuditSink>,
-    runtime: Runtime,
 }
 
-impl ProductionCluster {
-    /// # Errors
-    ///
-    /// Fails when the async runtime cannot start or the namespace is invalid.
-    pub fn new(cluster_runtime: ClusterRuntime) -> Result<Self, Denial> {
-        let runtime = Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|_error| Denial::new("runtime_unavailable"))?;
-        let state = Arc::new(Mutex::new(ClusterState::new(cluster_runtime)));
-        let api = Arc::clone(&state);
+impl FakeKubernetes {
+    #[must_use]
+    pub fn new(runtime: ClusterRuntime) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(ClusterState::new(runtime))),
+        }
+    }
+
+    /// The namespace every sandbox is created in.
+    #[must_use]
+    pub const fn namespace() -> &'static str {
+        NAMESPACE
+    }
+
+    /// A client whose every request is served by this API. It must be used
+    /// on `runtime`, which drives the client's background task.
+    #[must_use]
+    pub fn client(&self, runtime: &Runtime) -> kube::Client {
+        let api = Arc::clone(&self.state);
         let service = tower::service_fn(move |request: Request<kube::client::Body>| {
             let api = Arc::clone(&api);
             async move {
@@ -429,24 +444,90 @@ impl ProductionCluster {
                 Ok::<_, Infallible>(response)
             }
         });
-        let client = {
-            let _context = runtime.enter();
-            kube::Client::new(service, NAMESPACE)
-        };
+        let _context = runtime.enter();
+        kube::Client::new(service, NAMESPACE)
+    }
+
+    /// Every sandbox manifest the API accepted.
+    #[must_use]
+    pub fn submitted(&self) -> Vec<Value> {
+        self.with_state(|state| state.submitted.clone())
+    }
+
+    /// How many sandboxes currently exist.
+    #[must_use]
+    pub fn sandboxes(&self) -> usize {
+        self.with_state(|state| state.sandboxes.len())
+    }
+
+    /// How many sandboxes were deleted.
+    #[must_use]
+    pub fn deletes(&self) -> usize {
+        self.with_state(|state| state.deletes)
+    }
+
+    /// Makes the next `count` deletes fail with a server error, as an API
+    /// or node outage would.
+    pub fn fail_deletes(&self, count: usize) {
+        self.with_state(|state| state.failing_deletes = count);
+    }
+
+    /// From now on, a read of an unknown sandbox returns another tenant's.
+    pub fn misroute_reads(&self) {
+        self.with_state(|state| state.misrouted = true);
+    }
+
+    /// Mounts a host path into every stored sandbox.
+    pub fn weaken_sandboxes(&self) {
+        self.with_state(|state| {
+            for sandbox in state.sandboxes.values_mut() {
+                if let Some(volumes) =
+                    sandbox["spec"]["podTemplate"]["spec"]["volumes"].as_array_mut()
+                {
+                    volumes.push(json!({
+                        "name": "node-runtime",
+                        "hostPath": {"path": "/run/containerd/containerd.sock"},
+                    }));
+                }
+            }
+        });
+    }
+
+    fn with_state<R>(&self, read: impl FnOnce(&mut ClusterState) -> R) -> R {
+        read(&mut self.state.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+/// The real Kubernetes sandbox driver, over a real `kube` client whose
+/// transport is [`FakeKubernetes`].
+pub struct ProductionCluster {
+    driver: KubernetesSandboxDriver,
+    api: FakeKubernetes,
+    audit: Arc<InMemoryRuntimeAuditSink>,
+    runtime: Runtime,
+}
+
+impl ProductionCluster {
+    /// # Errors
+    ///
+    /// Fails when the async runtime cannot start or the namespace is invalid.
+    pub fn new(cluster_runtime: ClusterRuntime) -> Result<Self, Denial> {
+        let runtime = Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|_error| Denial::new("runtime_unavailable"))?;
+        let api = FakeKubernetes::new(cluster_runtime);
+        let client = api.client(&runtime);
         let config = KubernetesDriverConfig::new(NAMESPACE)
             .map_err(|error| Denial::from_code(error.code()))?;
         let audit = Arc::new(InMemoryRuntimeAuditSink::new());
         let driver = KubernetesSandboxDriver::new(client, &config, audit.clone());
         Ok(Self {
             driver,
-            state,
+            api,
             audit,
             runtime,
         })
-    }
-
-    fn with_state<R>(&self, read: impl FnOnce(&mut ClusterState) -> R) -> R {
-        read(&mut self.state.lock().unwrap_or_else(PoisonError::into_inner))
     }
 }
 
@@ -498,11 +579,11 @@ impl SandboxCluster for ProductionCluster {
     }
 
     fn submitted(&self) -> Vec<Value> {
-        self.with_state(|state| state.submitted.clone())
+        self.api.submitted()
     }
 
     fn deleted(&self) -> usize {
-        self.with_state(|state| state.deletes)
+        self.api.deletes()
     }
 
     fn runtime_refusals(&self) -> usize {
@@ -515,21 +596,10 @@ impl SandboxCluster for ProductionCluster {
     }
 
     fn misroute_reads(&self) {
-        self.with_state(|state| state.misrouted = true);
+        self.api.misroute_reads();
     }
 
     fn weaken_sandboxes(&self) {
-        self.with_state(|state| {
-            for sandbox in state.sandboxes.values_mut() {
-                if let Some(volumes) =
-                    sandbox["spec"]["podTemplate"]["spec"]["volumes"].as_array_mut()
-                {
-                    volumes.push(json!({
-                        "name": "node-runtime",
-                        "hostPath": {"path": "/run/containerd/containerd.sock"},
-                    }));
-                }
-            }
-        });
+        self.api.weaken_sandboxes();
     }
 }

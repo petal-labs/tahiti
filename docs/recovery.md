@@ -1,0 +1,117 @@
+# Failure and disaster recovery
+
+This runbook lists, for every fault Tahiti is tested against:
+
+- what fails closed;
+- what recovers automatically;
+- the state recovery must end in;
+- what an operator does.
+
+The `tahiti-recovery` suite injects each fault into the real components and
+checks that end state, in CI. The decision record is
+[ADR-046](adr/046-failure-and-disaster-recovery.md).
+
+## Running the fault suite
+
+From the repository root:
+
+```sh
+cargo test -p tahiti-recovery --all-targets
+cargo run --quiet -p tahiti-recovery --bin recovery -- security/recovery.json
+./tests/recovery_contract.sh
+```
+
+The binary prints one JSON report and exits with:
+
+- `0` when every fault recovered to its documented state;
+- `1` when any did not;
+- `2` when the registry or invocation was invalid.
+
+CI runs it in the `Unit tests` job's `Run failure and recovery suite` step.
+
+Every scenario runs on fresh components with two isolated tenant/workspace
+fixtures. The *faulted* fixture suffers the fault. The *bystander* fixture keeps
+working alongside it and tries to exploit the recovery. The report records
+them as `victim` and `attacker`.
+
+Each scenario runs twice in each direction, and both runs must reach the same
+end state (`recovery_is_repeatable`). The report format, its redaction, and
+the fail-closed handling of skipped, timed-out, and crashed scenarios are the
+same as the red-team suite's ([`security/red-team.md`](security/red-team.md)).
+
+## Faults and their documented end states
+
+| ID | Fault | Fails closed | Recovers to | Operator action |
+| --- | --- | --- | --- | --- |
+| `FAULT-NODE-001` | A node, and the worker on it, is lost while its sandbox runs. | The lost worker cannot renew. No tenant can lease the stranded sandbox ID. | The lease expires. The next reconciliation pass reaps the sandbox exactly once. The ID can then be leased again. | None while reconciliation runs. On `retries_exhausted`, see below. |
+| `FAULT-MANAGER-001` | The manager crashes with leases held, and again in the middle of cleanup. | Committed state reloads. Nobody can lease a sandbox awaiting cleanup. | Leases survive the restart. An interrupted cleanup resumes and reaps the sandbox exactly once. Every attempt is audited. Completed cleanup stays complete. | Restart the manager on the same state directory. |
+| `FAULT-BROKER-001` | The connector is unavailable before dispatch. | `connector_unavailable`, retry safety `Safe`. Nothing is dispatched. The consumed grant is not reused. | A new approval executes exactly once after the connector recovers. | Restore the connector, then re-approve the action. |
+| `FAULT-KEY-001` | The workspace key manager is unavailable. | `key_unavailable`, retry safety `Safe`. No attach reaches storage. | The owner's volume attaches again with its data intact. | Restore the key manager; retry the attach. |
+| `FAULT-STORAGE-001` | The encrypted volume storage is unavailable. | `backend_unavailable`, retry safety `Safe`. Nothing changes. | The owner's volume attaches again with its data intact. | Restore storage; retry the attach. |
+| `FAULT-AUDIT-001` | The external audit store fails during cleanup. | `audit`: no cleanup runs unaudited, and the sandbox is left in place. | The next pass after audit recovers reaps the sandbox exactly once. The audit names only that sandbox. | Restore the audit store. Reconciliation resumes on its own, within the retry budget. |
+| `FAULT-LEASE-001` | A lease expires while its run is still working. | The next protected call is denied before it reaches the backend. The lease cannot be renewed. A new lease waits for cleanup. | After reaping, work resumes only on a new lease. The expired lease stays dead. | None. The run's orchestrator acquires a new lease (ADR-041). |
+| `FAULT-REVOKE-001` | A grant is revoked, and the broker restarts. | `revoked`, before token resolution, even when the grant was revoked after approval. | Revocation survives the restart. Other tenants' grants are unaffected. | None. Issue a new grant if the action is still wanted. |
+| `FAULT-SIDEFX-001` | A connector call is interrupted after dispatch. | `connector_outcome_unknown`, retry safety `Unsafe`. Nothing retries, and the grant cannot be replayed. | The side effect happened at most once. | Check the provider for the action's effect before approving it again. |
+
+In every scenario, the bystander:
+
+- cannot claim the faulted fixture's resources;
+- keeps its own sandbox, lease, volume, and grants;
+- sees its own actions execute exactly once.
+
+## Sandbox IDs stay reserved until cleanup
+
+A sandbox whose lease expired or was released keeps its ID until
+reconciliation reaps it. Until then, every acquisition of that ID is a
+`conflict`, whoever makes it.
+
+The fault suite found the gap this closes. Before, acquiring a new lease on an
+ended sandbox replaced its record and dropped its pending cleanup. A sandbox
+stranded on a lost node then kept running with no lease, and the next cleanup
+could act on the wrong lease's sandbox. A caller that gets `conflict` for a
+sandbox it just released waits for the next reconciliation pass.
+
+## Recovery point and recovery time
+
+These are guarantees derived from the design, not service-level targets.
+
+**Recovery point (RPO).**
+
+| State | RPO | Why |
+| --- | --- | --- |
+| Lease and lifecycle state | 0 | The manager commits each change, including each cleanup attempt, before acting on it. The file store flushes and atomically replaces its snapshot. |
+| Approval grants and revocations | 0 | Committed before the action they govern. A revocation is persisted before its audit event. |
+| Lifecycle, broker, and memory audit | 0 for every decision that took effect | A decision is audited before its side effect. If audit fails, the action does not happen. |
+| Workspace volume data | The last write that reached the encrypted volume | Data the guest had not written to the volume before the fault is lost. |
+| An action interrupted after dispatch | At most one provider side effect, of unknown outcome | It is never retried. The operator checks the provider. |
+
+**Recovery time (RTO)** for a sandbox whose node, worker, or manager is lost:
+
+```
+RTO ≤ remaining lease time + reconcile interval × attempts + driver delete time
+```
+
+| Term | Bound |
+| --- | --- |
+| Remaining lease time | At most the lease duration the worker requested. That is capped at `MAX_LEASE_DURATION_MS` (24 hours). Shorter leases with regular renewal shorten recovery. |
+| Reconcile interval | Deployment configuration: how often the operator runs `reconcile_once`. |
+| Attempts | One pass reaps a sandbox when the cluster API is healthy. Failed passes retry, up to `MAX_RECONCILE_ATTEMPTS` (3). |
+
+The sandbox ID can be leased again as soon as the reaping pass commits.
+Outages of the key manager, storage, audit store, or connector need no
+reconciliation. They recover as soon as the dependency returns and the caller
+retries a `Safe` refusal.
+
+## When cleanup is exhausted
+
+A sandbox whose cleanup failed `MAX_RECONCILE_ATTEMPTS` times is reported as
+`retries_exhausted` on every later pass. Its ID stays reserved: it fails
+closed rather than risk a running sandbox without a lease. To recover:
+
+1. Restore the cluster API.
+2. Confirm in the cluster that the sandbox resource is gone, or delete it by
+   its UID.
+3. Clear the record from the manager's state, which this release supports
+   only through a reviewed state edit.
+
+An operator command for that last step is not yet provided.

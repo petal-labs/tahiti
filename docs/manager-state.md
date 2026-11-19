@@ -10,7 +10,10 @@ An acquisition creates a `pending` sandbox record with one active lease. Renew
 extends expiry from the current trusted clock, release makes the lease stale,
 and an expiry sweep durably marks every lease whose deadline is at or before the
 clock value. A released or expired sandbox may receive a new, globally unused
-lease identifier. Old lease identifiers cannot mutate replacement records.
+lease identifier only after reconciliation has reaped it. Until then, every
+acquisition of that sandbox identifier, by any tenant, is a conflict. Replacing
+the record earlier would drop its pending cleanup and leave the old sandbox
+running with no lease. Old lease identifiers cannot mutate replacement records.
 
 The file store bounds snapshots to 1 MiB, decodes a closed versioned schema, and
 atomically replaces the previous snapshot only after flushing the new file. A

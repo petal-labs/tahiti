@@ -184,6 +184,7 @@ fn key_can_be_reused_as_a_new_request_after_retention_expires() {
         .expect("first acquisition");
 
     clock.set(1_000 + IDEMPOTENCY_RETENTION_MS);
+    support::reconcile_absent(&manager);
     let replacement = manager
         .acquire_idempotent(
             &owner,

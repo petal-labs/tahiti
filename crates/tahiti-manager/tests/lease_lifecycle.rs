@@ -42,12 +42,20 @@ fn acquire_renew_release_and_expiry_are_deterministic() {
     assert_eq!(released.code(), ManagerErrorCode::StaleLease);
 
     clock.set(3_000);
+    let early = manager
+        .acquire(
+            &owner,
+            &LeaseRequest::new("lease-2", "sandbox-1", 100).expect("request"),
+        )
+        .expect_err("a released sandbox awaits cleanup");
+    assert_eq!(early.code(), ManagerErrorCode::Conflict);
+    support::reconcile_absent(&manager);
     manager
         .acquire(
             &owner,
             &LeaseRequest::new("lease-2", "sandbox-1", 100).expect("request"),
         )
-        .expect("reacquire released sandbox");
+        .expect("reacquire reaped sandbox");
     clock.set(3_100);
     assert_eq!(manager.expire().expect("expire leases"), 1);
     let expired = manager
@@ -110,12 +118,13 @@ fn stale_lease_and_invalid_transition_are_rejected_without_mutation() {
         )
         .expect("acquire old lease");
     clock.set(1_100);
+    support::reconcile_absent(&manager);
     manager
         .acquire(
             &owner,
             &LeaseRequest::new("lease-new", "sandbox-1", 500).expect("request"),
         )
-        .expect("replace expired lease");
+        .expect("replace reaped expired lease");
 
     let stale = manager
         .renew(&owner, &target("lease-old", "sandbox-1"), 500)
