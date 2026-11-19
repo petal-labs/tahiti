@@ -229,9 +229,14 @@ func TestAResumedRunGetsANewLeaseAndTheOldWorkerIsFencedOut(t *testing.T) {
 		t.Fatal(err)
 	}
 	close(s.release)
+	// The old worker's write is refused by Tahiti as stale, and its attempt to
+	// record that failure is refused by the fenced run store.
 	var refusal *tahiti.Error
-	if err := <-old; !errors.As(err, &refusal) || refusal.Code != "stale_lease" {
-		t.Fatalf("the old worker must be refused as stale: %v", err)
+	if err := <-old; !errors.Is(err, ErrSuperseded) && (!errors.As(err, &refusal) || refusal.Code != "stale_lease") {
+		t.Fatalf("the old worker must be fenced out: %v", err)
+	}
+	if fake.refused != 1 {
+		t.Fatalf("Tahiti must refuse the old worker's write: %d refusals", fake.refused)
 	}
 
 	if fake.file("sbx_01", "before.txt") != "kept" || fake.file("sbx_01", "after.txt") != "resumed" {
@@ -512,6 +517,17 @@ func TestASupersededWorkerCannotClaim(t *testing.T) {
 	if fake.file("sbx_01", "work.txt") != "done" || fake.liveLeases() != 0 {
 		t.Fatalf("workspace=%v live=%d", fake.workspace, fake.liveLeases())
 	}
+
+	// The fenced run store stops this worker before its acquire node runs, so
+	// check the acquire node's own fence directly: it is the second layer.
+	stale := guard.session("run-late", 1)
+	node := NewAcquireNode("acquire", sandboxConfig, fake)
+	if _, err := acquire(withSession(context.Background(), stale), stale, node); !errors.Is(err, ErrSuperseded) {
+		t.Fatalf("a superseded generation's acquire must be refused: %v", err)
+	}
+	if len(fake.creates) != creates {
+		t.Fatalf("a superseded acquire reached Tahiti: %v", fake.creates[creates:])
+	}
 }
 
 // What a run holds decides what a resume claims: a completed run, and a
@@ -563,4 +579,98 @@ func TestResumeClaimsOnlyWhatTheRunStillHolds(t *testing.T) {
 			t.Fatalf("a sandbox the run released was claimed again: %v", fake.creates[creates:])
 		}
 	})
+}
+
+// A crashed worker that wakes after a resume settled the run must not write
+// its stale state over the resumed run's checkpoint: PetalFlow's run store
+// has no compare-and-swap, so the Guard fences it by generation.
+func TestASupersededWorkerCannotOverwriteTheResumedRunsCheckpoint(t *testing.T) {
+	fake, bindings, store, s := newFenced(), NewMemoryBindings(16), runtime.NewMemoryRunStore(), newStall()
+	g := durableGraph(t, fake, s.node(fake))
+	guard := Guard{Sandboxes: fake, Bindings: bindings}
+	old := crash(t, guard, g, s, "run-zombie", store)
+	if _, err := guard.Resume(context.Background(), runtime.NewRuntime(), g, "run-zombie", durable("", store)); err != nil {
+		t.Fatal(err)
+	}
+	close(s.release)
+	if err := <-old; err == nil {
+		t.Fatal("the superseded worker must fail")
+	}
+
+	record, err := store.Get(context.Background(), "run-zombie")
+	if err != nil || record.Status != runtime.RunStatusCompleted {
+		t.Fatalf("the resumed run's settled record was overwritten: %+v %v", record, err)
+	}
+	if _, err := guard.Resume(context.Background(), runtime.NewRuntime(), g, "run-zombie", durable("", store)); !errors.Is(err, runtime.ErrRunAlreadySettled) {
+		t.Fatalf("a settled run must stay settled: %v", err)
+	}
+
+	// The fenced store refuses the superseded generation's writes directly.
+	superseded := fencedRuns{store: store, bindings: bindings, runID: "run-zombie", generation: 1}
+	if err := superseded.Update(context.Background(), record); !errors.Is(err, ErrSuperseded) {
+		t.Fatalf("a superseded generation's update must be refused: %v", err)
+	}
+	if err := superseded.Cancel(context.Background(), "run-zombie"); !errors.Is(err, ErrSuperseded) {
+		t.Fatalf("a superseded generation's cancel must be refused: %v", err)
+	}
+	binding, err := bindings.Load(context.Background(), "run-zombie")
+	if err != nil {
+		t.Fatal(err)
+	}
+	current := fencedRuns{store: store, bindings: bindings, runID: "run-zombie", generation: binding.Generation}
+	if _, err := current.Get(context.Background(), "run-zombie"); err != nil {
+		t.Fatalf("reads are never fenced: %v", err)
+	}
+	other := &runtime.RunRecord{ID: "run-other"}
+	if err := superseded.Update(context.Background(), other); err == nil {
+		t.Fatal("a guarded store must refuse records of another run")
+	}
+}
+
+// capturing records the run store each call hands PetalFlow.
+type capturing struct {
+	runtime.Runtime
+	stores []runtime.RunStore
+}
+
+func (c *capturing) Run(_ context.Context, _ graph.Graph, env *core.Envelope, opts runtime.RunOptions) (*core.Envelope, error) {
+	c.stores = append(c.stores, opts.RunStore)
+	return env, nil
+}
+
+func (c *capturing) Resume(_ context.Context, _ graph.Graph, _ string, opts runtime.RunOptions) (*core.Envelope, error) {
+	c.stores = append(c.stores, opts.RunStore)
+	return core.NewEnvelope(), nil
+}
+
+func TestEveryGenerationWritesThroughAStoreFencedToIt(t *testing.T) {
+	fake, bindings, store := newFenced(), NewMemoryBindings(4), runtime.NewMemoryRunStore()
+	g := durableGraph(t, fake, writer(fake, "x.txt", "x"))
+	guard := Guard{Sandboxes: fake, Bindings: bindings}
+	pf := &capturing{}
+	if _, err := guard.Run(context.Background(), pf, g, core.NewEnvelope(), durable("run-fenced", store)); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if _, err := guard.Resume(context.Background(), pf, g, "run-fenced", durable("", store)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(pf.stores) != 3 {
+		t.Fatalf("calls: %d", len(pf.stores))
+	}
+	for index, handed := range pf.stores {
+		fenced, ok := handed.(fencedCompleter)
+		if !ok || fenced.store != store || fenced.runID != "run-fenced" || fenced.generation != uint64(index+1) {
+			t.Fatalf("call %d must write through a store fenced to generation %d: %#v", index, index+1, handed)
+		}
+	}
+	// A run without a durable store is left without one.
+	plain := &capturing{}
+	if _, err := guard.Run(context.Background(), plain, g, core.NewEnvelope(), options("run-plain", nil)); err != nil {
+		t.Fatal(err)
+	}
+	if plain.stores[0] != nil {
+		t.Fatal("no store must be invented for a run without one")
+	}
 }

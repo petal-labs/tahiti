@@ -719,6 +719,36 @@ jobs:
           /opt/google/chrome/chrome --version
           ./scripts/verify-phase6-gate.sh
 
+  phase-7-exit-gate:
+    name: Phase 7 exit gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Set up pinned Go toolchain
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: .go-version
+          cache: false
+      - name: Restore locked Cargo downloads
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+          key: ${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - name: Verify gate artifact contract
+        run: ./tests/phase7_exit_gate_contract.sh
+      - name: Download locked Go modules
+        run: |
+          (cd integrations/petalflow && go mod download && go mod verify)
+          (cd protocol/go && go mod download && go mod verify)
+      - name: Run end-to-end workflow, security-negative, and fault gate
+        run: ./scripts/verify-phase7-gate.sh
+
   threat-probes:
     name: Threat probes (container-vm)
     runs-on: ubuntu-24.04
