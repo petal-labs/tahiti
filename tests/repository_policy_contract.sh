@@ -42,9 +42,29 @@ assert_contains .github/workflows/ci.yml './scripts/check-unsafe.sh'
 assert_contains .github/workflows/ci.yml './scripts/test-security-gates.sh'
 assert_contains README.md 'cargo deny --offline --locked --all-features check advisories bans licenses sources'
 
-if grep -Eq 'printenv|(^|[[:space:]])env([[:space:]]|$)|set[[:space:]]+-x|toJSON|upload-artifact|secrets\.' \
+if grep -Eq 'printenv|(^|[[:space:]])env([[:space:]]|$)|set[[:space:]]+-x|toJSON|secrets\.' \
   "${WORKFLOW_FILE}"; then
-  fail 'workflow can dump environments, secrets, or artifacts'
+  fail 'workflow can dump environments or secrets'
 fi
+
+# ADR-010: the only uploaded artifact is the supply-chain evidence, written by
+# scripts/supply-chain-evidence.sh outside the checkout.
+[[ "$(grep -c 'uses: actions/upload-artifact@' "${WORKFLOW_FILE}")" == 1 ]] ||
+  fail 'workflow uploads an artifact other than the supply-chain evidence'
+grep -A4 'uses: actions/upload-artifact@[0-9a-f]\{40\}' "${WORKFLOW_FILE}" |
+  grep -Fq 'path: ${{ runner.temp }}/supply-chain-evidence' ||
+  fail 'the uploaded artifact is not the supply-chain evidence'
+
+# Workflow permissions stay read-only; only the main-branch attestation job
+# may mint OIDC tokens or write attestations.
+assert_contains .github/workflows/ci.yml '^permissions:$'
+grep -A1 '^permissions:$' "${WORKFLOW_FILE}" | grep -Fq '  contents: read' ||
+  fail 'workflow permissions are not read-only'
+writers="$(awk '/^  [a-z0-9-]+:$/ { job = $1 } /: write$/ { print job }' "${WORKFLOW_FILE}" | sort -u)"
+[[ -z "${writers}" || "${writers}" == 'supply-chain-attestation:' ]] ||
+  fail "jobs other than supply-chain-attestation request write permissions: ${writers}"
+grep -A2 '^  supply-chain-attestation:$' "${WORKFLOW_FILE}" |
+  grep -Fq "if: github.event_name == 'push' && github.ref == 'refs/heads/main'" ||
+  fail 'the attestation job can run outside main-branch pushes'
 
 printf 'repository policy contract passed\n'

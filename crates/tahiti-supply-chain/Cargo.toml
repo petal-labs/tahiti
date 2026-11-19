@@ -1,0 +1,21 @@
+[package]
+name = "tahiti-supply-chain"
+description = "Digest-pinned, signed, provenance-, SBOM-, and vulnerability-checked image admission"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64 = "0.22.1"
+ed25519-dalek = "2.2.0"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.145"
+tahiti-auth = { version = "0.1.0", path = "../tahiti-auth" }
+tahiti-driver = { version = "0.1.0", path = "../tahiti-driver" }
+tahiti-manager = { version = "0.1.0", path = "../tahiti-manager" }
+tahiti-protocol = { version = "0.1.0", path = "../tahiti-protocol" }
+
+[lints]
+workspace = true

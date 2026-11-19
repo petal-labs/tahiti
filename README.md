@@ -78,6 +78,10 @@ cargo test -p tahiti-driver-k8s-spike --all-targets
 cargo test -p tahiti-memory --all-targets
 ./tests/telemetry_contract.sh
 cargo test -p tahiti-telemetry --all-targets
+./tests/supply_chain_contract.sh
+cargo test -p tahiti-supply-chain --all-targets
+./scripts/install-supply-chain-tools.sh <tool dir>  # Linux x86_64 pins Trivy
+PATH=<tool dir>/bin:$PATH ./scripts/supply-chain-evidence.sh <evidence dir outside the repo>
 ```
 
 Bootstrap conventions are recorded in
@@ -107,6 +111,9 @@ Tahiti telemetry schema v1, keyed and scoped references, the PetalFlow
 OpenTelemetry trace mapping, audit-first Rust telemetry, and the sampling and
 redaction rules are recorded in
 [`docs/adr/043-telemetry-schema.md`](docs/adr/043-telemetry-schema.md).
+Digest-pinned, signed, provenance-, SBOM-, and vulnerability-checked image
+admission, revocation, and the CI SBOM and provenance evidence are recorded in
+[`docs/adr/044-image-supply-chain-admission.md`](docs/adr/044-image-supply-chain-admission.md).
 Workload authentication and immutable authorization context decisions are in
 [`docs/adr/002-workload-authentication.md`](docs/adr/002-workload-authentication.md)
 and [`docs/adr/003-authorization-context.md`](docs/adr/003-authorization-context.md).
