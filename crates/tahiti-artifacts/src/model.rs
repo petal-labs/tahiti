@@ -135,7 +135,10 @@ impl fmt::Debug for ArtifactPublishRequest {
     }
 }
 
-#[derive(Clone, Eq, PartialEq)]
+/// A published artifact's stable provenance. It serializes for a durable
+/// receipt, and deserializes only after every field is validated.
+#[derive(Clone, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "StoredArtifact")]
 pub struct PublishedArtifact {
     artifact_id: String,
     size: u64,
@@ -232,6 +235,54 @@ impl PublishedArtifact {
     }
 }
 
+/// The unvalidated form of a stored [`PublishedArtifact`].
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredArtifact {
+    artifact_id: String,
+    size: u64,
+    workspace_binding: String,
+    source_binding: String,
+    policy_version: String,
+    scanner: String,
+    scanner_version: String,
+    published_at_unix_ms: u64,
+}
+
+impl TryFrom<StoredArtifact> for PublishedArtifact {
+    type Error = &'static str;
+
+    fn try_from(stored: StoredArtifact) -> Result<Self, Self::Error> {
+        let hex = |value: &str| {
+            value.len() == 64
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        };
+        let valid = stored.artifact_id.strip_prefix("sha256:").is_some_and(hex)
+            && stored.size <= MAX_ARTIFACT_BYTES as u64
+            && hex(&stored.workspace_binding)
+            && hex(&stored.source_binding)
+            && valid_metadata(&stored.policy_version)
+            && valid_metadata(&stored.scanner)
+            && valid_metadata(&stored.scanner_version)
+            && stored.published_at_unix_ms != 0;
+        if !valid {
+            return Err("invalid stored artifact");
+        }
+        Ok(Self::new(
+            stored.artifact_id,
+            stored.size,
+            stored.workspace_binding,
+            stored.source_binding,
+            stored.policy_version,
+            stored.scanner,
+            stored.scanner_version,
+            stored.published_at_unix_ms,
+        ))
+    }
+}
+
 impl fmt::Debug for PublishedArtifact {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("PublishedArtifact { redacted: true }")
@@ -293,4 +344,66 @@ fn valid_sha256(value: &str) -> bool {
                 .bytes()
                 .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn artifact() -> PublishedArtifact {
+        PublishedArtifact::new(
+            artifact_id(b"output"),
+            6,
+            "a".repeat(64),
+            "b".repeat(64),
+            "policy-v1".to_owned(),
+            "defender-for-storage".to_owned(),
+            "malware-scanning".to_owned(),
+            7,
+        )
+    }
+
+    /// The durable receipt schema: a change here changes what stored
+    /// receipts mean, so it must be deliberate.
+    #[test]
+    fn a_published_artifact_round_trips_and_its_schema_is_stable() {
+        let value = serde_json::to_value(artifact()).expect("json");
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "artifact_id": artifact_id(b"output"),
+                "size": 6,
+                "workspace_binding": "a".repeat(64),
+                "source_binding": "b".repeat(64),
+                "policy_version": "policy-v1",
+                "scanner": "defender-for-storage",
+                "scanner_version": "malware-scanning",
+                "published_at_unix_ms": 7
+            })
+        );
+        let decoded: PublishedArtifact = serde_json::from_value(value).expect("decoded");
+        assert_eq!(decoded, artifact());
+    }
+
+    #[test]
+    fn a_stored_artifact_is_validated_before_use() {
+        let good = serde_json::to_value(artifact()).expect("json");
+        for (field, value) in [
+            ("artifact_id", serde_json::json!("md5:abc")),
+            ("size", serde_json::json!(MAX_ARTIFACT_BYTES + 1)),
+            ("workspace_binding", serde_json::json!("short")),
+            ("source_binding", serde_json::json!("B".repeat(64))),
+            ("policy_version", serde_json::json!("Policy V1")),
+            ("scanner", serde_json::json!("")),
+            ("published_at_unix_ms", serde_json::json!(0)),
+            ("unknown", serde_json::json!(true)),
+        ] {
+            let mut stored = good.clone();
+            stored[field] = value;
+            assert!(
+                serde_json::from_value::<PublishedArtifact>(stored).is_err(),
+                "{field}"
+            );
+        }
+    }
 }

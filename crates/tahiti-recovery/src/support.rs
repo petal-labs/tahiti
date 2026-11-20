@@ -228,6 +228,10 @@ impl StateDirectory {
     pub(crate) fn state_file(&self) -> PathBuf {
         self.0.join("state.json")
     }
+
+    pub(crate) fn path(&self) -> &std::path::Path {
+        &self.0
+    }
 }
 
 impl Drop for StateDirectory {

@@ -104,6 +104,9 @@ struct BlobState {
     /// A time-based immutability policy with protected appends: blobs can
     /// be created and appended to, never overwritten or deleted.
     immutable: bool,
+    /// Index tags of each blob, with when each becomes visible.
+    tags: BTreeMap<String, Vec<(String, String, std::time::Instant)>>,
+    defender: Option<Defender>,
     fault: BlobFault,
 }
 
@@ -119,6 +122,17 @@ impl Shared {
     fn state(&self) -> std::sync::MutexGuard<'_, BlobState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// How the fake's Defender for Storage answers each uploaded blob.
+#[derive(Clone, Debug)]
+pub struct Defender {
+    /// Bytes whose presence makes a blob malicious.
+    pub signatures: Vec<Vec<u8>>,
+    /// How long after the upload the verdict tag appears.
+    pub delay: Duration,
+    /// A verdict to write instead of scanning, such as `Scan aborted`.
+    pub verdict: Option<String>,
 }
 
 /// An Azure Blob service over TLS on a loopback port.
@@ -188,6 +202,19 @@ impl FakeBlobService {
             format!("{container}/{name}"),
             (Bytes::copy_from_slice(bytes), etag),
         );
+    }
+
+    /// Scans every later upload as Defender for Storage would, or stops.
+    pub fn set_defender(&self, defender: Option<Defender>) {
+        self.shared.state().defender = defender;
+    }
+
+    /// Sets an index tag directly, as a party with tag write access would.
+    pub fn set_tag(&self, container: &str, name: &str, key: &str, value: &str) {
+        let mut state = self.shared.state();
+        let tags = state.tags.entry(format!("{container}/{name}")).or_default();
+        tags.retain(|(existing, _value, _visible)| existing != key);
+        tags.push((key.to_owned(), value.to_owned(), std::time::Instant::now()));
     }
 
     /// Applies a time-based immutability policy that allows appends.
@@ -277,6 +304,7 @@ async fn blob(shared: &Shared, request: Request<Incoming>) -> Response<Full<Byte
         return refuse(StatusCode::NOT_FOUND, "ContainerNotFound");
     }
     match *request.method() {
+        Method::GET if request.uri().query() == Some("comp=tags") => tags(shared, &path),
         Method::GET => read(shared, &path, &fault),
         Method::PUT if request.uri().query() == Some("comp=appendblock") => {
             append(shared, &path, request).await
@@ -299,6 +327,42 @@ fn read(shared: &Shared, path: &str, fault: &BlobFault) -> Response<Full<Bytes>>
     if *fault != BlobFault::MissingEtag {
         response.headers_mut().insert(ETAG, etag_value(etag));
     }
+    response
+}
+
+fn tags(shared: &Shared, path: &str) -> Response<Full<Bytes>> {
+    let state = shared.state();
+    if !state.blobs.contains_key(path) {
+        return refuse(StatusCode::NOT_FOUND, "BlobNotFound");
+    }
+    let now = std::time::Instant::now();
+    let escape = |text: &str| {
+        text.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    };
+    let set = state
+        .tags
+        .get(path)
+        .into_iter()
+        .flatten()
+        .filter(|(_key, _value, visible)| *visible <= now)
+        .fold(String::new(), |mut set, (key, value, _visible)| {
+            use std::fmt::Write as _;
+            let _written = write!(
+                set,
+                "<Tag><Key>{}</Key><Value>{}</Value></Tag>",
+                escape(key),
+                escape(value)
+            );
+            set
+        });
+    let mut response = Response::new(Full::new(Bytes::from(format!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?><Tags><TagSet>{set}</TagSet></Tags>"
+    ))));
+    response
+        .headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("application/xml"));
     response
 }
 
@@ -429,6 +493,28 @@ async fn write(shared: &Shared, path: &str, request: Request<Incoming>) -> Respo
         _otherwise => return refuse(StatusCode::PRECONDITION_FAILED, "ConditionNotMet"),
     }
     let etag = shared.next_etag.fetch_add(1, Ordering::SeqCst);
+    if let Some(defender) = state.defender.clone() {
+        let verdict = defender.verdict.clone().unwrap_or_else(|| {
+            let malicious = defender.signatures.iter().any(|signature| {
+                body.windows(signature.len())
+                    .any(|window| window == signature.as_slice())
+            });
+            if malicious {
+                "Malicious"
+            } else {
+                "No threats found"
+            }
+            .to_owned()
+        });
+        state.tags.insert(
+            path.to_owned(),
+            vec![(
+                "Malware Scanning scan result".to_owned(),
+                verdict,
+                std::time::Instant::now() + defender.delay,
+            )],
+        );
+    }
     state.blobs.insert(path.to_owned(), (body, etag));
     if append_blob {
         state.appends.insert(path.to_owned(), 0);

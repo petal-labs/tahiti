@@ -7,6 +7,7 @@
 //! recovery neither disturb nor hand anything to another tenant.
 
 mod area;
+mod artifacts;
 mod audit;
 mod broker;
 mod lease;
@@ -38,5 +39,6 @@ pub fn catalog() -> Vec<Probe<FaultArea>> {
         broker::state_outage_scenario(),
         broker::audit_outage_scenario(),
         workspace::key_vault_outage_scenario(),
+        artifacts::scenario(),
     ]
 }

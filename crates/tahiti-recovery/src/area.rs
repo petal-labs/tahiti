@@ -28,11 +28,13 @@ pub enum FaultArea {
     /// The Azure Key Vault behind the workspace key provider fails, or holds
     /// the key unusable.
     KeyVaultOutage,
+    /// The artifact store fails, or the malware scanner gives no verdict.
+    ArtifactStoreOutage,
 }
 
 impl FaultArea {
     /// Every fault the suite must cover.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::NodeLoss,
         Self::ManagerCrash,
         Self::BrokerOutage,
@@ -45,6 +47,7 @@ impl FaultArea {
         Self::StateStoreOutage,
         Self::ExternalAuditOutage,
         Self::KeyVaultOutage,
+        Self::ArtifactStoreOutage,
     ];
 }
 
@@ -63,6 +66,7 @@ impl SuiteArea for FaultArea {
             Self::StateStoreOutage => "state-store-outage",
             Self::ExternalAuditOutage => "external-audit-outage",
             Self::KeyVaultOutage => "key-vault-outage",
+            Self::ArtifactStoreOutage => "artifact-store-outage",
         }
     }
 

@@ -31,12 +31,16 @@ impl ScanReport {
         Self::new(true, scanner.into(), version.into())
     }
 
-    fn malware(scanner: &str, version: &str) -> Self {
-        Self {
-            clean: false,
-            scanner: scanner.to_owned(),
-            version: version.to_owned(),
-        }
+    /// Creates a malware result with bounded scanner provenance.
+    ///
+    /// # Errors
+    ///
+    /// Rejects malformed scanner metadata.
+    pub fn malware(
+        scanner: impl Into<String>,
+        version: impl Into<String>,
+    ) -> Result<Self, ArtifactScannerError> {
+        Self::new(false, scanner.into(), version.into())
     }
 
     fn new(clean: bool, scanner: String, version: String) -> Result<Self, ArtifactScannerError> {
@@ -173,7 +177,7 @@ impl ArtifactScanner for MemoryArtifactScanner {
                 .any(|window| window == signature)
         });
         Ok(if malicious {
-            ScanReport::malware(&self.scanner, &self.version)
+            ScanReport::malware((*self.scanner).clone(), (*self.version).clone())?
         } else {
             ScanReport::new(true, (*self.scanner).clone(), (*self.version).clone())?
         })

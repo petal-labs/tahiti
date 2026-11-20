@@ -17,7 +17,11 @@ pub struct QuarantinedArtifact {
 }
 
 impl QuarantinedArtifact {
-    pub(crate) fn new(id: &str, bytes: Vec<u8>) -> Self {
+    /// The bytes a trusted quarantine holds under `id`. Only an
+    /// [`ArtifactQuarantine`] implementation returns one, after it has
+    /// durably and immutably stored exactly these bytes.
+    #[must_use]
+    pub fn new(id: &str, bytes: Vec<u8>) -> Self {
         Self {
             id: id.to_owned(),
             bytes: immutable_bytes(bytes),
