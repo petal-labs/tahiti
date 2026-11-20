@@ -141,7 +141,9 @@ impl FakeCortex {
                 let key = arguments["key"].as_str().expect("key").to_owned();
                 let slot = (namespace, run, key.clone());
                 let previous = data.get(&slot).map_or(0, |(_, version)| *version);
+                // Cortex checks only a positive expected version.
                 if let Some(expected) = arguments.get("expected_version")
+                    && expected.as_i64().is_none_or(|expected| expected > 0)
                     && expected.as_u64() != Some(previous)
                 {
                     return json!({"conflict": true});
@@ -630,6 +632,15 @@ fn requests_are_typed_and_bounded() {
         json!(1),
         Some(u32::MAX),
         None,
+        persistent,
+    ));
+    // Cortex treats an expected version of 0 as no condition at all, so a
+    // create-only-if-absent write would silently overwrite.
+    invalid(MemoryOperation::context_set(
+        "k",
+        json!(1),
+        None,
+        Some(0),
         persistent,
     ));
     invalid(MemoryOperation::context_list(

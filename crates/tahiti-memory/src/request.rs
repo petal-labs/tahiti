@@ -98,8 +98,9 @@ impl MemoryOperation {
     ///
     /// # Errors
     ///
-    /// Rejects an invalid key, a null or oversized value, and a TTL outside
-    /// `1..=MAX_CONTEXT_TTL_SECONDS`.
+    /// Rejects an invalid key, a null or oversized value, a TTL outside
+    /// `1..=MAX_CONTEXT_TTL_SECONDS`, and an expected version of 0, which
+    /// Cortex would treat as no condition at all.
     pub fn context_set(
         key: &str,
         value: Value,
@@ -113,6 +114,9 @@ impl MemoryOperation {
             return Err(MemoryError::invalid_request());
         }
         if ttl_seconds.is_some_and(|ttl| ttl == 0 || ttl > MAX_CONTEXT_TTL_SECONDS) {
+            return Err(MemoryError::invalid_request());
+        }
+        if expected_version == Some(0) {
             return Err(MemoryError::invalid_request());
         }
         Ok(Self::ContextSet {
