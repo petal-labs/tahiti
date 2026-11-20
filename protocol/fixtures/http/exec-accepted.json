@@ -24,7 +24,7 @@
     "method": "POST",
     "path": "/v1/exec",
     "headers": {
-      "tahiti-protocol-version": "1.6",
+      "tahiti-protocol-version": "1.7",
       "tahiti-lease-id": "lease_exec",
       "content-type": "application/json"
     },
@@ -48,7 +48,7 @@
   "response": {
     "status": 202,
     "headers": {
-      "tahiti-protocol-version": "1.6"
+      "tahiti-protocol-version": "1.7"
     }
   },
   "expect": {

@@ -229,6 +229,12 @@ type Lease struct {
 	Version         ProtocolVersion `json:"version"`
 }
 
+// LeaseRenewRequest defines model for LeaseRenewRequest.
+type LeaseRenewRequest struct {
+	SandboxId Identifier      `json:"sandbox_id"`
+	Version   ProtocolVersion `json:"version"`
+}
+
 // ProtocolVersion defines model for ProtocolVersion.
 type ProtocolVersion struct {
 	Major uint16 `json:"major"`
@@ -352,6 +358,12 @@ type GetLeaseParams struct {
 	TahitiProtocolVersion RequestedProtocolVersion `json:"Tahiti-Protocol-Version"`
 }
 
+// RenewLeaseParams defines parameters for RenewLease.
+type RenewLeaseParams struct {
+	// TahitiProtocolVersion Requested major and minor protocol version.
+	TahitiProtocolVersion RequestedProtocolVersion `json:"Tahiti-Protocol-Version"`
+}
+
 // CreateSandboxParams defines parameters for CreateSandbox.
 type CreateSandboxParams struct {
 	// TahitiProtocolVersion Requested major and minor protocol version.
@@ -381,6 +393,9 @@ type CreateDirectoryJSONRequestBody = DirectoryCreateRequest
 
 // ReadFileJSONRequestBody defines body for ReadFile for application/json ContentType.
 type ReadFileJSONRequestBody = FileReadRequest
+
+// RenewLeaseJSONRequestBody defines body for RenewLease for application/json ContentType.
+type RenewLeaseJSONRequestBody = LeaseRenewRequest
 
 // CreateSandboxJSONRequestBody defines body for CreateSandbox for application/json ContentType.
 type CreateSandboxJSONRequestBody = SandboxSpec

@@ -38,6 +38,17 @@ for code in stale_lease lease_conflict; do
   grep -Eq "^[[:space:]]+- ${code}$" "${ROOT_DIR}/protocol/openapi.yaml" || fail "missing error code ${code}"
 done
 
+# Renewal is public, and the server alone chooses how long a lease lasts.
+grep -Fq 'operationId: renewLease' "${ROOT_DIR}/protocol/openapi.yaml" ||
+  fail 'lease renewal is not a public operation'
+renew_schema="$(awk '/^    LeaseRenewRequest:$/ { inside = 1; next } inside && /^    [A-Za-z]+:$/ { exit } inside { print }' \
+  "${ROOT_DIR}/protocol/openapi.yaml")"
+[[ -n "${renew_schema}" ]] || fail 'LeaseRenewRequest is missing'
+grep -Fq 'additionalProperties: false' <<<"${renew_schema}" || fail 'LeaseRenewRequest is not closed'
+if grep -Eq 'duration|expires' <<<"${renew_schema}"; then
+  fail 'a client can choose its lease duration'
+fi
+
 if grep -R -Eq 'tenant_?id' "${ROOT_DIR}/protocol/openapi.yaml" \
   "${ROOT_DIR}/crates/tahiti-protocol/src" "${ROOT_DIR}/crates/tahiti-client/src" \
   "${ROOT_DIR}/protocol/go/client/client.go" "${ROOT_DIR}/protocol/go/client/types.go"; then
@@ -55,7 +66,8 @@ done
 for fixture in incompatible-major-426 response-too-large response-unknown-field \
   request-tenant-field request-sandbox-tenant-field error-stale-lease error-lease-conflict \
   request-missing-lease-id request-invalid-lease-id exec-negotiated-below-lease-fencing \
-  response-claim-without-lease; do
+  response-claim-without-lease renew-lease renew-lease-negotiated-below-renewal \
+  error-renew-stale-lease request-renew-lease-id-traversal; do
   [[ -f "${ROOT_DIR}/protocol/fixtures/http/${fixture}.json" ]] ||
     fail "missing golden exchange ${fixture}"
 done

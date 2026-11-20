@@ -19,6 +19,7 @@ type (
 	FileWriteRequest       = api.FileWriteRequest
 	FileWriteResult        = api.FileWriteResult
 	Lease                  = api.Lease
+	LeaseRenewRequest      = api.LeaseRenewRequest
 	ProtocolVersion        = api.ProtocolVersion
 	SandboxClaim           = api.SandboxClaim
 	SandboxSpec            = api.SandboxSpec

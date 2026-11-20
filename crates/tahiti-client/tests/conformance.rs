@@ -10,7 +10,7 @@ use support::{
 use tahiti_client::{Client, ClientError, ClientErrorKind, IdempotencyKey, OPERATIONS};
 use tahiti_protocol::{
     DirectoryCreateRequest, ExecRequest, FileListRequest, FileReadRequest, FileWriteRequest,
-    SandboxSpec,
+    LeaseRenewRequest, SandboxSpec,
 };
 
 /// Runs one fixture's operation. Inputs decode through the closed request
@@ -76,6 +76,13 @@ async fn call(client: &Client, operation: &str, input: &Value) -> Result<Value, 
                 .map(|value| json(&value))
         }
         "get_lease" => client.get_lease(lease).await.map(|value| json(&value)),
+        "renew_lease" => {
+            let renew: LeaseRenewRequest = typed(request)?;
+            client
+                .renew_lease(lease, &renew)
+                .await
+                .map(|value| json(&value))
+        }
         other => panic!("unknown operation {other}"),
     }
 }

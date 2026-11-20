@@ -34,13 +34,17 @@ import (
 // The protocol version this client requests.
 const (
 	ProtocolMajor = 1
-	ProtocolMinor = 6
+	ProtocolMinor = 7
 )
 
 // LeaseFencedMinor is the first minor whose servers fence data-plane
 // operations by lease. A data-plane answer negotiated below it fails with
 // KindIncompatibleVersion: that server did not check the lease.
 const LeaseFencedMinor = 6
+
+// RenewalMinor is the first minor that serves renewLease. A renewal answer
+// negotiated below it fails with KindIncompatibleVersion.
+const RenewalMinor = 7
 
 // DefaultTimeout bounds one call, from connect to the last response byte.
 const DefaultTimeout = 30 * time.Second
@@ -56,6 +60,7 @@ var Operations = map[string]string{
 	"writeFile":       "WriteFile",
 	"createDirectory": "CreateDirectory",
 	"getLease":        "GetLease",
+	"renewLease":      "RenewLease",
 }
 
 var versionHeader = fmt.Sprintf("%d.%d", ProtocolMajor, ProtocolMinor)
@@ -250,6 +255,25 @@ func (c *Client) GetLease(ctx context.Context, leaseID string) (Lease, error) {
 	params := &api.GetLeaseParams{TahitiProtocolVersion: versionHeader}
 	return lease, decodeJSON(ctx, &lease, validLease, 0, func() (*http.Response, error) {
 		return c.api.GetLease(ctx, leaseID, params)
+	})
+}
+
+// RenewLease extends leaseID by the server's configured lease duration
+// (renewLease). The request names the lease's sandbox and no duration. A
+// lease that is released, expired, superseded, or another workload's fails
+// as stale_lease.
+func (c *Client) RenewLease(ctx context.Context, leaseID string, request LeaseRenewRequest) (Lease, error) {
+	var lease Lease
+	if !validIdentifier(leaseID) || !validLeaseRenewRequest(request) {
+		return lease, invalidRequest()
+	}
+	body, err := encode(request)
+	if err != nil {
+		return lease, err
+	}
+	params := &api.RenewLeaseParams{TahitiProtocolVersion: versionHeader}
+	return lease, decodeJSON(ctx, &lease, validLease, RenewalMinor, func() (*http.Response, error) {
+		return c.api.RenewLeaseWithBody(ctx, leaseID, params, "application/json", bytes.NewReader(body))
 	})
 }
 

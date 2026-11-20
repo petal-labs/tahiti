@@ -12,10 +12,10 @@ This page indexes them.
 
 | Contract | Version | Source | Fixtures and tests |
 | --- | --- | --- | --- |
-| Sandbox REST protocol | 1.6.0 | `protocol/openapi.yaml`; ADR-009, ADR-038, ADR-041 | `protocol/fixtures/*.json`, `protocol/fixtures/http/`; `crates/tahiti-protocol/tests/protocol_contract.rs`; `crates/tahiti-client/tests/conformance.rs`; `protocol/go` |
+| Sandbox REST protocol | 1.7.0 | `protocol/openapi.yaml`; ADR-009, ADR-038, ADR-041 | `protocol/fixtures/*.json`, `protocol/fixtures/http/`; `crates/tahiti-protocol/tests/protocol_contract.rs`; `crates/tahiti-client/tests/conformance.rs`; `protocol/go` |
 | Error envelope | 1 | `ErrorEnvelope` in `crates/tahiti-protocol`; ADR-009 | `protocol/fixtures/error-envelope.json` |
-| Rust client | Protocol 1.6 | `crates/tahiti-client` | `crates/tahiti-client/tests/conformance.rs` |
-| Go client | Protocol 1.6 | `protocol/go/client`, generated from the OpenAPI document | `cd protocol/go && go generate ./... && go test ./...` |
+| Rust client | Protocol 1.7 | `crates/tahiti-client` | `crates/tahiti-client/tests/conformance.rs` |
+| Go client | Protocol 1.7 | `protocol/go/client`, generated from the OpenAPI document | `cd protocol/go && go generate ./... && go test ./...` |
 
 The protocol operations are:
 
@@ -23,7 +23,9 @@ The protocol operations are:
 - release a sandbox: `/v1/sandboxes/{sandbox_id}/release`;
 - run a command: `/v1/exec`;
 - read, list, and write files, and create directories: `/v1/files/*`;
-- query a lease: `/v1/leases/{lease_id}`.
+- query a lease: `/v1/leases/{lease_id}`;
+- renew a lease for the server's configured duration:
+  `/v1/leases/{lease_id}/renew`.
 
 Every request carries the lease it acts under. The server derives identity
 from the authenticated workload, never from the request body (ADR-002,

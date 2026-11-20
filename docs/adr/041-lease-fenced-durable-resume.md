@@ -2,6 +2,7 @@
 
 - Status: Accepted
 - Date: 2026-11-18
+- Amended: 2026-11-19 (public lease renewal, protocol 1.7, issue #142)
 
 ## Context
 
@@ -49,6 +50,31 @@ ID, and checks a lease on every protected operation (ADR-029).
   `createSandbox` answer without a lease, as a 1.5 server sends, is
   `malformed_response`, so an integration cannot obtain a lease from an old
   server.
+
+### Protocol 1.7: public renewal
+
+- `renewLease` (`POST /v1/leases/{lease_id}/renew`) extends the caller's
+  active lease. Its body is `LeaseRenewRequest`: the version and the lease's
+  `sandbox_id`, and nothing else.
+- **The server sets the duration.** It extends the lease by its configured
+  lease duration, measured from now, the same duration `createSandbox` uses.
+  A client cannot ask for a longer lease, so a compromised worker cannot hold
+  a sandbox longer than any other.
+- A released, expired, superseded, or foreign lease is refused with 409
+  `stale_lease`, and nothing changes. Renewal never revives an ended lease.
+- `getLease` refuses the caller's own lease that is no longer active with 409
+  `stale_lease`. An unknown lease and another workload's lease both fail
+  with 403 `forbidden`, so the two look the same.
+- **A renewed claim stays addressable.** Renewal moves the expiry recorded
+  under the claim's `Idempotency-Key`, and keeps the key at least as long as
+  the lease. A replay returns the renewed expiry, and `releaseSandbox` with
+  that key still releases a lease that has outlived the key's usual
+  retention.
+- **The key decides a replay.** The server picks a fresh lease ID for every
+  `createSandbox` call. A replay matches when its spec and duration match,
+  whatever lease ID the server proposed, and returns the recorded lease.
+- Both clients treat a renewal answer negotiated below 1.7 as
+  `incompatible_version`.
 
 ### Worker generations and the run binding
 
@@ -142,8 +168,9 @@ crash remain.
   resumed run's checkpoint, so a completed run cannot be resumed again.
 
 What remains open:
-- **Lease renewal.** A run that outlives its lease fails with `stale_lease`.
-  No renewal operation is public yet.
+- **Renewal in the Guard.** Protocol 1.7 makes renewal public, but the
+  PetalFlow Guard does not yet renew its leases. A run that outlives its
+  lease still fails with `stale_lease`.
 - **No server.** No Tahiti HTTP server implements protocol 1.6 yet. The
   bridge is verified against fakes that enforce the published lease rules.
 - **Durable store.** `MemoryBindings` serves only one process. Workers on
