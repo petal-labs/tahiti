@@ -77,6 +77,9 @@ cargo test -p tahiti-recovery --all-targets
 cargo run --quiet -p tahiti-recovery --bin recovery -- security/recovery.json
 cargo test -p tahiti-driver-k8s-spike --all-targets
 ./scripts/qualify-kata-profile.sh <exact-kube-context> <namespace> <probe image@sha256:...> <evidence.json>  # live Kata cluster only
+./tests/capacity_contract.sh
+cargo test -p tahiti-bench --all-targets
+./scripts/benchmark-capacity.sh <exact-kube-context> <namespace> <workload image@sha256:...> <browser image@sha256:...> <azure region> <azure vm size> <evidence.json>  # live cluster only
 (cd protocol/go && go generate ./... && go test ./...)
 ./tests/petalflow_lifecycle_contract.sh
 ./tests/petalflow_computer_contract.sh
@@ -139,6 +142,9 @@ The automated cross-tenant red-team suite, its probes, and its injected-
 vulnerability proof are documented in
 [`docs/security/red-team.md`](docs/security/red-team.md) and
 [`docs/adr/045-cross-tenant-red-team.md`](docs/adr/045-cross-tenant-red-team.md).
+Capacity and performance results for both runtime profiles, their mapping to
+ADR-005, and operational thresholds are in
+[`docs/capacity-performance.md`](docs/capacity-performance.md).
 Fault injection, documented recovery states, operator actions, and the derived
 RPO/RTO are in [`docs/recovery.md`](docs/recovery.md) and
 [`docs/adr/046-failure-and-disaster-recovery.md`](docs/adr/046-failure-and-disaster-recovery.md).

@@ -61,6 +61,8 @@ jobs:
         run: ./tests/red_team_contract.sh
       - name: Verify failure and recovery contract
         run: ./tests/recovery_contract.sh
+      - name: Verify capacity and performance contract
+        run: ./tests/capacity_contract.sh
 
   format:
     name: Format
