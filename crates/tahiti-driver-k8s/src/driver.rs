@@ -21,6 +21,10 @@ use crate::{
     state::map_state,
 };
 
+/// The resource name a preflight runtime decision is audited under; it names
+/// no sandbox and no tenant.
+const PREFLIGHT_RESOURCE: &str = "preflight";
+
 pub struct KubernetesSandboxDriver {
     api: Arc<dyn ResourceApi>,
     policies: Arc<dyn ResourceApi>,
@@ -108,6 +112,21 @@ impl KubernetesSandboxDriver {
             audit,
             profile,
         }
+    }
+
+    /// Proves, before a service accepts any request, that the profile's
+    /// `RuntimeClass` is backed by its handler and that the namespace
+    /// isolation policy denies all traffic. The runtime decision is audited
+    /// like a create's. Nothing is created except a missing isolation policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns `RuntimeUnavailable` when the runtime is missing, mismatched,
+    /// or unreadable, and a sanitized internal error when the decision cannot
+    /// be audited or isolation is weakened or unreadable.
+    pub async fn preflight(&self) -> Result<(), DriverError> {
+        self.verify_runtime(PREFLIGHT_RESOURCE).await?;
+        self.ensure_isolation().await
     }
 
     /// Proves the profile's `RuntimeClass` is backed by its handler and

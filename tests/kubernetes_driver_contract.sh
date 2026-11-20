@@ -29,9 +29,11 @@ assert_file crates/tahiti-driver-k8s/src/tests.rs
 assert_contains crates/tahiti-driver-k8s/src/config.rs 'Self::with_profile(namespace.into(), RuntimeProfile::Production)'
 [[ "$(grep -c 'Self::Production => "kata-qemu",' "${ROOT_DIR}/crates/tahiti-driver-k8s/src/config.rs")" == 2 ]] ||
   fail 'the production profile is not pinned to the kata-qemu class and handler'
-# Every create proves the runtime before anything exists.
-[[ "$(grep -c 'self.verify_runtime(' "${ROOT_DIR}/crates/tahiti-driver-k8s/src/driver.rs")" == 2 ]] ||
+# Every create proves the runtime before anything exists, and so does the
+# service's startup preflight: two create paths and one preflight.
+[[ "$(grep -c 'self.verify_runtime(' "${ROOT_DIR}/crates/tahiti-driver-k8s/src/driver.rs")" == 3 ]] ||
   fail 'a create path skips the RuntimeClass preflight'
+assert_contains crates/tahiti-driver-k8s/src/driver.rs 'self.verify_runtime(PREFLIGHT_RESOURCE)'
 assert_contains crates/tahiti-driver-k8s/src/manifest.rs '"apiVersion": "agents.x-k8s.io/v1beta1"'
 assert_contains crates/tahiti-driver-k8s/src/manifest.rs '"automountServiceAccountToken": false'
 assert_contains crates/tahiti-driver-k8s/src/manifest.rs '"hostNetwork": false'
