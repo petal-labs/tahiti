@@ -35,10 +35,12 @@ assert_contains "${TESTS}" 'fn the_volume_manager_attaches_through_key_vault_and
 # Destruction is reported only when certain, even without deleted-key rights.
 assert_contains "${SRC}" 'StatusCode::NOT_FOUND => Ok(KeyDestruction::Purged)'
 assert_contains "${TESTS}" 'KeyVaultFault::DeletedKeysForbidden'
-# Tahiti never changes keys.
-if grep -Eq 'Method::(POST|PUT|PATCH|DELETE)' "${ROOT_DIR}/${SRC}"; then
+# Tahiti never changes keys: its only POST is a signature.
+if grep -Eq 'Method::(PUT|PATCH|DELETE)' "${ROOT_DIR}/${SRC}"; then
   fail 'the key provider can change Key Vault state'
 fi
+[[ "$(grep -c 'Method::POST' "${ROOT_DIR}/${SRC}")" -eq 2 ]] && grep -Fq '/sign"' "${ROOT_DIR}/${SRC}" ||
+  fail 'Key Vault is called with a POST other than sign'
 if grep -Eq '(print|println|eprint|eprintln|dbg)!|(^|[^A-Za-z0-9_])(tracing|log)::' "${ROOT_DIR}/${SRC}"; then
   fail 'the key provider writes to the logs'
 fi

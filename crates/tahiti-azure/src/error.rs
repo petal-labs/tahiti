@@ -16,8 +16,12 @@ pub enum AzureErrorKind {
     Malformed,
     /// The answer was larger than the caller's bound.
     TooLarge,
-    /// The call did not finish before its deadline.
+    /// The call did not finish before its deadline. The request may have
+    /// reached the service.
     Timeout,
+    /// The connection failed after the request was handed to it: the
+    /// service may have acted on it, and its outcome is unknown.
+    Interrupted,
 }
 
 impl AzureErrorKind {
@@ -29,6 +33,7 @@ impl AzureErrorKind {
             Self::Malformed => "azure service answered with a malformed response",
             Self::TooLarge => "azure service answer exceeds its bound",
             Self::Timeout => "azure service call timed out",
+            Self::Interrupted => "azure service call was interrupted; its outcome is unknown",
         }
     }
 }

@@ -716,8 +716,9 @@ type Handler = Arc<
 >;
 
 /// A TLS 1.3 server for `localhost` on its own thread and runtime, stopped
-/// when dropped.
-struct Server {
+/// when dropped. Other crates build their own fakes on it.
+pub struct Server {
+    host: String,
     address: SocketAddr,
     root: CertificateDer<'static>,
     stop: Option<oneshot::Sender<()>>,
@@ -725,7 +726,30 @@ struct Server {
 }
 
 impl Server {
-    fn start(
+    /// Serves every request with `handler`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the server cannot bind or start.
+    pub fn start(
+        handler: impl Fn(
+            Request<Incoming>,
+        ) -> Pin<Box<dyn Future<Output = Response<Full<Bytes>>> + Send>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        Self::start_as("localhost", handler)
+    }
+
+    /// Serves every request with `handler`, with a certificate for `host`.
+    /// A client reaches it at [`Server::address`] while verifying `host`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the server cannot bind or start.
+    pub fn start_as(
+        host: &str,
         handler: impl Fn(
             Request<Incoming>,
         ) -> Pin<Box<dyn Future<Output = Response<Full<Bytes>>> + Send>>
@@ -734,7 +758,7 @@ impl Server {
         + 'static,
     ) -> Self {
         let handler: Handler = Arc::new(handler);
-        let (root, chain, key) = certificate();
+        let (root, chain, key) = certificate(host);
         let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),
         ))
@@ -786,6 +810,7 @@ impl Server {
             runtime.shutdown_background();
         });
         Self {
+            host: host.to_owned(),
             address,
             root,
             stop: Some(stop),
@@ -793,8 +818,22 @@ impl Server {
         }
     }
 
-    fn url(&self) -> String {
-        format!("https://localhost:{}", self.address.port())
+    /// The origin, `https://<host>:<port>`.
+    #[must_use]
+    pub fn url(&self) -> String {
+        format!("https://{}:{}", self.host, self.address.port())
+    }
+
+    /// The loopback address the server listens on.
+    #[must_use]
+    pub const fn address(&self) -> SocketAddr {
+        self.address
+    }
+
+    /// The only root that issues the server's certificate.
+    #[must_use]
+    pub fn root(&self) -> CertificateDer<'static> {
+        self.root.clone()
     }
 }
 
@@ -809,7 +848,9 @@ impl Drop for Server {
     }
 }
 
-fn certificate() -> (
+fn certificate(
+    host: &str,
+) -> (
     CertificateDer<'static>,
     Vec<CertificateDer<'static>>,
     PrivateKeyDer<'static>,
@@ -824,7 +865,7 @@ fn certificate() -> (
     let authority = params.self_signed(&authority_key).expect("authority");
     let issuer = rcgen::Issuer::new(params, authority_key);
     let key = rcgen::KeyPair::generate().expect("key");
-    let leaf = rcgen::CertificateParams::new(vec!["localhost".to_owned()])
+    let leaf = rcgen::CertificateParams::new(vec![host.to_owned()])
         .expect("params")
         .signed_by(&key, &issuer)
         .expect("leaf");
@@ -913,7 +954,7 @@ impl FakeKeyVault {
                 .get(http::header::HOST)
                 .and_then(|host| host.to_str().ok())
                 .map_or_else(String::new, |host| format!("https://{host}"));
-            Box::pin(async move { vault(&state, &counter, &url, &request).await })
+            Box::pin(async move { vault(&state, &counter, &url, request).await })
         });
         Self {
             server,
@@ -974,7 +1015,7 @@ async fn vault(
     state: &Mutex<VaultState>,
     requests: &AtomicUsize,
     url: &str,
-    request: &Request<Incoming>,
+    request: Request<Incoming>,
 ) -> Response<Full<Bytes>> {
     requests.fetch_add(1, Ordering::SeqCst);
     let fault = state.lock().unwrap_or_else(PoisonError::into_inner).fault;
@@ -1005,6 +1046,16 @@ async fn vault(
             StatusCode::UNAUTHORIZED,
             "{\"error\":{\"code\":\"Unauthorized\"}}".to_owned(),
         );
+    }
+    let path = request.uri().path().to_owned();
+    if request.method() == Method::POST && request.uri().query() == Some("api-version=7.4") {
+        let Ok(body) = Limited::new(request.into_body(), MAX_FAKE_BODY_BYTES)
+            .collect()
+            .await
+        else {
+            return json(StatusCode::BAD_REQUEST, "{}".to_owned());
+        };
+        return sign(state, url, &path, &body.to_bytes(), fault);
     }
     if request.method() != Method::GET || request.uri().query() != Some("api-version=7.4") {
         return json(
@@ -1050,6 +1101,75 @@ async fn vault(
             .map_or_else(not_found, |key| key_bundle(url, name, version, key, fault)),
         _ => not_found(),
     }
+}
+
+/// The signature the fake vault returns for `digest` under a key version.
+/// It is not RSA: a fake GitHub recomputes it to check that the JWT's
+/// signing input was what the vault signed.
+#[must_use]
+pub fn fake_signature(name: &str, version: &str, digest: &[u8]) -> Vec<u8> {
+    use sha2::{Digest as _, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"tahiti-fake-key-vault-signature\0");
+    hasher.update(name.as_bytes());
+    hasher.update([0]);
+    hasher.update(version.as_bytes());
+    hasher.update([0]);
+    hasher.update(digest);
+    hasher.finalize().repeat(8)
+}
+
+fn sign(
+    state: &Mutex<VaultState>,
+    url: &str,
+    path: &str,
+    body: &[u8],
+    fault: KeyVaultFault,
+) -> Response<Full<Bytes>> {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    let ["keys", name, version, "sign"] = segments.as_slice() else {
+        return json(
+            StatusCode::NOT_FOUND,
+            "{\"error\":{\"code\":\"NotFound\"}}".to_owned(),
+        );
+    };
+    let state = state.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(key) = state.keys.get(&((*name).to_owned(), (*version).to_owned())) else {
+        return json(
+            StatusCode::NOT_FOUND,
+            "{\"error\":{\"code\":\"KeyNotFound\"}}".to_owned(),
+        );
+    };
+    if !key.enabled || !key.key_ops.contains(&"sign") {
+        return json(
+            StatusCode::FORBIDDEN,
+            "{\"error\":{\"code\":\"Forbidden\"}}".to_owned(),
+        );
+    }
+    let request: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+    let digest = request["value"]
+        .as_str()
+        .and_then(|value| URL_SAFE_NO_PAD.decode(value).ok());
+    let (Some(digest), Some("RS256")) = (digest, request["alg"].as_str()) else {
+        return json(
+            StatusCode::BAD_REQUEST,
+            "{\"error\":{\"code\":\"BadParameter\"}}".to_owned(),
+        );
+    };
+    let kid = if fault == KeyVaultFault::WrongKey {
+        format!("{url}/keys/{name}/ffffffffffffffffffffffffffffffff")
+    } else {
+        format!("{url}/keys/{name}/{version}")
+    };
+    let value = match fault {
+        KeyVaultFault::Malformed => "not base64!".to_owned(),
+        _other => URL_SAFE_NO_PAD.encode(fake_signature(name, version, &digest)),
+    };
+    json(
+        StatusCode::OK,
+        serde_json::json!({ "kid": kid, "value": value }).to_string(),
+    )
 }
 
 fn key_bundle(

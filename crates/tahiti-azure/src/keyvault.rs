@@ -5,10 +5,11 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use bytes::Bytes;
 use http::{
     Method, Request, StatusCode,
-    header::{AUTHORIZATION, HOST},
+    header::{AUTHORIZATION, CONTENT_TYPE, HOST},
 };
 use http_body_util::Full;
 use rustls_pki_types::CertificateDer;
@@ -200,16 +201,63 @@ impl KeyVaultClient {
         }
     }
 
+    /// Signs a SHA-256 `digest` with `key` using `RS256`. The private key
+    /// never leaves Key Vault, and the answer must name the pinned version.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Unauthenticated` when the credential is refused, `Malformed`
+    /// for an answer that names another key or is not a bounded signature,
+    /// and `Unavailable` for every other failure.
+    pub async fn sign_rs256(
+        &self,
+        key: &KeyVersion,
+        digest: &[u8; 32],
+    ) -> Result<Vec<u8>, AzureError> {
+        let path = format!("/keys/{}/{}/sign", key.name, key.version);
+        let body = serde_json::json!({ "alg": "RS256", "value": URL_SAFE_NO_PAD.encode(digest) });
+        let (status, answer) = self
+            .call(Method::POST, &path, Bytes::from(body.to_string()))
+            .await?;
+        match status {
+            StatusCode::OK => {}
+            status => return Err(refusal(status)),
+        }
+        let signed: SignResult =
+            serde_json::from_slice(&answer).map_err(|_error| AzureError::malformed())?;
+        let expected = format!("{}/keys/{}/{}", self.vault(), key.name, key.version);
+        let signature = URL_SAFE_NO_PAD
+            .decode(signed.value.as_bytes())
+            .map_err(|_error| AzureError::malformed())?;
+        if signed.kid != expected || !(256..=1_024).contains(&signature.len()) {
+            return Err(AzureError::malformed());
+        }
+        Ok(signature)
+    }
+
     async fn get(&self, path: &str) -> Result<(StatusCode, Bytes), AzureError> {
+        self.call(Method::GET, path, Bytes::new()).await
+    }
+
+    async fn call(
+        &self,
+        method: Method,
+        path: &str,
+        body: Bytes,
+    ) -> Result<(StatusCode, Bytes), AzureError> {
         let token = tokio::time::timeout(self.timeout, self.tokens.token())
             .await
             .map_err(|_elapsed| AzureError::of(AzureErrorKind::Timeout))??;
-        let request = Request::builder()
-            .method(Method::GET)
+        let mut builder = Request::builder()
+            .method(method.clone())
             .uri(format!("{path}?api-version={KEY_VAULT_API_VERSION}"))
             .header(HOST, self.origin.authority.as_str())
-            .header(AUTHORIZATION, token.authorization()?)
-            .body(Full::new(Bytes::new()))
+            .header(AUTHORIZATION, token.authorization()?);
+        if method == Method::POST {
+            builder = builder.header(CONTENT_TYPE, "application/json");
+        }
+        let request = builder
+            .body(Full::new(body))
             .map_err(|_error| AzureError::configuration())?;
         let (parts, body) = https::exchange(
             &self.origin,
@@ -239,6 +287,12 @@ fn refusal(status: StatusCode) -> AzureError {
         }
         _other => AzureError::unavailable(),
     }
+}
+
+#[derive(Deserialize)]
+struct SignResult {
+    kid: String,
+    value: String,
 }
 
 #[derive(Deserialize)]
