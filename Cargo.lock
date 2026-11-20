@@ -1625,6 +1625,7 @@ dependencies = [
 name = "tahiti-azure"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "bytes",
  "http",
  "http-body-util",
@@ -1809,6 +1810,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "tahiti-github"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tahiti-auth",
+ "tahiti-azure",
+ "tahiti-broker",
+ "tahiti-credentials",
+ "tahiti-manager",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
 name = "tahiti-guest-channel"
 version = "0.1.0"
 dependencies = [
@@ -1876,6 +1900,7 @@ dependencies = [
  "tahiti-credentials",
  "tahiti-driver",
  "tahiti-driver-k8s",
+ "tahiti-github",
  "tahiti-manager",
  "tahiti-memory",
  "tahiti-protocol",
