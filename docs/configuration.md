@@ -123,6 +123,23 @@ replaced on every change, which an immutability policy would refuse. Grant
 the writing workload identities `Storage Blob Data Contributor` on the audit
 container only, and auditors `Storage Blob Data Reader`.
 
+## Key Vault keys
+
+`KeyVaultKeyProvider` resolves workspace volume and browser profile keys
+from an operator catalog, and verifies each key in Key Vault on every
+resolve (ADR-050).
+
+| Setting | Bounds |
+| --- | --- |
+| `KeyCatalog::from_json` | At most `MAX_KEY_CATALOG_BYTES` (4 MiB). `{"version": 1, "vault": "https://<name>.vault.azure.net", "workspace_volumes": [...], "browser_profiles": [...]}`. Each entry is `{"tenant", "workspace", "key", "key_version"}`. Keys are 1 to 127 letters, digits, and hyphens; versions are 32 lowercase hex characters. Up to `MAX_KEY_BINDINGS` (10,000) entries per section; a workspace at most once per section; `workspace_volumes` is not empty. No key backs both a volume and a profile. Unknown fields refuse the document. |
+| `KeyVaultClient::new(vault_url, roots, tokens)` | The vault's HTTPS origin, the only trusted roots (TLS 1.3), and a token source for `KEY_VAULT_SCOPE`. Each call, token included, has a deadline of `KEY_VAULT_TIMEOUT` (30 s). |
+| `KeyVaultKeyProvider::new(client, catalog)` | The catalog's vault must be the client's. A resolved key must be enabled, inside its validity window, RSA or RSA-HSM, allow `wrapKey` and `unwrapKey`, and match the pinned version. |
+| `key_destruction(name)` | `Present`, `SoftDeleted`, or `Purged`. Any uncertain answer is an error, never `Purged`. |
+
+Grant the workload identity `Key Vault Crypto Service Encryption User` on the
+keys, and `Key Vault Reader` to report destruction. A new key version is a
+new reference, so rotating a key needs ADR-028's audited re-encryption.
+
 ## Durable state stores
 
 The approval, revocation, and PetalFlow binding stores keep their state in
@@ -155,7 +172,7 @@ closed, as does every other unexpected answer.
 
 | Setting | Bounds |
 | --- | --- |
-| `WorkspaceKeyProvider` | Maps each tenant/workspace to its own opaque key reference. An empty mapping is rejected. Changing a reference makes the volume ineligible to attach (ADR-028). |
+| `WorkspaceKeyProvider` | Maps each tenant/workspace to its own opaque key reference. An empty mapping is rejected. Changing a reference makes the volume ineligible to attach (ADR-028). In production, `KeyVaultKeyProvider` (see [Key Vault keys](#key-vault-keys)). |
 | `WorkspaceVolumeBackend` | Supplied by the deployment. Must keep the data encrypted at rest with the referenced key. |
 | Snapshots | Manifests carry no secret. A restore re-authorizes (ADR-030). |
 
@@ -166,7 +183,7 @@ closed, as does every other unexpected answer.
 | `BrowserLimits` | Up to 16 sessions. Snapshot elements expire after 30 s, control after 60 s. |
 | Navigation | URLs up to 2,048 bytes, re-checked by egress policy (ADR-034). |
 | Downloads | Up to `MAX_SESSION_DOWNLOADS` (64) per session, quarantined (ADR-037). |
-| Profile | An encrypted per-workspace profile under a key reference separate from the volume's (ADR-032). |
+| Profile | An encrypted per-workspace profile under a key reference separate from the volume's (ADR-032). In production, its key comes from the `browser_profiles` section of the Key Vault catalog. |
 
 ## Supply chain
 

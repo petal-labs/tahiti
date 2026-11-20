@@ -71,6 +71,8 @@ jobs:
         run: ./tests/azure_state_contract.sh
       - name: Verify external audit contract
         run: ./tests/external_audit_contract.sh
+      - name: Verify Key Vault contract
+        run: ./tests/key_vault_contract.sh
 
   format:
     name: Format

@@ -1,7 +1,7 @@
 use std::{
     fmt,
     future::Future,
-    sync::{Mutex, PoisonError, mpsc},
+    sync::{Mutex, PoisonError},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -15,9 +15,11 @@ use tahiti_driver_k8s::{RuntimeAuditError, RuntimeAuditEvent, RuntimeAuditSink};
 use tahiti_egress::{EgressAuditError, EgressAuditEvent, EgressAuditSink};
 use tahiti_memory::{MemoryAuditError, MemoryAuditEvent, MemoryAuditSink};
 use tahiti_workspace::{VolumeAuditError, VolumeAuditEvent, VolumeAuditSink};
-use tokio::runtime::Runtime;
 
-use crate::{AppendOutcome, AzureError, AzureErrorKind, BlobContainer, BlobName, PutOutcome};
+use crate::{
+    AppendOutcome, AzureError, AzureErrorKind, BlobContainer, BlobName, PutOutcome,
+    blocking::BlockingRuntime,
+};
 
 /// The schema version of every audit record.
 pub const AUDIT_RECORD_VERSION: u16 = 1;
@@ -73,7 +75,7 @@ pub struct BlobAuditLog {
     container: BlobContainer,
     prefix: String,
     segment: Mutex<Segment>,
-    runtime: Option<Runtime>,
+    runtime: BlockingRuntime,
 }
 
 impl BlobAuditLog {
@@ -89,12 +91,7 @@ impl BlobAuditLog {
             return Err(AzureError::configuration());
         }
         BlobName::new(prefix)?;
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .thread_name("tahiti-azure-audit")
-            .enable_all()
-            .build()
-            .map_err(|_error| AzureError::configuration())?;
+        let runtime = BlockingRuntime::new("tahiti-azure-audit")?;
         let log = Self {
             container,
             prefix: prefix.to_owned(),
@@ -105,7 +102,7 @@ impl BlobAuditLog {
                 last_hash: GENESIS.to_owned(),
                 poisoned: true,
             }),
-            runtime: Some(runtime),
+            runtime,
         };
         {
             let mut segment = log.lock();
@@ -211,26 +208,11 @@ impl BlobAuditLog {
         &self,
         work: impl Future<Output = Result<T, AzureError>> + Send + 'static,
     ) -> Result<T, AzureError> {
-        let runtime = self.runtime.as_ref().ok_or_else(AzureError::unavailable)?;
-        let (sender, receiver) = mpsc::sync_channel(1);
-        runtime.spawn(async move {
-            let _receiver_gone = sender.send(work.await);
-        });
-        receiver
-            .recv()
-            .map_err(|_closed| AzureError::unavailable())?
+        self.runtime.run(work)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Segment> {
         self.segment.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-impl Drop for BlobAuditLog {
-    fn drop(&mut self) {
-        if let Some(runtime) = self.runtime.take() {
-            runtime.shutdown_background();
-        }
     }
 }
 

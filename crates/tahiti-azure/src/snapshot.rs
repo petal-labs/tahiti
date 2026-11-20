@@ -1,12 +1,12 @@
-use std::{fmt, future::Future, sync::mpsc};
+use std::fmt;
 
+use crate::{
+    AzureError, BlobContainer, BlobName, Precondition, PutOutcome, blocking::BlockingRuntime,
+};
 use tahiti_broker::{
     ApprovalStateStore, ApprovalStoreError, MAX_APPROVAL_STATE_BYTES, MAX_REVOCATION_STATE_BYTES,
     RevocationStateStore, RevocationStoreError,
 };
-use tokio::runtime::Runtime;
-
-use crate::{AzureError, BlobContainer, BlobName, Precondition, PutOutcome};
 
 /// One snapshot blob, replaced whole by compare-and-swap on its entity tag.
 ///
@@ -16,37 +16,24 @@ struct BlobSnapshot {
     container: BlobContainer,
     name: BlobName,
     limit: usize,
-    runtime: Option<Runtime>,
+    runtime: BlockingRuntime,
 }
 
 impl BlobSnapshot {
     fn new(container: BlobContainer, name: BlobName, limit: usize) -> Result<Self, AzureError> {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .thread_name("tahiti-azure-blob")
-            .enable_all()
-            .build()
-            .map_err(|_error| AzureError::configuration())?;
         Ok(Self {
             container,
             name,
             limit,
-            runtime: Some(runtime),
+            runtime: BlockingRuntime::new("tahiti-azure-blob")?,
         })
     }
 
     fn run<T: Send + 'static>(
         &self,
-        work: impl Future<Output = Result<T, AzureError>> + Send + 'static,
+        work: impl std::future::Future<Output = Result<T, AzureError>> + Send + 'static,
     ) -> Result<T, AzureError> {
-        let runtime = self.runtime.as_ref().ok_or_else(AzureError::unavailable)?;
-        let (sender, receiver) = mpsc::sync_channel(1);
-        runtime.spawn(async move {
-            let _receiver_gone = sender.send(work.await);
-        });
-        receiver
-            .recv()
-            .map_err(|_closed| AzureError::unavailable())?
+        self.runtime.run(work)
     }
 
     fn load(&self) -> Result<Option<Vec<u8>>, AzureError> {
@@ -78,16 +65,6 @@ impl BlobSnapshot {
             let outcome = container.put(&name, &state, &precondition).await?;
             Ok(outcome == PutOutcome::Written)
         })
-    }
-}
-
-impl Drop for BlobSnapshot {
-    fn drop(&mut self) {
-        // Dropping a runtime blocks, which panics inside another runtime;
-        // shutting it down in the background never does.
-        if let Some(runtime) = self.runtime.take() {
-            runtime.shutdown_background();
-        }
     }
 }
 

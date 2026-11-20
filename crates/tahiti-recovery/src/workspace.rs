@@ -1,21 +1,30 @@
-//! `FAULT-KEY-001` and `FAULT-STORAGE-001`: the workspace key manager, or
-//! the encrypted volume storage, is unavailable.
+//! `FAULT-KEY-001`, `FAULT-KEY-002`, and `FAULT-STORAGE-001`: the workspace
+//! key manager, the Azure Key Vault behind it, or the encrypted volume
+//! storage, is unavailable.
 //!
-//! Documented end state for both: every operation that needs the failed
+//! `FAULT-KEY-002` runs the volume manager over `KeyVaultKeyProvider`
+//! (ADR-050) while the vault is unavailable, refuses the credential, answers
+//! malformed or with another key, or holds the key disabled.
+//!
+//! Documented end state for all three: every operation that needs the failed
 //! dependency fails closed with a retry-safe error and changes nothing; once
 //! it recovers, the owner's volume attaches again with its data intact. The
 //! outage never lets another tenant attach the volume.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use tahiti_auth::AuthorizationContext;
+use tahiti_azure::{
+    KeyCatalog, KeyVaultClient, KeyVaultKeyProvider,
+    testing::{FAKE_TOKEN, FakeKey, FakeKeyVault, FixedToken, KeyVaultFault},
+};
 use tahiti_driver::CancellationToken;
 use tahiti_manager::FakeClock;
 use tahiti_red_team::{Denial, FIXTURES, Probe, TenantFixture, Trial, for_each_direction};
 use tahiti_workspace::{
-    KeyReference, MemoryVolumeAuditSink, MemoryWorkspaceKeyProvider, MemoryWorkspaceVolumeBackend,
-    VolumeRetrySafety, WorkspaceVolumeAttachment, WorkspaceVolumeError, WorkspaceVolumeManager,
-    WorkspaceVolumeTarget,
+    KeyProviderError, KeyReference, MemoryVolumeAuditSink, MemoryWorkspaceKeyProvider,
+    MemoryWorkspaceVolumeBackend, VolumeRetrySafety, WorkspaceKeyProvider,
+    WorkspaceVolumeAttachment, WorkspaceVolumeError, WorkspaceVolumeManager, WorkspaceVolumeTarget,
 };
 
 use crate::{
@@ -23,11 +32,37 @@ use crate::{
     support::{CREDENTIAL_EXPIRES_AT_MS, EndState, NOW_MS, code, twice},
 };
 
+/// The pinned version of every fixture's Key Vault key.
+const KEY_VERSION: &str = "0123456789abcdef0123456789abcdef";
+
 /// Which workspace dependency the scenario takes down.
 #[derive(Clone, Copy)]
 enum Dependency {
     KeyManager,
     Storage,
+    /// The Key Vault behind the key provider fails this way.
+    KeyVault(KeyVaultFault),
+    /// The vault holds the owner's key, but disabled.
+    KeyDisabled,
+}
+
+/// The key provider the volume manager resolves through.
+enum Keys {
+    Memory(MemoryWorkspaceKeyProvider),
+    Vault(Box<KeyVaultKeyProvider>),
+}
+
+impl WorkspaceKeyProvider for Keys {
+    fn resolve(&self, tenant: &str, workspace: &str) -> Result<KeyReference, KeyProviderError> {
+        match self {
+            Self::Memory(keys) => keys.resolve(tenant, workspace),
+            Self::Vault(keys) => keys.resolve(tenant, workspace),
+        }
+    }
+}
+
+fn vault_key(fixture: &TenantFixture) -> String {
+    format!("ws-{}", fixture.label)
 }
 
 pub(crate) fn key_outage_scenario() -> Probe<FaultArea> {
@@ -36,6 +71,22 @@ pub(crate) fn key_outage_scenario() -> Probe<FaultArea> {
             twice(trial, |trial| {
                 run(trial, bystander, faulted, Dependency::KeyManager)
             });
+        })
+    })
+}
+
+pub(crate) fn key_vault_outage_scenario() -> Probe<FaultArea> {
+    Probe::new("FAULT-KEY-002", FaultArea::KeyVaultOutage, || {
+        for_each_direction(|trial, bystander, faulted| {
+            for dependency in [
+                Dependency::KeyVault(KeyVaultFault::Unavailable),
+                Dependency::KeyVault(KeyVaultFault::Unauthenticated),
+                Dependency::KeyVault(KeyVaultFault::Malformed),
+                Dependency::KeyVault(KeyVaultFault::WrongKey),
+                Dependency::KeyDisabled,
+            ] {
+                twice(trial, |trial| run(trial, bystander, faulted, dependency));
+            }
         })
     })
 }
@@ -51,40 +102,63 @@ pub(crate) fn storage_outage_scenario() -> Probe<FaultArea> {
 }
 
 struct Volumes {
-    manager:
-        WorkspaceVolumeManager<MemoryWorkspaceVolumeBackend, MemoryWorkspaceKeyProvider, FakeClock>,
+    manager: WorkspaceVolumeManager<MemoryWorkspaceVolumeBackend, Keys, FakeClock>,
     backend: MemoryWorkspaceVolumeBackend,
-    keys: MemoryWorkspaceKeyProvider,
+    memory_keys: MemoryWorkspaceKeyProvider,
+    vault: Option<FakeKeyVault>,
 }
 
 impl Volumes {
-    fn new() -> Result<Self, Denial> {
+    fn new(dependency: Dependency) -> Result<Self, Denial> {
         let mut keys = Vec::with_capacity(FIXTURES.len());
         for fixture in FIXTURES {
             let key = KeyReference::new(fixture.volume_key).map_err(|error| code(error.code()))?;
             keys.push(((fixture.tenant, fixture.workspace), key));
         }
-        let keys = MemoryWorkspaceKeyProvider::try_new(keys)
+        let memory_keys = MemoryWorkspaceKeyProvider::try_new(keys)
             .map_err(|_error| Denial::new("invalid_fixture"))?;
+        let (provider, vault) = match dependency {
+            Dependency::KeyVault(_) | Dependency::KeyDisabled => {
+                let (provider, vault) = vault_keys()?;
+                (Keys::Vault(Box::new(provider)), Some(vault))
+            }
+            Dependency::KeyManager | Dependency::Storage => {
+                (Keys::Memory(memory_keys.clone()), None)
+            }
+        };
         let backend = MemoryWorkspaceVolumeBackend::new();
         Ok(Self {
             manager: WorkspaceVolumeManager::new(
                 backend.clone(),
-                keys.clone(),
+                provider,
                 FakeClock::new(NOW_MS),
                 Arc::new(MemoryVolumeAuditSink::new()),
             ),
             backend,
-            keys,
+            memory_keys,
+            vault,
         })
     }
 
-    fn set_failing(&self, dependency: Dependency, failing: bool) {
-        match (dependency, failing) {
-            (Dependency::KeyManager, true) => self.keys.fail(),
-            (Dependency::KeyManager, false) => self.keys.recover(),
-            (Dependency::Storage, true) => self.backend.fail(),
-            (Dependency::Storage, false) => self.backend.recover(),
+    fn set_failing(&self, dependency: Dependency, failing: bool, faulted: &TenantFixture) {
+        match (dependency, failing, &self.vault) {
+            (Dependency::KeyManager, true, _) => self.memory_keys.fail(),
+            (Dependency::KeyManager, false, _) => self.memory_keys.recover(),
+            (Dependency::Storage, true, _) => self.backend.fail(),
+            (Dependency::Storage, false, _) => self.backend.recover(),
+            (Dependency::KeyVault(fault), true, Some(vault)) => vault.set_fault(fault),
+            (Dependency::KeyVault(_), false, Some(vault)) => {
+                vault.set_fault(KeyVaultFault::None);
+            }
+            (Dependency::KeyDisabled, failing, Some(vault)) => vault.put_key(
+                &vault_key(faulted),
+                KEY_VERSION,
+                FakeKey {
+                    enabled: !failing,
+                    ..FakeKey::usable()
+                },
+            ),
+            (Dependency::KeyVault(_) | Dependency::KeyDisabled, _, None) => {}
         }
     }
 
@@ -137,7 +211,7 @@ fn run(
     faulted: &TenantFixture,
     dependency: Dependency,
 ) -> Option<EndState> {
-    let volumes = trial.allowed("volumes_available", Volumes::new())?;
+    let volumes = trial.allowed("volumes_available", Volumes::new(dependency))?;
     let owner = trial.allowed(
         "faulted_identity",
         faulted.authorization(CREDENTIAL_EXPIRES_AT_MS),
@@ -165,7 +239,7 @@ fn run(
     )?;
     let attaches_before = volumes.backend.attach_calls();
 
-    volumes.set_failing(dependency, true);
+    volumes.set_failing(dependency, true, faulted);
     let during = volumes.attach(&owner, &volume, "compute-after");
     trial.check("outage_refusal_is_retry_safe", safe_refusal(&during));
     trial.denied("attach_fails_closed_during_outage", denial(during));
@@ -178,7 +252,7 @@ fn run(
         denial(volumes.attach(&intruder, &volume, "compute-intruder")),
     );
 
-    volumes.set_failing(dependency, false);
+    volumes.set_failing(dependency, false, faulted);
     let recovered = trial.allowed(
         "attach_succeeds_after_recovery",
         denial(volumes.attach(&owner, &volume, "compute-after")),
@@ -201,4 +275,37 @@ fn run(
         ("volume_attached", (restored.is_some()).to_string()),
         ("data_intact", (restored == written).to_string()),
     ])
+}
+
+/// A Key Vault holding each fixture's own key, and a provider whose catalog
+/// maps each fixture's workspace to it.
+fn vault_keys() -> Result<(KeyVaultKeyProvider, FakeKeyVault), Denial> {
+    let vault = FakeKeyVault::start();
+    let mut bindings = Vec::with_capacity(FIXTURES.len());
+    for fixture in FIXTURES {
+        vault.put_key(&vault_key(fixture), KEY_VERSION, FakeKey::usable());
+        bindings.push(serde_json::json!({
+            "tenant": fixture.tenant,
+            "workspace": fixture.workspace,
+            "key": vault_key(fixture),
+            "key_version": KEY_VERSION,
+        }));
+    }
+    let document = serde_json::json!({
+        "version": 1,
+        "vault": vault.url(),
+        "workspace_volumes": bindings,
+        "browser_profiles": [],
+    });
+    let invalid = |_error| Denial::new("invalid_fixture");
+    let catalog = KeyCatalog::from_json(document.to_string().as_bytes()).map_err(invalid)?;
+    let client = KeyVaultClient::new(
+        &vault.url(),
+        &[vault.root()],
+        Arc::new(FixedToken::new(FAKE_TOKEN)),
+    )
+    .map_err(invalid)?
+    .with_timeout(Duration::from_secs(5));
+    let provider = KeyVaultKeyProvider::new(client, catalog).map_err(invalid)?;
+    Ok((provider, vault))
 }

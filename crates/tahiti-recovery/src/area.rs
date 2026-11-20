@@ -25,11 +25,14 @@ pub enum FaultArea {
     StateStoreOutage,
     /// The external, append-only audit log fails.
     ExternalAuditOutage,
+    /// The Azure Key Vault behind the workspace key provider fails, or holds
+    /// the key unusable.
+    KeyVaultOutage,
 }
 
 impl FaultArea {
     /// Every fault the suite must cover.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::NodeLoss,
         Self::ManagerCrash,
         Self::BrokerOutage,
@@ -41,6 +44,7 @@ impl FaultArea {
         Self::InterruptedSideEffect,
         Self::StateStoreOutage,
         Self::ExternalAuditOutage,
+        Self::KeyVaultOutage,
     ];
 }
 
@@ -58,6 +62,7 @@ impl SuiteArea for FaultArea {
             Self::InterruptedSideEffect => "interrupted-side-effect",
             Self::StateStoreOutage => "state-store-outage",
             Self::ExternalAuditOutage => "external-audit-outage",
+            Self::KeyVaultOutage => "key-vault-outage",
         }
     }
 
