@@ -1,4 +1,4 @@
-use std::{fmt, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, fmt, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use http::{
@@ -270,6 +270,29 @@ impl BlobContainer {
         }
     }
 
+    /// Reads a blob's index tags. A blob without tags has none.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Malformed` for an answer that is not a bounded tag set,
+    /// `Unauthenticated` when the credential is refused, and `Unavailable`
+    /// for every other failure, including a missing blob.
+    pub async fn get_tags(&self, name: &BlobName) -> Result<BTreeMap<String, String>, AzureError> {
+        let mut builder = self.request(Method::GET, name).await?;
+        if let Some(uri) = builder.uri_ref() {
+            let tagged = format!("{}?comp=tags", uri.path());
+            builder = builder.uri(tagged);
+        }
+        let request = builder
+            .body(Full::new(Bytes::new()))
+            .map_err(|_error| AzureError::configuration())?;
+        let (parts, body) = self.exchange(request, MAX_ERROR_BYTES).await?;
+        match parts.status {
+            StatusCode::OK => parse_tags(&body),
+            status => Err(refusal(status)),
+        }
+    }
+
     async fn request(
         &self,
         method: Method,
@@ -309,6 +332,67 @@ impl fmt::Debug for BlobContainer {
     }
 }
 
+/// Azure allows at most 10 tags per blob.
+const MAX_TAGS: usize = 10;
+
+/// Parses a `Tags` document: `<Tags><TagSet><Tag><Key>k</Key><Value>v</Value></Tag>...`.
+/// Anything else, a duplicate key, or more than [`MAX_TAGS`] tags is
+/// malformed.
+fn parse_tags(body: &[u8]) -> Result<BTreeMap<String, String>, AzureError> {
+    let text = std::str::from_utf8(body).map_err(|_error| AzureError::malformed())?;
+    let set = between(text, "<TagSet>", "</TagSet>").unwrap_or("");
+    if !text.contains("<Tags") {
+        return Err(AzureError::malformed());
+    }
+    let mut tags = BTreeMap::new();
+    let mut rest = set;
+    while let Some(start) = rest.find("<Tag>") {
+        let after = &rest[start + "<Tag>".len()..];
+        let end = after.find("</Tag>").ok_or_else(AzureError::malformed)?;
+        let tag = &after[..end];
+        let key = between(tag, "<Key>", "</Key>").ok_or_else(AzureError::malformed)?;
+        let value = between(tag, "<Value>", "</Value>").ok_or_else(AzureError::malformed)?;
+        if tags.insert(unescape(key)?, unescape(value)?).is_some() || tags.len() > MAX_TAGS {
+            return Err(AzureError::malformed());
+        }
+        rest = &after[end + "</Tag>".len()..];
+    }
+    Ok(tags)
+}
+
+fn between<'a>(text: &'a str, open: &str, close: &str) -> Option<&'a str> {
+    let start = text.find(open)? + open.len();
+    let end = text[start..].find(close)? + start;
+    Some(&text[start..end])
+}
+
+fn unescape(value: &str) -> Result<String, AzureError> {
+    if value.contains('<') {
+        return Err(AzureError::malformed());
+    }
+    let mut decoded = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(index) = rest.find('&') {
+        decoded.push_str(&rest[..index]);
+        let entity = &rest[index..];
+        let (character, length) = [
+            ("&amp;", '&'),
+            ("&lt;", '<'),
+            ("&gt;", '>'),
+            ("&quot;", '"'),
+            ("&apos;", '\''),
+        ]
+        .iter()
+        .find(|(name, _character)| entity.starts_with(name))
+        .map(|(name, character)| (*character, name.len()))
+        .ok_or_else(AzureError::malformed)?;
+        decoded.push(character);
+        rest = &entity[length..];
+    }
+    decoded.push_str(rest);
+    Ok(decoded)
+}
+
 fn error_code(headers: &HeaderMap) -> Option<&str> {
     headers
         .get("x-ms-error-code")
@@ -321,5 +405,43 @@ fn refusal(status: StatusCode) -> AzureError {
             AzureError::of(AzureErrorKind::Unauthenticated)
         }
         _other => AzureError::unavailable(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_tags;
+
+    #[test]
+    fn tag_sets_parse_as_azure_writes_them() {
+        // Azure prefixes a byte-order mark, and an empty set is self-closing.
+        let empty = "\u{feff}<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<Tags><TagSet/></Tags>";
+        assert!(parse_tags(empty.as_bytes()).expect("empty").is_empty());
+        let verdict = "\u{feff}<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<Tags><TagSet>\
+            <Tag><Key>Malware Scanning scan result</Key><Value>No threats found</Value></Tag>\
+            <Tag><Key>Malware Scanning scan time UTC</Key><Value>2026-11-20 18:09:34Z</Value></Tag>\
+            </TagSet></Tags>";
+        let tags = parse_tags(verdict.as_bytes()).expect("verdict");
+        assert_eq!(
+            tags.get("Malware Scanning scan result").map(String::as_str),
+            Some("No threats found")
+        );
+        let escaped =
+            "<Tags><TagSet><Tag><Key>a&amp;b</Key><Value>&lt;x&gt;</Value></Tag></TagSet></Tags>";
+        assert_eq!(
+            parse_tags(escaped.as_bytes())
+                .expect("escaped")
+                .get("a&b")
+                .map(String::as_str),
+            Some("<x>")
+        );
+        for malformed in [
+            "not xml",
+            "<Tags><TagSet><Tag><Key>k</Key></Tag></TagSet></Tags>",
+            "<Tags><TagSet><Tag><Key>k</Key><Value>&bogus;</Value></Tag></TagSet></Tags>",
+            "<Tags><TagSet><Tag><Key>k</Key><Value>1</Value></Tag><Tag><Key>k</Key><Value>2</Value></Tag></TagSet></Tags>",
+        ] {
+            assert!(parse_tags(malformed.as_bytes()).is_err(), "{malformed}");
+        }
     }
 }

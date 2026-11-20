@@ -14,9 +14,14 @@
 //!   references from an operator catalog, each verified in Key Vault on
 //!   every resolve (ADR-050).
 //!
+//! - [`BlobArtifactQuarantine`], [`DefenderScanner`], and
+//!   [`BlobArtifactStore`]: artifact quarantine, Defender for Storage
+//!   verdicts, and immutable publication in Azure blobs (ADR-051).
+//!
 //! Every failure is a sanitized [`AzureError`]; no error, `Debug` output,
 //! or log carries a token or stored state.
 
+mod artifacts;
 mod audit;
 mod blob;
 mod blocking;
@@ -29,6 +34,11 @@ mod snapshot;
 pub mod testing;
 mod token;
 
+pub use artifacts::{
+    BlobArtifactQuarantine, BlobArtifactStore, DEFENDER_CLEAN, DEFENDER_MALICIOUS,
+    DEFENDER_RESULT_TAG, DEFENDER_SCANNER, DEFENDER_SCANNER_VERSION, DefenderScanner,
+    MAX_SCAN_DEADLINE, MIN_SCAN_DEADLINE,
+};
 pub use audit::{
     AUDIT_RECORD_VERSION, BlobAuditLog, BlobAuditSink, ChainError, MAX_AUDIT_RECORD_BYTES,
     MAX_SEGMENT_RECORDS, SegmentSummary, verify_segment,
