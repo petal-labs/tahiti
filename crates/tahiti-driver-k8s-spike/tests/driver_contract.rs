@@ -47,7 +47,25 @@ fn manifest_denies_credentials_host_access_and_privilege() {
         .unwrap();
     assert!(browser.get("command").is_none());
     assert!(browser.get("args").is_none());
-    assert_eq!(browser["readinessProbe"]["httpGet"]["port"], 9222);
+    // Readiness is checked inside the container: the node baseline denies
+    // every connection into a sandbox, including kubelet HTTP probes.
+    assert!(browser["readinessProbe"].get("httpGet").is_none());
+    let probe = browser["readinessProbe"]["exec"]["command"]
+        .as_array()
+        .expect("exec readiness probe");
+    assert_eq!(probe[0], "/usr/bin/bash");
+    assert!(
+        probe[2]
+            .as_str()
+            .expect("script")
+            .contains("/dev/tcp/127.0.0.1/9222")
+    );
+    assert!(
+        probe[2]
+            .as_str()
+            .expect("script")
+            .contains("Host: 127.0.0.1")
+    );
     assert!(
         pod["volumes"]
             .as_array()
