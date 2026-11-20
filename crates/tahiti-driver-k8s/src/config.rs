@@ -2,7 +2,8 @@ use tahiti_driver::DriverError;
 
 /// How a sandbox is isolated. ADR-005 accepts exactly two profiles; any
 /// other runtime needs a code change and a new ADR, never configuration.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum RuntimeProfile {
     /// Kata Containers: a separate guest kernel behind a hardware VM
     /// boundary. The only production profile.

@@ -16,14 +16,16 @@ use crate::api::{ApiError, RuntimeClassApi};
 pub const RUNTIME_AUDIT_VERSION: u16 = 1;
 const MAX_HANDLER_BYTES: usize = 63;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum RuntimeAuditDecision {
     Admitted,
     Refused,
 }
 
 /// Why a create was refused before any sandbox existed.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum RuntimeRefusal {
     /// The profile's `RuntimeClass` does not exist.
     Missing,
@@ -35,7 +37,7 @@ pub enum RuntimeRefusal {
 
 /// Which runtime a sandbox create was admitted to, or why it was refused,
 /// recorded before the sandbox is created.
-#[derive(Clone, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq, serde::Serialize)]
 pub struct RuntimeAuditEvent {
     decision: RuntimeAuditDecision,
     refusal: Option<RuntimeRefusal>,
@@ -217,4 +219,31 @@ fn handler(class: &Value) -> Option<String> {
             .bytes()
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-');
     valid.then(|| handler.to_owned())
+}
+
+#[cfg(test)]
+mod audit_schema_tests {
+    use super::*;
+
+    /// The external audit record schema (ADR-049).
+    #[test]
+    fn the_audit_record_schema_is_stable() {
+        let event = RuntimeAuditEvent {
+            decision: RuntimeAuditDecision::Refused,
+            refusal: Some(RuntimeRefusal::HandlerMismatch),
+            profile: RuntimeProfile::Production,
+            observed_handler: Some("unexpected-handler".to_owned()),
+            resource_name: "tahiti-0123".to_owned(),
+        };
+        assert_eq!(
+            serde_json::to_value(&event).expect("json"),
+            serde_json::json!({
+                "decision": "refused",
+                "refusal": "handler_mismatch",
+                "profile": "production",
+                "observed_handler": "unexpected-handler",
+                "resource_name": "tahiti-0123"
+            })
+        );
+    }
 }

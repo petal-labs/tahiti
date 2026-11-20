@@ -1,20 +1,22 @@
 use std::{error::Error, fmt, sync::Mutex};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum RevocationAuditDecision {
     Allowed,
     Revoked,
     Denied,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum RevocationTargetKind {
     Grant,
     Connector,
     Dependency,
 }
 
-#[derive(Clone, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq, serde::Serialize)]
 pub struct RevocationAuditEvent {
     decision: RevocationAuditDecision,
     target_kind: RevocationTargetKind,
@@ -128,5 +130,30 @@ impl RevocationAuditSink for MemoryRevocationAuditSink {
 impl fmt::Debug for MemoryRevocationAuditSink {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("MemoryRevocationAuditSink { redacted: true }")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The external audit record schema (ADR-049).
+    #[test]
+    fn the_audit_record_schema_is_stable() {
+        let event = RevocationAuditEvent::new(
+            RevocationAuditDecision::Revoked,
+            RevocationTargetKind::Grant,
+            "grant_0123456789abcdef0123456789abcdef",
+            7,
+        );
+        assert_eq!(
+            serde_json::to_value(&event).expect("json"),
+            serde_json::json!({
+                "decision": "revoked",
+                "target_kind": "grant",
+                "target": "grant_0123456789abcdef0123456789abcdef",
+                "at_unix_ms": 7
+            })
+        );
     }
 }

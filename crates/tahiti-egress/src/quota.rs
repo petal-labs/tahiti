@@ -78,7 +78,8 @@ impl EgressLimits {
 pub struct InvalidQuota;
 
 /// Which budget a request or tunnel exhausted.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum QuotaKind {
     Requests,
     Bytes,
