@@ -10,14 +10,20 @@
 //! - [`BlobAuditLog`] and [`BlobAuditSink`]: append-only, hash-chained
 //!   audit in append blobs under an immutability policy (ADR-049).
 //!
+//! - [`KeyVaultKeyProvider`]: workspace volume and browser profile key
+//!   references from an operator catalog, each verified in Key Vault on
+//!   every resolve (ADR-050).
+//!
 //! Every failure is a sanitized [`AzureError`]; no error, `Debug` output,
 //! or log carries a token or stored state.
 
 mod audit;
 mod blob;
+mod blocking;
 mod endpoint;
 mod error;
 mod https;
+mod keyvault;
 mod snapshot;
 #[cfg(feature = "testing")]
 pub mod testing;
@@ -33,6 +39,11 @@ pub use blob::{
 };
 pub use endpoint::BlobName;
 pub use error::{AzureError, AzureErrorKind};
+pub use keyvault::{
+    KEY_VAULT_API_VERSION, KEY_VAULT_SCOPE, KEY_VAULT_TIMEOUT, KeyCatalog, KeyDestruction,
+    KeyVaultClient, KeyVaultKeyProvider, KeyVersion, MAX_KEY_BINDINGS, MAX_KEY_CATALOG_BYTES,
+    key_reference,
+};
 pub use snapshot::{BlobApprovalStateStore, BlobRevocationStateStore};
 pub use token::{
     AccessToken, DEFAULT_AUTHORITY, MAX_TOKEN_BYTES, STORAGE_SCOPE, TokenFuture, TokenSource,

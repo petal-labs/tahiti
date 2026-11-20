@@ -748,3 +748,257 @@ fn certificate() -> (
         PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
     )
 }
+
+/// One key version the fake Key Vault holds.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FakeKey {
+    pub kty: &'static str,
+    pub key_ops: Vec<&'static str>,
+    pub enabled: bool,
+    pub nbf: Option<u64>,
+    pub exp: Option<u64>,
+}
+
+impl FakeKey {
+    /// An enabled RSA-HSM key that can wrap and unwrap, with no validity
+    /// window.
+    #[must_use]
+    pub fn usable() -> Self {
+        Self {
+            kty: "RSA-HSM",
+            key_ops: vec!["wrapKey", "unwrapKey"],
+            enabled: true,
+            nbf: None,
+            exp: None,
+        }
+    }
+}
+
+/// A fault the fake Key Vault injects into every request until cleared.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum KeyVaultFault {
+    #[default]
+    None,
+    /// `503`.
+    Unavailable,
+    /// `403 Forbidden`.
+    Unauthenticated,
+    /// A `200` whose body is not a key bundle.
+    Malformed,
+    /// A `200` with a body over the client's bound.
+    Oversized,
+    /// A key bundle whose `kid` names another key.
+    WrongKey,
+    /// No request is answered.
+    Stall,
+    /// Keys are readable, but deleted keys answer `403`: an identity that
+    /// may not list deleted keys.
+    DeletedKeysForbidden,
+}
+
+#[derive(Default)]
+struct VaultState {
+    keys: BTreeMap<(String, String), FakeKey>,
+    deleted: BTreeSet<String>,
+    fault: KeyVaultFault,
+}
+
+/// An Azure Key Vault over TLS on a loopback port: key attributes, soft
+/// delete, and purge, behind bearer authentication.
+pub struct FakeKeyVault {
+    server: Server,
+    state: Arc<Mutex<VaultState>>,
+    requests: Arc<AtomicUsize>,
+}
+
+impl FakeKeyVault {
+    /// # Panics
+    ///
+    /// Panics when the vault cannot bind or start.
+    #[must_use]
+    pub fn start() -> Self {
+        let state = Arc::new(Mutex::new(VaultState::default()));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let (handler, counter) = (Arc::clone(&state), Arc::clone(&requests));
+        let server = Server::start(move |request| {
+            let (state, counter) = (Arc::clone(&handler), Arc::clone(&counter));
+            let url = request
+                .headers()
+                .get(http::header::HOST)
+                .and_then(|host| host.to_str().ok())
+                .map_or_else(String::new, |host| format!("https://{host}"));
+            Box::pin(async move { vault(&state, &counter, &url, &request).await })
+        });
+        Self {
+            server,
+            state,
+            requests,
+        }
+    }
+
+    #[must_use]
+    pub fn url(&self) -> String {
+        self.server.url()
+    }
+
+    #[must_use]
+    pub fn root(&self) -> CertificateDer<'static> {
+        self.server.root.clone()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, VaultState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Adds or replaces a key version.
+    pub fn put_key(&self, name: &str, version: &str, key: FakeKey) {
+        let mut state = self.lock();
+        state.deleted.remove(name);
+        state
+            .keys
+            .insert((name.to_owned(), version.to_owned()), key);
+    }
+
+    /// Soft-deletes every version of `name`.
+    pub fn delete_key(&self, name: &str) {
+        let mut state = self.lock();
+        let before = state.keys.len();
+        state.keys.retain(|(key, _version), _key| key != name);
+        if state.keys.len() != before {
+            state.deleted.insert(name.to_owned());
+        }
+    }
+
+    /// Purges a soft-deleted key.
+    pub fn purge_key(&self, name: &str) {
+        self.lock().deleted.remove(name);
+    }
+
+    pub fn set_fault(&self, fault: KeyVaultFault) {
+        self.lock().fault = fault;
+    }
+
+    #[must_use]
+    pub fn requests(&self) -> usize {
+        self.requests.load(Ordering::SeqCst)
+    }
+}
+
+async fn vault(
+    state: &Mutex<VaultState>,
+    requests: &AtomicUsize,
+    url: &str,
+    request: &Request<Incoming>,
+) -> Response<Full<Bytes>> {
+    requests.fetch_add(1, Ordering::SeqCst);
+    let fault = state.lock().unwrap_or_else(PoisonError::into_inner).fault;
+    match fault {
+        KeyVaultFault::Stall => {
+            tokio::time::sleep(Duration::from_secs(3_600)).await;
+            return json(StatusCode::SERVICE_UNAVAILABLE, "{}".to_owned());
+        }
+        KeyVaultFault::Unavailable => {
+            return json(StatusCode::SERVICE_UNAVAILABLE, "{}".to_owned());
+        }
+        KeyVaultFault::Unauthenticated => {
+            return json(
+                StatusCode::FORBIDDEN,
+                "{\"error\":{\"code\":\"Forbidden\"}}".to_owned(),
+            );
+        }
+        _other => {}
+    }
+    let expected = format!("Bearer {FAKE_TOKEN}");
+    if request
+        .headers()
+        .get(AUTHORIZATION)
+        .map(HeaderValue::as_bytes)
+        != Some(expected.as_bytes())
+    {
+        return json(
+            StatusCode::UNAUTHORIZED,
+            "{\"error\":{\"code\":\"Unauthorized\"}}".to_owned(),
+        );
+    }
+    if request.method() != Method::GET || request.uri().query() != Some("api-version=7.4") {
+        return json(
+            StatusCode::BAD_REQUEST,
+            "{\"error\":{\"code\":\"BadParameter\"}}".to_owned(),
+        );
+    }
+    let not_found = || {
+        json(
+            StatusCode::NOT_FOUND,
+            "{\"error\":{\"code\":\"KeyNotFound\"}}".to_owned(),
+        )
+    };
+    let segments: Vec<&str> = request
+        .uri()
+        .path()
+        .trim_start_matches('/')
+        .split('/')
+        .collect();
+    let state = state.lock().unwrap_or_else(PoisonError::into_inner);
+    match segments.as_slice() {
+        ["keys", name] => {
+            if state.keys.keys().any(|(key, _version)| key == name) {
+                json(StatusCode::OK, "{}".to_owned())
+            } else {
+                not_found()
+            }
+        }
+        ["deletedkeys", _name] if fault == KeyVaultFault::DeletedKeysForbidden => json(
+            StatusCode::FORBIDDEN,
+            "{\"error\":{\"code\":\"Forbidden\"}}".to_owned(),
+        ),
+        ["deletedkeys", name] => {
+            if state.deleted.contains(*name) {
+                json(StatusCode::OK, "{}".to_owned())
+            } else {
+                not_found()
+            }
+        }
+        ["keys", name, version] => state
+            .keys
+            .get(&((*name).to_owned(), (*version).to_owned()))
+            .map_or_else(not_found, |key| key_bundle(url, name, version, key, fault)),
+        _ => not_found(),
+    }
+}
+
+fn key_bundle(
+    url: &str,
+    name: &str,
+    version: &str,
+    key: &FakeKey,
+    fault: KeyVaultFault,
+) -> Response<Full<Bytes>> {
+    let kid = if fault == KeyVaultFault::WrongKey {
+        format!("{url}/keys/{name}/ffffffffffffffffffffffffffffffff")
+    } else {
+        format!("{url}/keys/{name}/{version}")
+    };
+    let body = match fault {
+        KeyVaultFault::Malformed => "{\"key\":".to_owned(),
+        KeyVaultFault::Oversized => format!("{{\"pad\":\"{}\"}}", "x".repeat(70_000)),
+        _other => serde_json::json!({
+            "key": {
+                "kid": kid,
+                "kty": key.kty,
+                "key_ops": key.key_ops,
+                "n": "AQAB-public-modulus",
+                "e": "AQAB"
+            },
+            "attributes": {
+                "enabled": key.enabled,
+                "nbf": key.nbf,
+                "exp": key.exp,
+                "created": 1,
+                "updated": 1,
+                "recoveryLevel": "Recoverable+Purgeable"
+            }
+        })
+        .to_string(),
+    };
+    json(StatusCode::OK, body)
+}
