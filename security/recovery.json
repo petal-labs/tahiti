@@ -11,6 +11,7 @@
     { "id": "FAULT-LEASE-001", "category": "lease-expiry", "enabled": true, "timeout_ms": 30000 },
     { "id": "FAULT-REVOKE-001", "category": "revocation", "enabled": true, "timeout_ms": 30000 },
     { "id": "FAULT-SIDEFX-001", "category": "interrupted-side-effect", "enabled": true, "timeout_ms": 30000 },
-    { "id": "FAULT-STATE-001", "category": "state-store-outage", "enabled": true, "timeout_ms": 30000 }
+    { "id": "FAULT-STATE-001", "category": "state-store-outage", "enabled": true, "timeout_ms": 30000 },
+    { "id": "FAULT-AUDIT-002", "category": "external-audit-outage", "enabled": true, "timeout_ms": 30000 }
   ]
 }

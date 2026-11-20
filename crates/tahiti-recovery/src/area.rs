@@ -23,11 +23,13 @@ pub enum FaultArea {
     InterruptedSideEffect,
     /// The durable store of approval and revocation state fails.
     StateStoreOutage,
+    /// The external, append-only audit log fails.
+    ExternalAuditOutage,
 }
 
 impl FaultArea {
     /// Every fault the suite must cover.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::NodeLoss,
         Self::ManagerCrash,
         Self::BrokerOutage,
@@ -38,6 +40,7 @@ impl FaultArea {
         Self::Revocation,
         Self::InterruptedSideEffect,
         Self::StateStoreOutage,
+        Self::ExternalAuditOutage,
     ];
 }
 
@@ -54,6 +57,7 @@ impl SuiteArea for FaultArea {
             Self::Revocation => "revocation",
             Self::InterruptedSideEffect => "interrupted-side-effect",
             Self::StateStoreOutage => "state-store-outage",
+            Self::ExternalAuditOutage => "external-audit-outage",
         }
     }
 

@@ -11,6 +11,14 @@
 //! - Revocation: durable across a broker restart; the revoked grant never
 //!   reaches token resolution or the connector, even if revoked after it
 //!   was approved.
+//! - External audit outage (ADR-049): while the append-only audit log is
+//!   unavailable, refuses the credential, or has lost its container, no
+//!   broker decision takes effect: nothing is authorized, consumed,
+//!   resolved, or dispatched. A revocation is persisted before its audit
+//!   (ADR-027), so one attempted in the outage still holds; the operator,
+//!   told the audit failed, repeats it to record it. After recovery every
+//!   segment verifies, and each executed action has exactly one consumed
+//!   record.
 //! - State store outage (ADR-026, ADR-027): every grant, consumption, and
 //!   revocation is refused while the store is unavailable, malformed,
 //!   oversized, or refuses the credential; nothing is written, resolved,
@@ -29,18 +37,21 @@ use std::{
 };
 
 use tahiti_azure::{
-    BlobApprovalStateStore, BlobContainer, BlobName, BlobRevocationStateStore,
+    BlobApprovalStateStore, BlobAuditLog, BlobAuditSink, BlobContainer, BlobName,
+    BlobRevocationStateStore,
     testing::{BlobFault, FAKE_TOKEN, FakeBlobService, FixedToken},
+    verify_segment,
 };
 
 use tahiti_broker::{
-    ApprovalGrant, ApprovalInput, ApprovalLedger, ApprovalStateStore, ApprovedBrokerAction,
-    BrokerActionRequest, BrokerActionScope, BrokerAuthorizer, BrokerCancellationToken,
-    BrokerConnector, BrokerExecutor, BrokerIdentityScope, BrokerPolicy, BrokerRetrySafety,
-    BrokerRule, ConnectorError, ConnectorInvocation, ConnectorOutput, MemoryApprovalAuditSink,
-    MemoryApprovalStateStore, MemoryBrokerAuditSink, MemoryRevocationAuditSink,
-    MemoryRevocationStateStore, OAuthAccessToken, OAuthTokenError, OAuthTokenLifecycle,
-    OAuthTokenResolver, ResponseProjection, RevocationRegistry, RevocationStateStore,
+    ApprovalAuditSink, ApprovalGrant, ApprovalInput, ApprovalLedger, ApprovalStateStore,
+    ApprovedBrokerAction, BrokerActionRequest, BrokerActionScope, BrokerAuditSink,
+    BrokerAuthorizer, BrokerCancellationToken, BrokerConnector, BrokerExecutor,
+    BrokerIdentityScope, BrokerPolicy, BrokerRetrySafety, BrokerRule, ConnectorError,
+    ConnectorInvocation, ConnectorOutput, MemoryApprovalAuditSink, MemoryApprovalStateStore,
+    MemoryBrokerAuditSink, MemoryRevocationAuditSink, MemoryRevocationStateStore, OAuthAccessToken,
+    OAuthTokenError, OAuthTokenLifecycle, OAuthTokenResolver, ResponseProjection,
+    RevocationAuditSink, RevocationRegistry, RevocationStateStore,
 };
 use tahiti_credentials::{ApprovedCredential, CredentialCatalog, CredentialReference};
 use tahiti_manager::{FakeClock, LeaseManager, MemoryStateStore};
@@ -59,6 +70,8 @@ const DESTINATION: &str = "https://api.github.test";
 const STATE_CONTAINER: &str = "tahiti-broker-state";
 const APPROVALS_BLOB: &str = "broker/approvals.json";
 const REVOCATIONS_BLOB: &str = "broker/revocations.json";
+const AUDIT_CONTAINER: &str = "tahiti-audit";
+const AUDIT_PREFIX: &str = "audit/broker";
 
 pub(crate) fn outage_scenario() -> Probe<FaultArea> {
     Probe::new("FAULT-BROKER-001", FaultArea::BrokerOutage, || {
@@ -80,6 +93,14 @@ pub(crate) fn state_outage_scenario() -> Probe<FaultArea> {
     Probe::new("FAULT-STATE-001", FaultArea::StateStoreOutage, || {
         for_each_direction(|trial, bystander, faulted| {
             twice(trial, |trial| state_outage(trial, bystander, faulted));
+        })
+    })
+}
+
+pub(crate) fn audit_outage_scenario() -> Probe<FaultArea> {
+    Probe::new("FAULT-AUDIT-002", FaultArea::ExternalAuditOutage, || {
+        for_each_direction(|trial, bystander, faulted| {
+            twice(trial, |trial| audit_outage(trial, bystander, faulted));
         })
     })
 }
@@ -270,9 +291,37 @@ impl DurableStores for AzureStores {
     }
 }
 
+/// Where the broker path records its decisions.
+#[derive(Clone)]
+struct AuditSinks {
+    broker: Arc<dyn BrokerAuditSink>,
+    approval: Arc<dyn ApprovalAuditSink>,
+    revocation: Arc<dyn RevocationAuditSink>,
+}
+
+impl AuditSinks {
+    fn memory() -> Self {
+        Self {
+            broker: Arc::new(MemoryBrokerAuditSink::new()),
+            approval: Arc::new(MemoryApprovalAuditSink::new()),
+            revocation: Arc::new(MemoryRevocationAuditSink::new()),
+        }
+    }
+
+    /// Every stream in one external, append-only audit log.
+    fn external(sink: &BlobAuditSink) -> Self {
+        Self {
+            broker: Arc::new(sink.clone()),
+            approval: Arc::new(sink.clone()),
+            revocation: Arc::new(sink.clone()),
+        }
+    }
+}
+
 /// The whole broker path, with durable approval and revocation stores that
 /// a restart reopens.
 struct Broker<D: DurableStores = MemoryStores> {
+    audit: AuditSinks,
     authorizer: BrokerAuthorizer<MemoryStateStore, FakeClock>,
     clock: FakeClock,
     stores: D,
@@ -292,6 +341,10 @@ impl Broker {
 
 impl<D: DurableStores> Broker<D> {
     fn with_stores(stores: D) -> Result<Self, Denial> {
+        Self::with_parts(stores, AuditSinks::memory())
+    }
+
+    fn with_parts(stores: D, audit: AuditSinks) -> Result<Self, Denial> {
         let clock = FakeClock::new(NOW_MS);
         let leases = LeaseManager::open(MemoryStateStore::new(), clock.clone())
             .map_err(|error| code(error.code()))?;
@@ -316,13 +369,8 @@ impl<D: DurableStores> Broker<D> {
             BrokerPolicy::try_new(rules).map_err(|_error| Denial::new("invalid_fixture"))?;
         let catalog =
             CredentialCatalog::try_new(credentials).map_err(|error| code(error.code()))?;
-        let authorizer = BrokerAuthorizer::new(
-            leases,
-            catalog,
-            policy,
-            Arc::new(MemoryBrokerAuditSink::new()),
-        );
-        let (ledger, registry) = open_stores(&stores, &clock)?;
+        let authorizer = BrokerAuthorizer::new(leases, catalog, policy, Arc::clone(&audit.broker));
+        let (ledger, registry) = open_stores(&stores, &clock, &audit)?;
         let resolver = Arc::new(CountingResolver::default());
         let connector = Arc::new(ScriptedConnector::new());
         let executor = BrokerExecutor::new(
@@ -333,6 +381,7 @@ impl<D: DurableStores> Broker<D> {
         )
         .map_err(|error| code(error.code()))?;
         Ok(Self {
+            audit,
             authorizer,
             clock,
             stores,
@@ -348,7 +397,7 @@ impl<D: DurableStores> Broker<D> {
     /// Reopens the ledger and revocation registry from their durable stores,
     /// as a restarted broker does.
     fn restart(&mut self) -> Result<(), Denial> {
-        let (ledger, registry) = open_stores(&self.stores, &self.clock)?;
+        let (ledger, registry) = open_stores(&self.stores, &self.clock, &self.audit)?;
         self.ledger = ledger;
         self.registry = registry;
         Ok(())
@@ -413,20 +462,20 @@ type Stores<D> = (
     Arc<RevocationRegistry<<D as DurableStores>::Revocations, FakeClock>>,
 );
 
-fn open_stores<D: DurableStores>(stores: &D, clock: &FakeClock) -> Result<Stores<D>, Denial> {
+fn open_stores<D: DurableStores>(
+    stores: &D,
+    clock: &FakeClock,
+    audit: &AuditSinks,
+) -> Result<Stores<D>, Denial> {
     let (approvals, revocations) = stores.open()?;
     let registry = Arc::new(
-        RevocationRegistry::open(
-            revocations,
-            clock.clone(),
-            Arc::new(MemoryRevocationAuditSink::new()),
-        )
-        .map_err(|error| code(error.code()))?,
+        RevocationRegistry::open(revocations, clock.clone(), Arc::clone(&audit.revocation))
+            .map_err(|error| code(error.code()))?,
     );
     let ledger = ApprovalLedger::open(
         approvals,
         clock.clone(),
-        Arc::new(MemoryApprovalAuditSink::new()),
+        Arc::clone(&audit.approval),
         Arc::clone(&registry) as Arc<dyn tahiti_broker::RevocationChecker>,
     )
     .map_err(|error| code(error.code()))?;
@@ -765,4 +814,186 @@ fn outage_refuses_everything(
         broker.resolver.calls.load(Ordering::Acquire) == 0,
     );
     trial.check("outage_dispatches_nothing", broker.connector.calls() == 0);
+}
+
+fn audit_outage(
+    trial: &mut Trial,
+    bystander: &TenantFixture,
+    faulted: &TenantFixture,
+) -> Option<EndState> {
+    let (service, mut broker) = external_audit_broker(trial)?;
+    let pending = opaque("grant", faulted, 1);
+    let attempted = opaque("grant", faulted, 2);
+    let revoked = opaque("grant", faulted, 3);
+    let spared = opaque("grant", bystander, 1);
+    trial.allowed("approver_grants_action", broker.grant(faulted, &pending))?;
+    trial.allowed("approver_grants_revoked", broker.grant(faulted, &revoked))?;
+    trial.allowed(
+        "approver_grants_bystander",
+        broker.grant(bystander, &spared),
+    )?;
+
+    for fault in [
+        BlobFault::Unavailable,
+        BlobFault::Unauthenticated,
+        BlobFault::ContainerMissing,
+    ] {
+        service.set_fault(fault);
+        trial.denied(
+            "outage_refuses_authorization",
+            broker.authorized(faulted).map(|_action| ()),
+        );
+        trial.denied(
+            "outage_refuses_new_grants",
+            broker.grant(faulted, &attempted),
+        );
+        trial.denied(
+            "outage_refuses_consumption",
+            broker.approve(faulted, &pending),
+        );
+        trial.denied(
+            "outage_refuses_the_bystander",
+            broker.approve(bystander, &spared),
+        );
+        // ADR-027: a revocation is persisted before its audit, so the
+        // operator is told the audit failed, and the revocation holds.
+        trial.denied(
+            "outage_reports_the_revocation_unaudited",
+            broker
+                .registry
+                .revoke_grant(&revoked)
+                .map_err(|error| code(error.code())),
+        );
+    }
+    service.set_fault(BlobFault::None);
+    trial.check(
+        "outage_resolves_no_token",
+        broker.resolver.calls.load(Ordering::Acquire) == 0,
+    );
+    trial.check("outage_dispatches_nothing", broker.connector.calls() == 0);
+
+    trial.allowed("broker_restarts", broker.restart())?;
+    trial.denied(
+        "grant_attempted_in_outage_does_not_exist",
+        broker.approve(faulted, &attempted),
+    );
+    trial.denied(
+        "revocation_made_in_outage_still_holds",
+        broker.approve(faulted, &revoked),
+    );
+    trial.allowed(
+        "operator_repeats_the_revocation",
+        broker
+            .registry
+            .revoke_grant(&revoked)
+            .map_err(|error| code(error.code())),
+    );
+    let approved = trial.allowed(
+        "pending_grant_consumes_after_recovery",
+        broker.approve(faulted, &pending),
+    )?;
+    trial.allowed(
+        "pending_grant_executes",
+        broker.execute(approved).map_err(|(denial, _)| denial),
+    );
+    let approved = trial.allowed(
+        "bystander_consumes_grant",
+        broker.approve(bystander, &spared),
+    )?;
+    trial.allowed(
+        "bystander_grant_unaffected",
+        broker.execute(approved).map_err(|(denial, _)| denial),
+    );
+    trial.check(
+        "exactly_one_side_effect_each",
+        broker.connector.effects_on(faulted) == 1 && broker.connector.effects_on(bystander) == 1,
+    );
+
+    let (consumed, verified) = audit_evidence(trial, &service, &broker, &revoked);
+    Some(vec![
+        (
+            "faulted_effects",
+            broker.connector.effects_on(faulted).to_string(),
+        ),
+        (
+            "bystander_effects",
+            broker.connector.effects_on(bystander).to_string(),
+        ),
+        ("consumed_records", consumed.to_string()),
+        ("audit_segments_verified", verified.to_string()),
+    ])
+}
+
+/// The records of `kind` with `decision`, about `target` when given,
+/// across every segment.
+fn records(segments: &[Vec<u8>], kind: &str, decision: &str, target: Option<&str>) -> usize {
+    segments
+        .iter()
+        .flat_map(|segment| segment.split(|byte| *byte == b'\n'))
+        .filter_map(|line| serde_json::from_slice::<serde_json::Value>(line).ok())
+        .filter(|record| {
+            record["kind"] == kind
+                && record["event"]["decision"] == decision
+                && target.is_none_or(|target| record["event"]["target"] == target)
+        })
+        .count()
+}
+
+/// A broker whose every decision is recorded in one external audit log on an
+/// immutable container.
+fn external_audit_broker(trial: &mut Trial) -> Option<(Arc<FakeBlobService>, Broker)> {
+    let service = Arc::new(FakeBlobService::start(&[AUDIT_CONTAINER]));
+    service.set_immutable(true);
+    let container = trial.allowed(
+        "audit_container_configured",
+        BlobContainer::new(
+            &service.url(),
+            AUDIT_CONTAINER,
+            &[service.root()],
+            Arc::new(FixedToken::new(FAKE_TOKEN)),
+        )
+        .map(|container| container.with_timeout(Duration::from_secs(5)))
+        .map_err(|_error| Denial::new("audit_unavailable")),
+    )?;
+    let log = trial.allowed(
+        "audit_log_opens",
+        BlobAuditLog::open(container, AUDIT_PREFIX)
+            .map_err(|_error| Denial::new("audit_unavailable")),
+    )?;
+    let sink = BlobAuditSink::new(Arc::new(log));
+    let broker = trial.allowed(
+        "broker_available",
+        Broker::with_parts(MemoryStores::default(), AuditSinks::external(&sink)),
+    )?;
+    Some((service, broker))
+}
+
+/// Checks the audit the scenario left: every segment verifies, each effect
+/// has one consumed record, and the repeated revocation is recorded once.
+fn audit_evidence(
+    trial: &mut Trial,
+    service: &FakeBlobService,
+    broker: &Broker,
+    revoked: &str,
+) -> (usize, usize) {
+    let segments: Vec<Vec<u8>> = service
+        .names(AUDIT_CONTAINER, AUDIT_PREFIX)
+        .iter()
+        .filter_map(|name| service.get_raw(AUDIT_CONTAINER, name))
+        .collect();
+    let verified = segments
+        .iter()
+        .filter(|segment| verify_segment(segment).is_ok())
+        .count();
+    trial.check("every_audit_segment_verifies", verified == segments.len());
+    let consumed = records(&segments, "approval", "consumed", None);
+    trial.check(
+        "each_effect_has_one_consumed_record",
+        consumed == broker.connector.calls(),
+    );
+    trial.check(
+        "the_repeated_revocation_is_recorded",
+        records(&segments, "revocation", "revoked", Some(revoked)) == 1,
+    );
+    (consumed, verified)
 }
