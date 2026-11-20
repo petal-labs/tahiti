@@ -50,7 +50,7 @@ pub use blob::{
 pub use blocking::BlockingRuntime;
 pub use endpoint::BlobName;
 pub use error::{AzureError, AzureErrorKind};
-pub use https::HttpsClient;
+pub use https::{HttpsClient, ResponseStream};
 pub use keyvault::{
     KEY_VAULT_API_VERSION, KEY_VAULT_SCOPE, KEY_VAULT_TIMEOUT, KeyCatalog, KeyDestruction,
     KeyVaultClient, KeyVaultKeyProvider, KeyVersion, MAX_KEY_BINDINGS, MAX_KEY_CATALOG_BYTES,

@@ -1,4 +1,10 @@
-use std::{net::SocketAddr, pin::pin, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    net::SocketAddr,
+    pin::{Pin, pin},
+    sync::Arc,
+    time::Duration,
+};
 
 use bytes::Bytes;
 use http::{Request, response::Parts};
@@ -115,6 +121,95 @@ async fn read_bounded(body: hyper::body::Incoming, limit: usize) -> Result<Bytes
     }
 }
 
+type Connection = Pin<Box<dyn Future<Output = hyper::Result<()>> + Send>>;
+
+/// A response body read as it arrives, such as an event stream. It owns its
+/// connection, so dropping it closes the connection.
+pub struct ResponseStream {
+    body: hyper::body::Incoming,
+    connection: Option<Connection>,
+}
+
+impl ResponseStream {
+    /// Returns the next data chunk, or `None` at the end of the body. It
+    /// waits as long as the server does, so the caller sets a deadline.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Interrupted` when the connection fails mid-body.
+    pub async fn chunk(&mut self) -> Result<Option<Bytes>, AzureError> {
+        loop {
+            let frame = match self.connection.as_mut() {
+                Some(connection) => tokio::select! {
+                    biased;
+                    frame = self.body.frame() => frame,
+                    _closed = connection => {
+                        // A finished connection has delivered or failed the
+                        // rest of the body.
+                        self.connection = None;
+                        continue;
+                    }
+                },
+                None => self.body.frame().await,
+            };
+            match frame {
+                None => return Ok(None),
+                Some(Ok(frame)) => {
+                    if let Ok(data) = frame.into_data() {
+                        return Ok(Some(data));
+                    }
+                }
+                Some(Err(_error)) => return Err(AzureError::of(AzureErrorKind::Interrupted)),
+            }
+        }
+    }
+}
+
+impl std::fmt::Debug for ResponseStream {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("ResponseStream { redacted: true }")
+    }
+}
+
+/// Sends one request and returns its head and the body as a stream.
+async fn open_stream(
+    origin: &Origin,
+    address: Option<SocketAddr>,
+    tls: &Arc<rustls::ClientConfig>,
+    request: Request<Full<Bytes>>,
+) -> Result<(Parts, ResponseStream), AzureError> {
+    let stream = match address {
+        Some(address) => TcpStream::connect(address).await,
+        None => TcpStream::connect((origin.host.as_str(), origin.port)).await,
+    }
+    .map_err(|_error| AzureError::unavailable())?;
+    let stream = TlsConnector::from(Arc::clone(tls))
+        .connect(origin.server_name.clone(), stream)
+        .await
+        .map_err(|_error| AzureError::unavailable())?;
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .map_err(|_error| AzureError::unavailable())?;
+    let mut connection: Connection = Box::pin(connection);
+    let response = {
+        let mut response = pin!(sender.send_request(request));
+        tokio::select! {
+            biased;
+            response = &mut response => response,
+            _closed = &mut connection => response.await,
+        }
+    }
+    .map_err(|_error| AzureError::of(AzureErrorKind::Interrupted))?;
+    let (parts, body) = response.into_parts();
+    Ok((
+        parts,
+        ResponseStream {
+            body,
+            connection: Some(connection),
+        },
+    ))
+}
+
 /// A TLS 1.3 HTTPS client for one origin, trusting only the given roots.
 /// Each call uses its own connection, with a bounded response and a
 /// deadline.
@@ -176,6 +271,28 @@ impl HttpsClient {
             timeout,
         )
         .await
+    }
+}
+
+impl HttpsClient {
+    /// Sends one request and returns its head once it arrives, with the
+    /// body as a [`ResponseStream`]. `timeout` bounds only the head.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Unavailable` when nothing was sent, and `Interrupted` or
+    /// `Timeout` when the request may have been sent.
+    pub async fn open(
+        &self,
+        request: Request<Full<Bytes>>,
+        timeout: Duration,
+    ) -> Result<(Parts, ResponseStream), AzureError> {
+        tokio::time::timeout(
+            timeout,
+            open_stream(&self.origin, self.address, &self.tls, request),
+        )
+        .await
+        .map_err(|_elapsed| AzureError::of(AzureErrorKind::Timeout))?
     }
 }
 

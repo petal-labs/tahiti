@@ -25,7 +25,7 @@ use http::{
     HeaderValue, Method, Request, Response, StatusCode,
     header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, ETAG, IF_MATCH, IF_NONE_MATCH},
 };
-use http_body_util::{BodyExt as _, Full, Limited};
+use http_body_util::{BodyExt as _, Full, Limited, combinators::BoxBody};
 use hyper::{body::Incoming, service::service_fn};
 use hyper_util::rt::TokioIo;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -709,8 +709,11 @@ fn decode(value: &str) -> String {
     String::from_utf8_lossy(&decoded).into_owned()
 }
 
+/// A response body the server sends as it is produced.
+pub type StreamingBody = BoxBody<Bytes, Infallible>;
+
 type Handler = Arc<
-    dyn Fn(Request<Incoming>) -> Pin<Box<dyn Future<Output = Response<Full<Bytes>>> + Send>>
+    dyn Fn(Request<Incoming>) -> Pin<Box<dyn Future<Output = Response<StreamingBody>> + Send>>
         + Send
         + Sync,
 >;
@@ -753,6 +756,28 @@ impl Server {
         handler: impl Fn(
             Request<Incoming>,
         ) -> Pin<Box<dyn Future<Output = Response<Full<Bytes>>> + Send>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        let handler = Arc::new(handler);
+        Self::start_streaming_as(host, move |request| {
+            let response = handler(request);
+            Box::pin(async move { response.await.map(http_body_util::BodyExt::boxed) })
+        })
+    }
+
+    /// Serves every request with `handler`, whose responses may stream, with
+    /// a certificate for `host`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the server cannot bind or start.
+    pub fn start_streaming_as(
+        host: &str,
+        handler: impl Fn(
+            Request<Incoming>,
+        ) -> Pin<Box<dyn Future<Output = Response<StreamingBody>> + Send>>
         + Send
         + Sync
         + 'static,
