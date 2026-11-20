@@ -1,0 +1,43 @@
+# Durable lease state and audit for the one tahiti replica, on a local
+# volume of one system node. install-service.sh substitutes the node. Create
+# /var/lib/tahiti on that node first, owned by 65532:65532, mode 0700.
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: tahiti-local
+provisioner: kubernetes.io/no-provisioner
+volumeBindingMode: WaitForFirstConsumer
+reclaimPolicy: Retain
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: tahiti-state
+spec:
+  capacity:
+    storage: 1Gi
+  accessModes: ["ReadWriteOnce"]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: tahiti-local
+  local:
+    path: /var/lib/tahiti
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values: [TAHITI_STATE_NODE]
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: tahiti-state
+  namespace: tahiti-system
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: tahiti-local
+  volumeName: tahiti-state
+  resources:
+    requests:
+      storage: 1Gi

@@ -5,21 +5,22 @@ Every component, version, and digest is pinned. The steps were validated on a
 fresh Azure cluster; that record is
 `runtime/evidence/azure-2026-11-20-fresh-install.json`.
 
-**What this installs.** The guide installs Tahiti's sandbox substrate:
+**What this installs.**
 
 - the hardened Kubernetes node layout;
 - Kata Containers;
 - the Agent Sandbox controller;
 - the node-enforced deny-all network baseline;
 - metrics;
+- the `tahiti` control-plane service, which serves sandbox protocol 1.7
+  over mutual TLS (ADR-047);
 - the conformance and security suites.
 
-Tahiti's control-plane components are libraries today: the lease manager, the
-driver, the brokers, and the egress proxy. A deployable control-plane service
-that serves the sandbox protocol is not yet available (blocker B1 in
-[`release-blockers.md`](release-blockers.md)). Until it is, an embedding
-service wires those components together, as described in
-[`configuration.md`](configuration.md).
+The service creates and reaps sandboxes and serves their leases. Exec and
+file operations refuse on Kubernetes until the guest helper is delivered into
+Kata sandboxes (blocker B3 in [`release-blockers.md`](release-blockers.md)).
+The brokers and the egress proxy are not yet part of the service; a
+deployment wires them as described in [`configuration.md`](configuration.md).
 
 ## Supported topology
 
@@ -155,6 +156,72 @@ Then create the namespace Tahiti's driver will use for sandboxes:
 kubectl create namespace tahiti-sandboxes
 ```
 
+## Install the control-plane service
+
+The service runs as one replica on a system node, never on a sandbox node.
+It runs non-root, read-only, with every capability dropped. Its account can
+only create, read, and delete Sandboxes and read or create the isolation
+policy in `tahiti-sandboxes`, and read the `kata-qemu` RuntimeClass.
+
+1. **Build its image** on a build host from the repository root, and import
+   it on the system node, as for the probe image below. Deploy it by its
+   manifest digest:
+
+   ```sh
+   docker build -f deploy/images/tahiti/Containerfile -t registry.tahiti.test/tahiti:candidate .
+   ```
+
+2. **Create its namespace**, which enforces the restricted Pod Security
+   Standard:
+
+   ```sh
+   kubectl apply -f deploy/service/namespace.yaml
+   ```
+
+3. **Install its TLS material** from your workload PKI. The PKI is the
+   deployment's: Tahiti generates no key. You need:
+   - a server certificate and key that name the address clients use, such
+     as `tahiti.tahiti-system.svc`;
+   - the CA that issues workload certificates. Each workload certificate
+     carries exactly one SPIFFE ID as its only URI SAN.
+
+   ```sh
+   kubectl -n tahiti-system create secret generic tahiti-tls --from-file=tls.crt=<server chain> --from-file=tls.key=<server key> --from-file=client-ca.crt=<workload CA>
+   ```
+
+4. **Write its configuration.** Start from
+   `deploy/service/config.example.json`. Bind each workload's SPIFFE ID to
+   its tenant, workspace, and run, and keep the file paths as they are.
+   [`configuration.md`](configuration.md#service) lists every field and
+   bound. Then load it:
+
+   ```sh
+   kubectl -n tahiti-system create configmap tahiti-config --from-file=config.json=<config.json>
+   ```
+
+5. **Create its state directory** on the system node that holds its lease
+   state and audit:
+
+   ```sh
+   sudo install -d -o 65532 -g 65532 -m 0700 /var/lib/tahiti
+   ```
+
+6. **Install it**:
+
+   ```sh
+   ./deploy/service/install-service.sh "$(kubectl config current-context)" <image@sha256:...> <system-node>
+   ```
+
+The script refuses a tag, a sandbox node, or missing TLS material or
+configuration. The service itself refuses to start until it has proven its
+TLS material, its identity bindings, its audit files, the Kata RuntimeClass
+and namespace isolation, and its lease state. Its logs name the first
+failure; they never name a path, identity, or secret.
+
+Lease state and audit live on that node's local volume. Back them up as in
+[`operations.md`](operations.md#backup-and-restore), and ship the audit files
+to your external store.
+
 ## Build the guest probe image
 
 Live qualification runs a probe inside a Kata sandbox. Build the image from
@@ -181,6 +248,15 @@ echo 'b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55  rustup-i
 chmod 0755 rustup-init && ./rustup-init -y --default-toolchain none --profile minimal && rm rustup-init
 ```
 
+To run the client checks, also install the pinned Go toolchain, verified
+against its SHA-256:
+
+```sh
+curl -fsSL -o go.tar.gz https://go.dev/dl/go1.27.1.linux-amd64.tar.gz
+echo '63d339f0da5ab53635a56f2490a7984dfe12dfcff22ad749f63edaf590168445  go.tar.gz' | sha256sum -c
+sudo tar -C /usr/local -xzf go.tar.gz && rm go.tar.gz
+```
+
 Then run, in order:
 
 ```sh
@@ -191,16 +267,32 @@ cargo run --quiet -p tahiti-red-team --bin red-team -- security/red-team.json
 cargo run --quiet -p tahiti-recovery --bin recovery -- security/recovery.json
 ```
 
+Then run both protocol clients against the deployed service. Each one
+exercises all nine operations, a second tenant, a lease conflict, and an
+unbound identity. The variables they need are listed in
+`crates/tahiti-client/tests/live_service.rs`: the service URL and CA, three
+workload identities (two tenants and one unbound principal), a digest-pinned
+sandbox image, and a unique run suffix.
+
+```sh
+cargo test -p tahiti-client --test live_service -- --ignored
+(cd protocol/go && go test ./client -run TestEveryOperationAgainstTheDeployedService -v)
+```
+
 Each check fails closed:
 
-1. **Default install.** Confirms nothing is granted by default (see below).
+1. **Default install.** Confirms nothing is granted by default (see below),
+   that the service is one hardened, digest-pinned replica off the sandbox
+   nodes, and that its account can do exactly what the driver needs.
 2. **Kata qualification.** Creates real sandboxes through the production
    driver. It proves their Kata VM boundary and their deny-all egress, then
    runs the runtime conformance matrix and the threat probes.
 3. **Red-team and recovery suites.** Attack the boundaries across tenants,
    and inject faults into them.
+4. **Protocol clients.** Prove the deployed service end to end, with the
+   data plane refused until B3 closes.
 
-The installation is ready only when all five checks pass.
+The installation is ready only when all of these checks pass.
 
 ## Secure defaults
 

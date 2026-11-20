@@ -19,6 +19,7 @@ the same change.
 | B5 | Fail-closed states have no operator command | Exhausted cleanup, volume deletion and key destruction, and abandoned-volume recovery need a manual, reviewed state edit. | [#145](https://github.com/petal-labs/tahiti/issues/145) | Project maintainer | Open |
 | B6 | Atomic write follow-ups | Temporary files orphaned by a helper crash, and the other ADR-016 limitations. | [#77](https://github.com/petal-labs/tahiti/issues/77) | Project maintainer | Open |
 | B7 | Browser profile volume not measured on Kata | The browser-beta performance evidence for the encrypted profile volume is missing (ADR-032 DG-03). | [#108](https://github.com/petal-labs/tahiti/issues/108) | Project maintainer | Open |
+| B8 | Sandbox IDs are shared across tenants | The manager keys sandboxes by the client-chosen ID alone, so a claim on an ID another tenant holds is refused with `lease_conflict`. That reveals the other tenant's ID, and lets one tenant block it. | [#150](https://github.com/petal-labs/tahiti/issues/150) | Project maintainer | Open |
 | R1 | Single-manager state | Lease state has one owning process, no leader election, and no rollback protection. A restored older snapshot is accepted. | [#146](https://github.com/petal-labs/tahiti/issues/146) | Project maintainer | Needs acceptance at #57 |
 
 ## Closed for Phase 8

@@ -10,7 +10,9 @@
 # - any other workload on a sandbox node;
 # - an egress allowance, credential, or Kubernetes API entitlement in the
 #   sandbox namespace;
-# - in production, the gVisor development tier.
+# - in production, the gVisor development tier;
+# - a control-plane service that is missing, unpinned, privileged, placed on
+#   a sandbox node, or entitled to more of the API than the driver needs.
 set -euo pipefail
 
 fail() {
@@ -108,5 +110,70 @@ pass sandbox_namespace
 
 kubectl get --raw /apis/metrics.k8s.io/v1beta1/nodes >/dev/null || fail 'the metrics API is unavailable'
 pass metrics_api
+
+# The control-plane service: one ready, digest-pinned, unprivileged replica
+# on a system node, under the restricted Pod Security Standard.
+readonly SERVICE_NS=tahiti-system
+readonly ACCOUNT="system:serviceaccount:${SERVICE_NS}:tahiti"
+kubectl get namespace "${SERVICE_NS}" -o json |
+  jq -e '.metadata.labels["pod-security.kubernetes.io/enforce"] == "restricted"' >/dev/null ||
+  fail "namespace ${SERVICE_NS} does not enforce the restricted Pod Security Standard"
+deployment="$(kubectl -n "${SERVICE_NS}" get deployment tahiti -o json)" ||
+  fail 'the tahiti service is not installed'
+jq -e '.spec.replicas == 1 and .status.readyReplicas == 1 and .spec.strategy.type == "Recreate"' \
+  <<<"${deployment}" >/dev/null || fail 'the tahiti service is not one ready replica'
+jq -e '.spec.template.spec as $pod
+    | $pod.serviceAccountName == "tahiti"
+    and $pod.securityContext.runAsNonRoot == true
+    and ($pod.hostNetwork // false) == false and ($pod.hostPID // false) == false
+    and ($pod.hostIPC // false) == false
+    and all($pod.volumes[]?; has("hostPath") | not)
+    and all($pod.containers[];
+      (.image | test("@sha256:[0-9a-f]{64}$"))
+      and .securityContext.readOnlyRootFilesystem == true
+      and .securityContext.allowPrivilegeEscalation == false
+      and (.securityContext.privileged // false) == false
+      and .securityContext.capabilities.drop == ["ALL"])' <<<"${deployment}" >/dev/null ||
+  fail 'the tahiti service is unpinned or not hardened'
+service_nodes="$(kubectl -n "${SERVICE_NS}" get pods -l app.kubernetes.io/name=tahiti -o json |
+  jq -r '.items[] | select(.status.phase == "Running") | .spec.nodeName')"
+[[ -n "${service_nodes}" ]] || fail 'no tahiti service pod is running'
+for node in ${service_nodes}; do
+  if jq -e --arg node "${node}" '.items[] | select(.metadata.name == $node)' <<<"${nodes}" >/dev/null; then
+    fail 'the tahiti service runs on a sandbox node'
+  fi
+done
+pass control_plane_service
+
+# Its API entitlements are exactly the driver's: nothing else is bound, and
+# impersonation proves what it can and cannot do.
+granted="$(
+  {
+    kubectl get rolebindings -A -o json
+    kubectl get clusterrolebindings -o json
+  } | jq -s -c --arg ns "${SERVICE_NS}" '[.[].items[]
+      | select(any(.subjects[]?; .kind == "ServiceAccount" and .name == "tahiti" and .namespace == $ns))
+      | "\(.kind)/\(.metadata.namespace // "")/\(.metadata.name)"] | sort'
+)"
+[[ "${granted}" == '["ClusterRoleBinding//tahiti-runtime-class","RoleBinding/tahiti-sandboxes/tahiti-sandboxes"]' ]] ||
+  fail "the tahiti service account has unexpected bindings: ${granted}"
+can() {
+  kubectl auth can-i --as "${ACCOUNT}" "$@" >/dev/null 2>&1
+}
+for needed in "create sandboxes.agents.x-k8s.io -n ${NAMESPACE}" "delete sandboxes.agents.x-k8s.io -n ${NAMESPACE}" \
+  "get networkpolicies -n ${NAMESPACE}" "get runtimeclasses.node.k8s.io/kata-qemu"; do
+  # shellcheck disable=SC2086 # each entry is a verb, a resource, and flags
+  can ${needed} || fail "the tahiti service account cannot ${needed}"
+done
+for denied in "get secrets -n ${NAMESPACE}" "get secrets -n ${SERVICE_NS}" "create pods -n ${NAMESPACE}" \
+  "create pods/exec -n ${NAMESPACE}" "list sandboxes.agents.x-k8s.io -n ${NAMESPACE}" \
+  "create sandboxes.agents.x-k8s.io -n default" "delete networkpolicies -n ${NAMESPACE}" \
+  "get runtimeclasses.node.k8s.io/gvisor" "list nodes" "create rolebindings -n ${NAMESPACE}"; do
+  # shellcheck disable=SC2086 # each entry is a verb, a resource, and flags
+  if can ${denied}; then
+    fail "the tahiti service account can ${denied}"
+  fi
+done
+pass control_plane_rbac
 
 jq -cn --arg mode "${MODE}" --argjson checks "${checks}" '{schema_version: 1, mode: $mode, checks: $checks, passed: true}'
