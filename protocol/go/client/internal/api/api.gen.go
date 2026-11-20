@@ -242,6 +242,12 @@ type Lease struct {
 	Version         ProtocolVersion `json:"version"`
 }
 
+// LeaseRenewRequest defines model for LeaseRenewRequest.
+type LeaseRenewRequest struct {
+	SandboxId Identifier      `json:"sandbox_id"`
+	Version   ProtocolVersion `json:"version"`
+}
+
 // ProtocolVersion defines model for ProtocolVersion.
 type ProtocolVersion struct {
 	Major uint16 `json:"major"`
@@ -365,6 +371,12 @@ type GetLeaseParams struct {
 	TahitiProtocolVersion RequestedProtocolVersion `json:"Tahiti-Protocol-Version"`
 }
 
+// RenewLeaseParams defines parameters for RenewLease.
+type RenewLeaseParams struct {
+	// TahitiProtocolVersion Requested major and minor protocol version.
+	TahitiProtocolVersion RequestedProtocolVersion `json:"Tahiti-Protocol-Version"`
+}
+
 // CreateSandboxParams defines parameters for CreateSandbox.
 type CreateSandboxParams struct {
 	// TahitiProtocolVersion Requested major and minor protocol version.
@@ -394,6 +406,9 @@ type CreateDirectoryJSONRequestBody = DirectoryCreateRequest
 
 // ReadFileJSONRequestBody defines body for ReadFile for application/json ContentType.
 type ReadFileJSONRequestBody = FileReadRequest
+
+// RenewLeaseJSONRequestBody defines body for RenewLease for application/json ContentType.
+type RenewLeaseJSONRequestBody = LeaseRenewRequest
 
 // CreateSandboxJSONRequestBody defines body for CreateSandbox for application/json ContentType.
 type CreateSandboxJSONRequestBody = SandboxSpec
@@ -514,6 +529,26 @@ type ClientInterface interface {
 
 	// GetLease performs a GET /v1/leases/{lease_id} (the `GetLease` operationId) request.
 	GetLease(ctx context.Context, leaseId Identifier, params *GetLeaseParams, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// RenewLeaseWithBody performs a POST /v1/leases/{lease_id}/renew (the `RenewLease` operationId) request,
+	// with any type of body and a specified content type.
+	//
+	// Extends the caller's active lease on `sandbox_id` by the server's
+	// configured lease duration, measured from now. The client names no
+	// duration. A lease that is released, expired, superseded, or not this
+	// workload's is refused with 409 stale_lease, and nothing is changed. A
+	// server refuses this operation negotiated below protocol 1.7.
+	RenewLeaseWithBody(ctx context.Context, leaseId Identifier, params *RenewLeaseParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// RenewLease performs a POST /v1/leases/{lease_id}/renew (the `RenewLease` operationId) request.
+	// Takes a body of the `application/json` content type.
+	//
+	// Extends the caller's active lease on `sandbox_id` by the server's
+	// configured lease duration, measured from now. The client names no
+	// duration. A lease that is released, expired, superseded, or not this
+	// workload's is refused with 409 stale_lease, and nothing is changed. A
+	// server refuses this operation negotiated below protocol 1.7.
+	RenewLease(ctx context.Context, leaseId Identifier, params *RenewLeaseParams, body RenewLeaseJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
 
 	// CreateSandboxWithBody performs a POST /v1/sandboxes (the `CreateSandbox` operationId) request,
 	// with any type of body and a specified content type.
@@ -665,6 +700,46 @@ func (c *Client) WriteFileWithBody(ctx context.Context, params *WriteFileParams,
 // GetLease performs a GET /v1/leases/{lease_id} (the `GetLease` operationId) request.
 func (c *Client) GetLease(ctx context.Context, leaseId Identifier, params *GetLeaseParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewGetLeaseRequest(c.Server, leaseId, params)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// RenewLeaseWithBody performs a POST /v1/leases/{lease_id}/renew (the `RenewLease` operationId) request,
+// with any type of body and a specified content type.
+//
+// Extends the caller's active lease on `sandbox_id` by the server's
+// configured lease duration, measured from now. The client names no
+// duration. A lease that is released, expired, superseded, or not this
+// workload's is refused with 409 stale_lease, and nothing is changed. A
+// server refuses this operation negotiated below protocol 1.7.
+func (c *Client) RenewLeaseWithBody(ctx context.Context, leaseId Identifier, params *RenewLeaseParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewRenewLeaseRequestWithBody(c.Server, leaseId, params, contentType, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// RenewLease performs a POST /v1/leases/{lease_id}/renew (the `RenewLease` operationId) request.
+// Takes a body of the `application/json` content type.
+//
+// Extends the caller's active lease on `sandbox_id` by the server's
+// configured lease duration, measured from now. The client names no
+// duration. A lease that is released, expired, superseded, or not this
+// workload's is refused with 409 stale_lease, and nothing is changed. A
+// server refuses this operation negotiated below protocol 1.7.
+func (c *Client) RenewLease(ctx context.Context, leaseId Identifier, params *RenewLeaseParams, body RenewLeaseJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewRenewLeaseRequest(c.Server, leaseId, params, body)
 	if err != nil {
 		return nil, err
 	}
@@ -1078,6 +1153,66 @@ func NewGetLeaseRequest(server string, leaseId Identifier, params *GetLeaseParam
 	return req, nil
 }
 
+// NewRenewLeaseRequest calls the generic RenewLease builder with application/json body
+func NewRenewLeaseRequest(server string, leaseId Identifier, params *RenewLeaseParams, body RenewLeaseJSONRequestBody) (*http.Request, error) {
+	var bodyReader io.Reader
+	buf, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	bodyReader = bytes.NewReader(buf)
+	return NewRenewLeaseRequestWithBody(server, leaseId, params, "application/json", bodyReader)
+}
+
+// NewRenewLeaseRequestWithBody constructs an http.Request for the RenewLease method, with any body, and a specified content type
+func NewRenewLeaseRequestWithBody(server string, leaseId Identifier, params *RenewLeaseParams, contentType string, body io.Reader) (*http.Request, error) {
+	var err error
+
+	var pathParam0 string
+
+	pathParam0, err = runtime.StyleParamWithOptions("simple", false, "lease_id", leaseId, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := fmt.Sprintf("/v1/leases/%s/renew", pathParam0)
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodPost, queryURL.String(), body)
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Add("Content-Type", contentType)
+
+	if params != nil {
+
+		var headerParam0 string
+
+		headerParam0, err = runtime.StyleParamWithOptions("simple", false, "Tahiti-Protocol-Version", params.TahitiProtocolVersion, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationHeader, Type: "string", Format: ""})
+		if err != nil {
+			return nil, err
+		}
+
+		req.Header.Set("Tahiti-Protocol-Version", headerParam0)
+
+	}
+
+	return req, nil
+}
+
 // NewCreateSandboxRequest calls the generic CreateSandbox builder with application/json body
 func NewCreateSandboxRequest(server string, params *CreateSandboxParams, body CreateSandboxJSONRequestBody) (*http.Request, error) {
 	var bodyReader io.Reader
@@ -1294,6 +1429,28 @@ type ClientWithResponsesInterface interface {
 	//
 	// Returns a wrapper object for the known response body format(s).
 	GetLeaseWithResponse(ctx context.Context, leaseId Identifier, params *GetLeaseParams, reqEditors ...RequestEditorFn) (*GetLeaseResponse, error)
+
+	// RenewLeaseWithBodyWithResponse performs a POST /v1/leases/{lease_id}/renew (the `RenewLease` operationId) request,
+	// with any type of body and a specified content type.
+	//
+	// Extends the caller's active lease on `sandbox_id` by the server's
+	// configured lease duration, measured from now. The client names no
+	// duration. A lease that is released, expired, superseded, or not this
+	// workload's is refused with 409 stale_lease, and nothing is changed. A
+	// server refuses this operation negotiated below protocol 1.7.
+	//
+	// Returns a wrapper object for the known response body format(s).
+	RenewLeaseWithBodyWithResponse(ctx context.Context, leaseId Identifier, params *RenewLeaseParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*RenewLeaseResponse, error)
+
+	// RenewLeaseWithResponse performs a POST /v1/leases/{lease_id}/renew (the `RenewLease` operationId) request.
+	// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
+	//
+	// Extends the caller's active lease on `sandbox_id` by the server's
+	// configured lease duration, measured from now. The client names no
+	// duration. A lease that is released, expired, superseded, or not this
+	// workload's is refused with 409 stale_lease, and nothing is changed. A
+	// server refuses this operation negotiated below protocol 1.7.
+	RenewLeaseWithResponse(ctx context.Context, leaseId Identifier, params *RenewLeaseParams, body RenewLeaseJSONRequestBody, reqEditors ...RequestEditorFn) (*RenewLeaseResponse, error)
 
 	// CreateSandboxWithBodyWithResponse performs a POST /v1/sandboxes (the `CreateSandbox` operationId) request,
 	// with any type of body and a specified content type.
@@ -1775,6 +1932,8 @@ type GetLeaseResponse struct {
 	JSON401 *Unauthenticated
 	// JSON403 the response for an HTTP 403 `application/json` response
 	JSON403 *Forbidden
+	// JSON409 the response for an HTTP 409 `application/json` response
+	JSON409 *StaleLease
 	// JSON426 the response for an HTTP 426 `application/json` response
 	JSON426 *IncompatibleVersion
 	// Headers200 the parsed response headers for an HTTP 200 response
@@ -1799,6 +1958,11 @@ func (r GetLeaseResponse) GetJSON401() *Unauthenticated {
 // GetJSON403 returns the response for an HTTP 403 `application/json` response
 func (r GetLeaseResponse) GetJSON403() *Forbidden {
 	return r.JSON403
+}
+
+// GetJSON409 returns the response for an HTTP 409 `application/json` response
+func (r GetLeaseResponse) GetJSON409() *StaleLease {
+	return r.JSON409
 }
 
 // GetJSON426 returns the response for an HTTP 426 `application/json` response
@@ -1829,6 +1993,96 @@ func (r GetLeaseResponse) StatusCode() int {
 
 // ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
 func (r GetLeaseResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
+// RenewLeaseResponse200Headers the declared response headers of an HTTP 200 response for RenewLease
+type RenewLeaseResponse200Headers struct {
+	TahitiProtocolVersion string
+}
+
+type RenewLeaseResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON200 the response for an HTTP 200 `application/json` response
+	JSON200 *Lease
+	// JSON400 the response for an HTTP 400 `application/json` response
+	JSON400 *InvalidRequest
+	// JSON401 the response for an HTTP 401 `application/json` response
+	JSON401 *Unauthenticated
+	// JSON403 the response for an HTTP 403 `application/json` response
+	JSON403 *Forbidden
+	// JSON409 the response for an HTTP 409 `application/json` response
+	JSON409 *StaleLease
+	// JSON413 the response for an HTTP 413 `application/json` response
+	JSON413 *MessageTooLarge
+	// JSON426 the response for an HTTP 426 `application/json` response
+	JSON426 *IncompatibleVersion
+	// Headers200 the parsed response headers for an HTTP 200 response
+	Headers200 *RenewLeaseResponse200Headers
+}
+
+// GetJSON200 returns the response for an HTTP 200 `application/json` response
+func (r RenewLeaseResponse) GetJSON200() *Lease {
+	return r.JSON200
+}
+
+// GetJSON400 returns the response for an HTTP 400 `application/json` response
+func (r RenewLeaseResponse) GetJSON400() *InvalidRequest {
+	return r.JSON400
+}
+
+// GetJSON401 returns the response for an HTTP 401 `application/json` response
+func (r RenewLeaseResponse) GetJSON401() *Unauthenticated {
+	return r.JSON401
+}
+
+// GetJSON403 returns the response for an HTTP 403 `application/json` response
+func (r RenewLeaseResponse) GetJSON403() *Forbidden {
+	return r.JSON403
+}
+
+// GetJSON409 returns the response for an HTTP 409 `application/json` response
+func (r RenewLeaseResponse) GetJSON409() *StaleLease {
+	return r.JSON409
+}
+
+// GetJSON413 returns the response for an HTTP 413 `application/json` response
+func (r RenewLeaseResponse) GetJSON413() *MessageTooLarge {
+	return r.JSON413
+}
+
+// GetJSON426 returns the response for an HTTP 426 `application/json` response
+func (r RenewLeaseResponse) GetJSON426() *IncompatibleVersion {
+	return r.JSON426
+}
+
+// GetBody returns the raw response body bytes
+func (r RenewLeaseResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r RenewLeaseResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r RenewLeaseResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r RenewLeaseResponse) ContentType() string {
 	if r.HTTPResponse != nil {
 		return r.HTTPResponse.Header.Get("Content-Type")
 	}
@@ -2114,6 +2368,40 @@ func (c *ClientWithResponses) GetLeaseWithResponse(ctx context.Context, leaseId 
 		return nil, err
 	}
 	return ParseGetLeaseResponse(rsp)
+}
+
+// RenewLeaseWithBodyWithResponse performs a POST /v1/leases/{lease_id}/renew (the `RenewLease` operationId) request,
+// with any type of body and a specified content type.
+//
+// Extends the caller's active lease on `sandbox_id` by the server's
+// configured lease duration, measured from now. The client names no
+// duration. A lease that is released, expired, superseded, or not this
+// workload's is refused with 409 stale_lease, and nothing is changed. A
+// server refuses this operation negotiated below protocol 1.7.
+//
+// Returns a wrapper object for the known response body format(s).
+func (c *ClientWithResponses) RenewLeaseWithBodyWithResponse(ctx context.Context, leaseId Identifier, params *RenewLeaseParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*RenewLeaseResponse, error) {
+	rsp, err := c.RenewLeaseWithBody(ctx, leaseId, params, contentType, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseRenewLeaseResponse(rsp)
+}
+
+// RenewLeaseWithResponse performs a POST /v1/leases/{lease_id}/renew (the `RenewLease` operationId) request.
+// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
+//
+// Extends the caller's active lease on `sandbox_id` by the server's
+// configured lease duration, measured from now. The client names no
+// duration. A lease that is released, expired, superseded, or not this
+// workload's is refused with 409 stale_lease, and nothing is changed. A
+// server refuses this operation negotiated below protocol 1.7.
+func (c *ClientWithResponses) RenewLeaseWithResponse(ctx context.Context, leaseId Identifier, params *RenewLeaseParams, body RenewLeaseJSONRequestBody, reqEditors ...RequestEditorFn) (*RenewLeaseResponse, error) {
+	rsp, err := c.RenewLease(ctx, leaseId, params, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseRenewLeaseResponse(rsp)
 }
 
 // CreateSandboxWithBodyWithResponse performs a POST /v1/sandboxes (the `CreateSandbox` operationId) request,
@@ -2597,6 +2885,13 @@ func ParseGetLeaseResponse(rsp *http.Response) (*GetLeaseResponse, error) {
 		}
 		response.JSON403 = &dest
 
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 409:
+		var dest StaleLease
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON409 = &dest
+
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 426:
 		var dest IncompatibleVersion
 		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
@@ -2609,6 +2904,87 @@ func ParseGetLeaseResponse(rsp *http.Response) (*GetLeaseResponse, error) {
 	switch {
 	case rsp.StatusCode == 200:
 		var headers GetLeaseResponse200Headers
+		if values := rsp.Header.Values("Tahiti-Protocol-Version"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "Tahiti-Protocol-Version", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: true, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.TahitiProtocolVersion = value
+		}
+		response.Headers200 = &headers
+	}
+
+	return response, nil
+}
+
+// ParseRenewLeaseResponse parses an HTTP response from a RenewLeaseWithResponse call
+func ParseRenewLeaseResponse(rsp *http.Response) (*RenewLeaseResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &RenewLeaseResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest Lease
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest InvalidRequest
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest Unauthenticated
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 403:
+		var dest Forbidden
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON403 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 409:
+		var dest StaleLease
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON409 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 413:
+		var dest MessageTooLarge
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON413 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 426:
+		var dest IncompatibleVersion
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON426 = &dest
+
+	}
+
+	switch {
+	case rsp.StatusCode == 200:
+		var headers RenewLeaseResponse200Headers
 		if values := rsp.Header.Values("Tahiti-Protocol-Version"); len(values) > 0 {
 			var value string
 			if err := runtime.BindStyledParameterWithOptions("simple", "Tahiti-Protocol-Version", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: true, Type: "string", Format: ""}); err != nil {

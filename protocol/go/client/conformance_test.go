@@ -227,6 +227,12 @@ func call(ctx context.Context, c *Client, operation string, input fixtureInput) 
 		return c.CreateDirectory(ctx, input.LeaseID, request)
 	case "get_lease":
 		return c.GetLease(ctx, input.LeaseID)
+	case "renew_lease":
+		var request LeaseRenewRequest
+		if err := strictInput(input.Request, &request); err != nil {
+			return nil, err
+		}
+		return c.RenewLease(ctx, input.LeaseID, request)
 	}
 	return nil, fmt.Errorf("unknown operation %s", operation)
 }

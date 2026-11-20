@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: Tahiti Sandbox Protocol
-  version: 1.6.0
+  version: 1.7.0
   description: |
     Versioned control-plane models for Tahiti sandboxes. Tenant identity is
     derived from authenticated transport context and is never accepted in a
@@ -286,6 +286,52 @@ paths:
           $ref: "#/components/responses/Unauthenticated"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/StaleLease"
+        "426":
+          $ref: "#/components/responses/IncompatibleVersion"
+  /v1/leases/{lease_id}/renew:
+    post:
+      operationId: renewLease
+      description: |
+        Extends the caller's active lease on `sandbox_id` by the server's
+        configured lease duration, measured from now. The client names no
+        duration. A lease that is released, expired, superseded, or not this
+        workload's is refused with 409 stale_lease, and nothing is changed. A
+        server refuses this operation negotiated below protocol 1.7.
+      parameters:
+        - $ref: "#/components/parameters/RequestedProtocolVersion"
+        - name: lease_id
+          in: path
+          required: true
+          schema:
+            $ref: "#/components/schemas/Identifier"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LeaseRenewRequest"
+      responses:
+        "200":
+          description: The renewed lease and its new expiry
+          headers:
+            Tahiti-Protocol-Version:
+              $ref: "#/components/headers/NegotiatedProtocolVersion"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Lease"
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/StaleLease"
+        "413":
+          $ref: "#/components/responses/MessageTooLarge"
         "426":
           $ref: "#/components/responses/IncompatibleVersion"
 components:
@@ -470,6 +516,15 @@ components:
           type: integer
           format: uint64
           minimum: 1
+    LeaseRenewRequest:
+      type: object
+      additionalProperties: false
+      required: [version, sandbox_id]
+      properties:
+        version:
+          $ref: "#/components/schemas/ProtocolVersion"
+        sandbox_id:
+          $ref: "#/components/schemas/Identifier"
     ExecRequest:
       type: object
       additionalProperties: false

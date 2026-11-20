@@ -95,6 +95,22 @@ impl Validate for Lease {
     }
 }
 
+/// The body of `renewLease` (protocol 1.7). The server extends the lease by
+/// its configured duration, so the request names no duration.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LeaseRenewRequest {
+    pub version: ProtocolVersion,
+    pub sandbox_id: String,
+}
+
+impl Validate for LeaseRenewRequest {
+    fn validate(&self) -> Result<(), ProtocolError> {
+        self.version.validate()?;
+        validate_identifier(&self.sandbox_id)
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExecRequest {

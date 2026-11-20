@@ -1,4 +1,4 @@
-# Tahiti protocol 1.6
+# Tahiti protocol 1.7
 
 The public schema is [`openapi.yaml`](openapi.yaml). JSON request bodies are
 limited to 65,536 bytes and use closed object schemas. Tenant identity is never
@@ -43,6 +43,14 @@ only and never reaches the guest. A 1.6 server refuses data-plane operations
 negotiated below 1.6, and both clients treat a data-plane answer negotiated
 below 1.6 as `incompatible_version`, because that server did not check the
 lease (ADR-041).
+
+Version 1.7 adds `renewLease` (`POST /v1/leases/{lease_id}/renew`). Its body
+names the lease's sandbox and no duration: the server extends the lease by
+its configured lease duration, measured from now, and returns the `Lease`. A
+lease that is released, expired, superseded, or another workload's fails with
+HTTP 409 and `stale_lease`, and nothing changes. `getLease` reports the
+caller's own lease that is no longer active the same way. Both clients treat
+a renewal answer negotiated below 1.7 as `incompatible_version` (ADR-041).
 
 Clients send `Tahiti-Protocol-Version: <major>.<minor>`. A server accepts the
 current major and selects the lower supported minor. A different major fails

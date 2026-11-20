@@ -12,7 +12,7 @@ the same change.
 
 | ID | Blocker | Impact | Tracking | Owner | Status |
 | --- | --- | --- | --- | --- | --- |
-| B1 | No deployable control-plane service | No binary serves sandbox protocol 1.6. The components are libraries, and the clients are verified only against fakes. There is no public lease renewal. | [#142](https://github.com/petal-labs/tahiti/issues/142) | Project maintainer | Open |
+| B1 | No deployable control-plane service | No binary serves sandbox protocol 1.7. The components are libraries, and the clients are verified only against fakes. | [#142](https://github.com/petal-labs/tahiti/issues/142) | Project maintainer | Open |
 | B2 | Production adapters are missing | The volume backend and keys, browser profile keys, artifact store and scanner, OAuth token resolver and connectors, approval and revocation stores, Cortex transport, telemetry exporter, attestation source, durable audit sinks, and PetalFlow binding store have only memory or test implementations. | [#143](https://github.com/petal-labs/tahiti/issues/143) | Project maintainer | Open |
 | B3 | Guest helper not delivered into a Kata sandbox | Phase 2 exec and file conformance, and live egress through the guest forwarder, are proven only outside Kata. | [#79](https://github.com/petal-labs/tahiti/issues/79) | Project maintainer | Open |
 | B4 | Release artifacts not admissible or published | Release images carry no signed attestations for admission, and the Go client module is unpublished. | [#144](https://github.com/petal-labs/tahiti/issues/144) | Project maintainer | Open |

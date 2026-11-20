@@ -2,14 +2,15 @@ use serde::{Deserialize, Serialize};
 use tahiti_protocol::{
     DirectoryCreateRequest, DirectoryCreateResult, ErrorCode, ErrorEnvelope, ExecRequest,
     FileListRequest, FileListing, FileReadRequest, FileReadResult, FileWriteRequest,
-    FileWriteResult, Lease, MAX_LIST_ENTRIES, MAX_MESSAGE_BYTES, MAX_READ_BYTES, MAX_WRITE_BYTES,
-    PROTOCOL_MAJOR, PROTOCOL_MINOR, ProtocolVersion, SandboxClaim, SandboxSpec, SandboxStatus,
-    Validate, decode, encode, negotiate,
+    FileWriteResult, Lease, LeaseRenewRequest, MAX_LIST_ENTRIES, MAX_MESSAGE_BYTES, MAX_READ_BYTES,
+    MAX_WRITE_BYTES, PROTOCOL_MAJOR, PROTOCOL_MINOR, ProtocolVersion, SandboxClaim, SandboxSpec,
+    SandboxStatus, Validate, decode, encode, negotiate,
 };
 
 const SPEC_FIXTURE: &[u8] = include_bytes!("../../../protocol/fixtures/sandbox-spec.json");
 const STATUS_FIXTURE: &[u8] = include_bytes!("../../../protocol/fixtures/sandbox-status.json");
 const LEASE_FIXTURE: &[u8] = include_bytes!("../../../protocol/fixtures/lease.json");
+const RENEW_FIXTURE: &[u8] = include_bytes!("../../../protocol/fixtures/lease-renew-request.json");
 const CLAIM_FIXTURE: &[u8] = include_bytes!("../../../protocol/fixtures/sandbox-claim.json");
 const EXEC_FIXTURE: &[u8] = include_bytes!("../../../protocol/fixtures/exec-request.json");
 const ERROR_FIXTURE: &[u8] = include_bytes!("../../../protocol/fixtures/error-envelope.json");
@@ -45,6 +46,7 @@ fn golden_fixtures_round_trip_without_information_loss() {
     assert_round_trip::<SandboxSpec>(SPEC_FIXTURE);
     assert_round_trip::<SandboxStatus>(STATUS_FIXTURE);
     assert_round_trip::<Lease>(LEASE_FIXTURE);
+    assert_round_trip::<LeaseRenewRequest>(RENEW_FIXTURE);
     assert_round_trip::<SandboxClaim>(CLAIM_FIXTURE);
     assert_round_trip::<ExecRequest>(EXEC_FIXTURE);
     assert_round_trip::<ErrorEnvelope>(ERROR_FIXTURE);
@@ -417,7 +419,6 @@ fn file_write_result_is_bounded() {
 
 #[test]
 fn protocol_one_six_fences_data_plane_operations_by_lease() {
-    assert_eq!((PROTOCOL_MAJOR, PROTOCOL_MINOR), (1, 6));
     let claim: SandboxClaim = decode(CLAIM_FIXTURE).expect("claim fixture should decode");
     assert_eq!(claim.lease_id, "lease_01");
     for invalid in [
@@ -438,4 +439,23 @@ fn protocol_one_six_fences_data_plane_operations_by_lease() {
     )
     .expect("lease_conflict is a stable code");
     assert_eq!(conflict.code, ErrorCode::LeaseConflict);
+}
+
+#[test]
+fn protocol_one_seven_renews_a_lease_for_a_server_chosen_duration() {
+    assert_eq!((PROTOCOL_MAJOR, PROTOCOL_MINOR), (1, 7));
+    let renew: LeaseRenewRequest = decode(RENEW_FIXTURE).expect("renew fixture should decode");
+    assert_eq!(renew.sandbox_id, "sbx_01");
+    for invalid in [
+        // The server sets the duration; a client cannot ask for a longer one.
+        r#"{"version":{"major":1,"minor":7},"sandbox_id":"sbx_01","duration_ms":86400000}"#,
+        r#"{"version":{"major":1,"minor":7},"sandbox_id":"sbx_01","lease_id":"lease_01"}"#,
+        r#"{"version":{"major":1,"minor":7},"sandbox_id":"../x"}"#,
+        r#"{"version":{"major":1,"minor":7}}"#,
+        r#"{"version":{"major":1,"minor":7},"sandbox_id":"sbx_01","tenant":"tenant-b"}"#,
+    ] {
+        let error =
+            decode::<LeaseRenewRequest>(invalid.as_bytes()).expect_err("an invalid renewal");
+        assert_eq!(error.envelope().code, ErrorCode::InvalidRequest);
+    }
 }

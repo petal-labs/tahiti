@@ -177,6 +177,10 @@ func validSandboxClaim(claim SandboxClaim) bool {
 		validIdentifier(claim.LeaseId) && claim.ExpiresAtUnixMs > 0
 }
 
+func validLeaseRenewRequest(request LeaseRenewRequest) bool {
+	return validVersion(request.Version) && validIdentifier(request.SandboxId)
+}
+
 func validLease(lease Lease) bool {
 	return validVersion(lease.Version) && validIdentifier(lease.LeaseId) &&
 		validIdentifier(lease.SandboxId) && lease.ExpiresAtUnixMs > 0

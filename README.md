@@ -109,8 +109,8 @@ recorded in
 PetalFlow sandbox lifecycle nodes, the run guard, and protocol 1.5's
 `releaseSandbox` are recorded in
 [`docs/adr/039-petalflow-lifecycle-nodes.md`](docs/adr/039-petalflow-lifecycle-nodes.md).
-Protocol 1.6's lease-fenced data plane and the PetalFlow durable resume
-bridge are recorded in
+Protocol 1.6's lease-fenced data plane, protocol 1.7's public lease renewal,
+and the PetalFlow durable resume bridge are recorded in
 [`docs/adr/041-lease-fenced-durable-resume.md`](docs/adr/041-lease-fenced-durable-resume.md).
 The governed PetalFlow `computer` tool for exec and file operations is
 recorded in

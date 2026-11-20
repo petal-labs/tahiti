@@ -21,9 +21,9 @@ use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use tahiti_protocol::{
     DirectoryCreateRequest, DirectoryCreateResult, ExecRequest, FileListRequest, FileListing,
-    FileReadRequest, FileReadResult, FileWriteRequest, FileWriteResult, Lease, PROTOCOL_MAJOR,
-    PROTOCOL_MINOR, SandboxClaim, SandboxSpec, SandboxStatus, Validate, decode, encode,
-    validate_identifier,
+    FileReadRequest, FileReadResult, FileWriteRequest, FileWriteResult, Lease, LeaseRenewRequest,
+    PROTOCOL_MAJOR, PROTOCOL_MINOR, SandboxClaim, SandboxSpec, SandboxStatus, Validate, decode,
+    encode, validate_identifier,
 };
 
 pub use error::{ClientError, ClientErrorKind};
@@ -34,7 +34,7 @@ use crate::{
 };
 
 /// Published `operationId`s and the client method that implements each.
-pub const OPERATIONS: [(&str, &str); 8] = [
+pub const OPERATIONS: [(&str, &str); 9] = [
     ("createSandbox", "create_sandbox"),
     ("releaseSandbox", "release_sandbox"),
     ("execSandbox", "exec"),
@@ -43,6 +43,7 @@ pub const OPERATIONS: [(&str, &str); 8] = [
     ("writeFile", "write_file"),
     ("createDirectory", "create_directory"),
     ("getLease", "get_lease"),
+    ("renewLease", "renew_lease"),
 ];
 
 /// Default deadline for one call, from connect to the last response byte.
@@ -52,6 +53,10 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 /// data-plane answer negotiated below it is `IncompatibleVersion`: that
 /// server did not check the lease.
 pub const LEASE_FENCED_MINOR: u16 = 6;
+
+/// The first minor that serves `renewLease`. A renewal answer negotiated
+/// below it is `IncompatibleVersion`.
+pub const RENEWAL_MINOR: u16 = 7;
 
 const IDEMPOTENCY_HEADER: &str = "idempotency-key";
 const FILE_WRITE_HEADER: &str = "tahiti-file-write";
@@ -304,6 +309,25 @@ impl Client {
         validate_identifier(lease_id).map_err(|_error| ClientError::invalid_request())?;
         let request = self.request(Method::GET, &format!("/v1/leases/{lease_id}"), Bytes::new())?;
         self.call(request, 0).await
+    }
+
+    /// `renewLease`: extends `lease_id` by the server's configured lease
+    /// duration. The request names the lease's sandbox and no duration; a
+    /// lease that is released, expired, superseded, or another workload's
+    /// fails as `stale_lease`.
+    ///
+    /// # Errors
+    ///
+    /// Any [`ClientErrorKind`]; `InvalidRequest` means nothing was sent.
+    pub async fn renew_lease(
+        &self,
+        lease_id: &str,
+        request: &LeaseRenewRequest,
+    ) -> Result<Lease, ClientError> {
+        validate_identifier(lease_id).map_err(|_error| ClientError::invalid_request())?;
+        let path = format!("/v1/leases/{lease_id}/renew");
+        let request = self.json_request(&path, request)?;
+        self.call(request, RENEWAL_MINOR).await
     }
 
     fn json_request<T: Serialize + Validate>(
