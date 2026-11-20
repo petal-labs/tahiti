@@ -73,6 +73,8 @@ jobs:
         run: ./tests/external_audit_contract.sh
       - name: Verify Key Vault contract
         run: ./tests/key_vault_contract.sh
+      - name: Verify artifact store contract
+        run: ./tests/artifact_store_contract.sh
 
   format:
     name: Format

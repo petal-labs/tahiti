@@ -123,6 +123,26 @@ replaced on every change, which an immutability policy would refuse. Grant
 the writing workload identities `Storage Blob Data Contributor` on the audit
 container only, and auditors `Storage Blob Data Reader`.
 
+## Artifacts
+
+Workspace output is quarantined, scanned by Defender for Storage, and
+published to an immutable container (ADR-031, ADR-051).
+
+| Setting | Bounds |
+| --- | --- |
+| `BlobArtifactQuarantine::new(container)` | The quarantine container. Entries are `quarantine/<64 hex>`, written once, at most `MAX_ARTIFACT_BYTES` (1 MiB). |
+| `DefenderScanner::new(container, deadline)` | The same quarantine container, on an account with Defender for Storage on-upload malware scanning that writes its index tag. `deadline` is `MIN_SCAN_DEADLINE` (1 s) to `MAX_SCAN_DEADLINE` (15 min). Only `No threats found` publishes; only `Malicious` is malware; anything else leaves the artifact in quarantine. |
+| `BlobArtifactStore::new(container)` | The artifact container, with a time-based immutability policy. Objects are `objects/sha256/<hex>`; receipts are `receipts/<64 hex>.json`, at most 8 KiB. `read(artifact_id)` verifies the object against its own address. |
+
+Grant the publishing identity `Storage Blob Data Contributor` on both
+containers. Also give it a custom role holding only
+`Microsoft.Storage/storageAccounts/blobServices/containers/blobs/tags/read`
+on the quarantine container: Contributor cannot read index tags, so without
+it every scan fails closed. Do not use `Storage Blob Data Owner`, which can
+also write tags. Give no identity but Defender tag write on the quarantine
+container: a forged index tag is a forged verdict. On-upload malware
+scanning needs the `Microsoft.EventGrid` resource provider registered.
+
 ## Key Vault keys
 
 `KeyVaultKeyProvider` resolves workspace volume and browser profile keys
