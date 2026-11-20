@@ -170,11 +170,12 @@ provenance (ADR-044).
 
 ## Verify the installation
 
-Every verification runs from a system node with this repository. Install
-the pinned Rust toolchain through the versioned `rustup-init`, verified
-against its SHA-256:
+Every verification runs from a system node with this repository. Install a
+C toolchain, which the Rust crates link with. Then install the pinned Rust
+toolchain through the versioned `rustup-init`, verified against its SHA-256:
 
 ```sh
+sudo apt-get install -y build-essential pkg-config
 curl -fsSL -o rustup-init https://static.rust-lang.org/rustup/archive/1.29.3/x86_64-unknown-linux-gnu/rustup-init
 echo 'b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55  rustup-init' | sha256sum -c
 chmod 0755 rustup-init && ./rustup-init -y --default-toolchain none --profile minimal && rm rustup-init

@@ -63,6 +63,8 @@ jobs:
         run: ./tests/recovery_contract.sh
       - name: Verify capacity and performance contract
         run: ./tests/capacity_contract.sh
+      - name: Verify release documentation contract
+        run: ./tests/release_docs_contract.sh
 
   format:
     name: Format

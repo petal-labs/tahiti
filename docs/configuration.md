@@ -1,0 +1,111 @@
+# Configuration reference
+
+Tahiti's control-plane components are libraries. An embedding service, until
+the deployable service in blocker B1 exists, builds each one from trusted
+deployment configuration. Workloads never supply that configuration. Every
+input is a closed schema with explicit bounds. Malformed, oversized, unknown,
+or uncertain configuration fails closed.
+
+## Defaults
+
+A component that is given no configuration grants nothing:
+
+- **Egress:** `DenyAll`, or a `ResolvingPolicy` with no rules, reaches no
+  destination.
+- **Connector broker:** an empty `BrokerPolicy` authorizes no action, and an
+  empty `CredentialCatalog` resolves no reference.
+- **Memory:** an empty `NamespaceBindings` gives no workspace any memory.
+- **Workspace volumes:** a volume attaches only for a workspace with its own
+  key reference.
+- **Sandboxes:** the driver's only production profile is Kata. Its manifest
+  is unprivileged, read-only, and bounded.
+
+[`install.md`](install.md#secure-defaults) lists the tests that prove each
+default.
+
+## Runtime profiles
+
+| Setting | Values | Default and bounds |
+| --- | --- | --- |
+| `KubernetesDriverConfig::new(namespace)` | The production profile: `kata-qemu`, VM isolation | The namespace must be a DNS label. |
+| `KubernetesDriverConfig::local_development_gvisor(namespace, Adr005LocalDevelopment::acknowledge_not_production())` | The gVisor development profile | Needs the typed ADR-005 acknowledgment. Never use it for hosted workloads. |
+| Sandbox manifest | Fixed by the driver | `runtimeClassName` from the profile. Nodes labelled `tahiti.dev/network-baseline=v1`. Requests 100m CPU and 128 MiB; limits 1 CPU and 1 GiB. Workspace emptyDir 1 GiB, `/tmp` 256 MiB. Non-root (uid 65532), read-only root, every capability dropped, no host namespaces, no service-account token. Not configurable. |
+| Runtime audit sink | `RuntimeAuditSink` | Every create's runtime decision is recorded before the create. An audit failure refuses the create. |
+
+## Leases and lifecycle
+
+| Setting | Bounds |
+| --- | --- |
+| Lease duration | 1 ms to `MAX_LEASE_DURATION_MS` (24 hours) |
+| Idempotency key | Up to `MAX_IDEMPOTENCY_KEY_BYTES` (128); retained for `IDEMPOTENCY_RETENTION_MS` (24 hours) |
+| Cleanup retries | `MAX_RECONCILE_ATTEMPTS` (3) per ended lease |
+| State store | `FileStateStore(path)`: an owner-only file of at most `MAX_STATE_BYTES` (1 MiB), in a directory writable only by the Tahiti service identity |
+| Lifecycle audit | `FileLifecycleAuditSink(path)`: append-only, owner-only JSONL |
+
+A released or expired sandbox ID cannot be leased again until reconciliation
+has reaped it ([`recovery.md`](recovery.md)).
+
+## Egress
+
+| Setting | Bounds |
+| --- | --- |
+| `AllowRule::new(pattern, ports)` | An exact name, or a `*.suffix` pattern, with up to `MAX_RULE_PORTS` (16) ports. Scope it with `for_tenant` or `for_workspace`. An unscoped rule applies to every tenant. |
+| Rules per policy | `MAX_RULES` (256) |
+| Resolution | On the proxy only. `DEFAULT_RESOLVE_TIMEOUT` (2 s). At most `MAX_RESOLVED_ADDRESSES` (32). One non-public address denies the whole answer. IP literals are never allowed. |
+| Redirects | Up to `MAX_REDIRECTS` (10), each re-authorized. Locations up to `MAX_LOCATION_BYTES` (2,048). |
+| `EgressLimits` default, per workspace | 1,000 requests and 1 GiB per hour; 16 concurrent tunnels; each tunnel open at most 10 minutes. Windows up to `MAX_QUOTA_WINDOW` (7 days), tunnels up to `MAX_TUNNEL_DURATION` (24 hours), up to `MAX_WORKSPACE_OVERRIDES` (1,024). |
+| Proxy | Up to `MAX_PROXY_CONNECTIONS` (256). Request heads up to `MAX_HEAD_BYTES` (8 KiB) and `MAX_HEADERS` (64). Every request needs a guest identity bound to a live lease (ADR-019). |
+
+Scope every rule to a workspace unless the destination is intended for every
+tenant. The red-team probe `RT-NET-001` fails on tenant-blind rules.
+
+## Connector broker
+
+| Setting | Bounds |
+| --- | --- |
+| `ApprovedCredential::new(tenant, reference, connector, display_name)` | The reference is `conn_` plus 32 lowercase hex characters. The display name is up to 128 bytes. The catalog holds metadata only, never a secret. |
+| `BrokerRule::new(identity, action)` | Binds one tenant/workspace/run to one exact credential, connector, action, resource, and destination. Up to `MAX_BROKER_RULES` (256). |
+| `ApprovalGrant::for_action` | Bound to the exact action and input. Up to `MAX_APPROVAL_USES` (16) uses, and up to `MAX_APPROVAL_GRANTS` (1,024) grants. Input up to `MAX_APPROVAL_ARGUMENTS` (32) and `MAX_APPROVAL_BODY_BYTES` (64 KiB). |
+| `OAuthTokenResolver` | Supplied by the deployment. Tokens live at most `MAX_OAUTH_TOKEN_LIFETIME_MS` (5 minutes), and stay inside broker execution (ADR-025). |
+| Revocation | Up to `MAX_REVOKED_CONNECTORS` (64) and `MAX_REVOKED_GRANTS` (1,024). Durable before audit (ADR-027). |
+| `ResponseProjection` | Only the named response fields reach the guest. |
+
+## Memory broker
+
+| Setting | Bounds |
+| --- | --- |
+| `NamespaceBindings::from_json` | Schema version 1, revision 1 or above. Bindings are immutable once loaded; a change is a new document at a higher revision, and audit names the revision that decided (ADR-042). Up to `MAX_NAMESPACE_BINDINGS` (1,024). One binding per workspace. A namespace is never shared across tenants. Each binding's access is `read` or `read_write`. |
+| Requests | Keys up to 256 bytes, values up to 64 KiB, lists up to 100, TTL up to 30 days. Replies up to `MAX_CORTEX_REPLY_BYTES` (256 KiB). |
+| `CortexTransport` | Supplied by the deployment. It holds the Cortex endpoint and credential. |
+
+## Workspace volumes
+
+| Setting | Bounds |
+| --- | --- |
+| `WorkspaceKeyProvider` | Maps each tenant/workspace to its own opaque key reference. An empty mapping is rejected. Changing a reference makes the volume ineligible to attach (ADR-028). |
+| `WorkspaceVolumeBackend` | Supplied by the deployment. Must keep the data encrypted at rest with the referenced key. |
+| Snapshots | Manifests carry no secret. A restore re-authorizes (ADR-030). |
+
+## Browser
+
+| Setting | Default and bounds |
+| --- | --- |
+| `BrowserLimits` | Up to 16 sessions. Snapshot elements expire after 30 s, control after 60 s. |
+| Navigation | URLs up to 2,048 bytes, re-checked by egress policy (ADR-034). |
+| Downloads | Up to `MAX_SESSION_DOWNLOADS` (64) per session, quarantined (ADR-037). |
+| Profile | An encrypted per-workspace profile under a key reference separate from the volume's (ADR-032). |
+
+## Supply chain
+
+| Setting | Bounds |
+| --- | --- |
+| `TrustPolicy::from_json` | Schema version 1. The revision never rolls back. Up to `MAX_TRUSTED_KEYS` (16) Ed25519 keys, `MAX_ALLOWED_REPOSITORIES` (256), `MAX_ALLOWED_BUILDERS` (16), `MAX_REVOKED_DIGESTS` (4,096), and `MAX_VULNERABILITY_WAIVERS` (256). Every waiver has an expiry. Scans are at most `MAX_SCAN_AGE_SECONDS` (30 days) old. |
+| Images | Pinned by digest, at most 512 bytes. Admitted only with signed provenance, SBOM, and scan attestations (ADR-044). |
+| `AttestationSource` | Supplied by the deployment (blocker B2). |
+
+## Telemetry
+
+| Setting | Notes |
+| --- | --- |
+| Reference key | One per deployment, shared by PetalFlow and the Rust brokers. Rotating it breaks correlation, by design (ADR-043). |
+| `TelemetrySink` | Supplied by the deployment. Audit is written before telemetry. |

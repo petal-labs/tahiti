@@ -1,8 +1,9 @@
 # Runtime feasibility matrix
 
 Use dedicated Linux test nodes with KVM, containerd, Metrics Server, Kata 4.3.1,
-and gVisor `release-20261109.0`. Confirm both `kata-qemu` and `gvisor`
-RuntimeClasses before installing the pinned Agent Sandbox release:
+and, for the comparative matrix, gVisor `release-20261109.0`. Build the cluster
+with [`install.md`](install.md). The Agent Sandbox installer requires the
+`kata-qemu` RuntimeClass; this matrix also needs `gvisor` when it lists it:
 
 ```sh
 ./scripts/install-agent-sandbox.sh <exact-kube-context>

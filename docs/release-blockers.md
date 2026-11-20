@@ -1,0 +1,35 @@
+# Release blockers
+
+This register lists every known gap between the current repository and a 1.0
+release. The Phase 8 gate (#57) cannot pass while a `B` blocker is open,
+unless it has explicit, owned acceptance. Each `R` residual risk needs the
+same explicit acceptance, with an owner, at that gate.
+
+Every entry has a tracking issue. A new finding adds a row and an issue in
+the same change.
+
+## Open blockers
+
+| ID | Blocker | Impact | Tracking | Owner | Status |
+| --- | --- | --- | --- | --- | --- |
+| B1 | No deployable control-plane service | No binary serves sandbox protocol 1.6. The components are libraries, and the clients are verified only against fakes. There is no public lease renewal. | [#142](https://github.com/petal-labs/tahiti/issues/142) | Project maintainer | Open |
+| B2 | Production adapters are missing | The volume backend and keys, browser profile keys, artifact store and scanner, OAuth token resolver and connectors, approval and revocation stores, Cortex transport, telemetry exporter, attestation source, durable audit sinks, and PetalFlow binding store have only memory or test implementations. | [#143](https://github.com/petal-labs/tahiti/issues/143) | Project maintainer | Open |
+| B3 | Guest helper not delivered into a Kata sandbox | Phase 2 exec and file conformance, and live egress through the guest forwarder, are proven only outside Kata. | [#79](https://github.com/petal-labs/tahiti/issues/79) | Project maintainer | Open |
+| B4 | Release artifacts not admissible or published | Release images carry no signed attestations for admission, and the Go client module is unpublished. | [#144](https://github.com/petal-labs/tahiti/issues/144) | Project maintainer | Open |
+| B5 | Fail-closed states have no operator command | Exhausted cleanup, volume deletion and key destruction, and abandoned-volume recovery need a manual, reviewed state edit. | [#145](https://github.com/petal-labs/tahiti/issues/145) | Project maintainer | Open |
+| B6 | Atomic write follow-ups | Temporary files orphaned by a helper crash, and the other ADR-016 limitations. | [#77](https://github.com/petal-labs/tahiti/issues/77) | Project maintainer | Open |
+| B7 | Browser profile volume not measured on Kata | The browser-beta performance evidence for the encrypted profile volume is missing (ADR-032 DG-03). | [#108](https://github.com/petal-labs/tahiti/issues/108) | Project maintainer | Open |
+| R1 | Single-manager state | Lease state has one owning process, no leader election, and no rollback protection. A restored older snapshot is accepted. | [#146](https://github.com/petal-labs/tahiti/issues/146) | Project maintainer | Needs acceptance at #57 |
+
+## Closed for Phase 8
+
+These items closed with published evidence:
+
+- Supply-chain admission: #51.
+- Kata production profile: #52.
+- Cross-tenant red team: #53.
+- Failure and disaster recovery: #54.
+- Capacity and performance: #55.
+
+The release documentation and fresh-cluster validation (#56) close with this
+register.
