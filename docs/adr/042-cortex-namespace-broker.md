@@ -2,6 +2,7 @@
 
 - Status: Accepted
 - Date: 2026-11-18
+- Amended: 2026-11-20 (a production transport, and an expected version of 0 is refused, ADR-053, issue #157)
 
 ## Context
 
@@ -186,15 +187,24 @@ Reproduce with:
 cargo test -p tahiti-memory --all-targets
 ```
 
+## Amendment: an expected version of 0 is refused
+
+A live run against Cortex (ADR-053) showed that Cortex treats an
+`expected_version` of 0 or less as no condition at all. A conditional write
+meant to create a key only if it is absent would silently overwrite it.
+`MemoryOperation::context_set` therefore refuses an expected version of 0 as
+`invalid_request`, and the in-memory fake follows Cortex's rule. Concurrent
+writers still get exactly one winner when they condition on a version that
+exists.
+
 ## Consequences
 
 - **The boundary is the broker.** A workload reaches no namespace but the one
   bound to its authenticated workspace, whatever its payload says.
 - **Deployment.** Cortex must be reachable only from the broker, for example
   with a network policy, because Cortex itself trusts every caller.
-- **No configured transport yet.** This issue defines the transport
-  boundary. The MCP-over-SSE transport that holds the Cortex endpoint and
-  credential is a separate change.
+- **Transport.** This issue defined the transport boundary. ADR-053 adds
+  `CortexSseTransport`, which holds the Cortex endpoint and credential.
 - **Scope.** Only workflow context is brokered. Conversation, knowledge, and
   entity memory are follow-up work. Each new operation must be classified as
   a read or a write.

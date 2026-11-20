@@ -202,7 +202,15 @@ closed, as does every other unexpected answer.
 | --- | --- |
 | `NamespaceBindings::from_json` | Schema version 1, revision 1 or above. Bindings are immutable once loaded; a change is a new document at a higher revision, and audit names the revision that decided (ADR-042). Up to `MAX_NAMESPACE_BINDINGS` (1,024). One binding per workspace. A namespace is never shared across tenants. Each binding's access is `read` or `read_write`. |
 | Requests | Keys up to 256 bytes, values up to 64 KiB, lists up to 100, TTL up to 30 days. Replies up to `MAX_CORTEX_REPLY_BYTES` (256 KiB). |
-| `CortexTransport` | Supplied by the deployment. It holds the Cortex endpoint and credential. |
+| `expected_version` | 1 or above. Cortex treats 0 as no condition, so it is refused (ADR-053). |
+| `CortexSseTransport::new(endpoint, roots, tokens)` | Cortex's SSE endpoint behind the authenticating proxy, such as `https://cortex.internal:9443/sse`: HTTPS, no credentials, query, fragment, or `.` or `..` segment. The only trusted roots (TLS 1.3). A token source for the proxy's bearer credential. Each call has a deadline of `CORTEX_TIMEOUT` (30 s), or `with_timeout`; one event holds at most `MAX_CORTEX_EVENT_BYTES` (1.06 MiB), and one stream at most `MAX_CORTEX_STREAM_BYTES` (2.1 MiB). |
+| `CortexCredentialFile::new(path)` | The mounted secret holding the bearer credential, read on every call: visible ASCII up to 16 KiB, with one optional trailing newline. |
+
+Run Cortex with `cortex serve --transport sse` behind a proxy that
+terminates TLS 1.3, refuses any request without the credential, removes the
+credential before forwarding, and does not buffer the event stream. Admit
+only the broker to the proxy, and only the proxy to Cortex: Cortex
+authenticates nothing.
 
 ## Workspace volumes
 

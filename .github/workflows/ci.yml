@@ -77,6 +77,8 @@ jobs:
         run: ./tests/artifact_store_contract.sh
       - name: Verify GitHub connector contract
         run: ./tests/github_connector_contract.sh
+      - name: Verify Cortex transport contract
+        run: ./tests/cortex_transport_contract.sh
 
   format:
     name: Format
