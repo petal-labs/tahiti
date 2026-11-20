@@ -8,8 +8,8 @@ use serde::Serialize;
 use zeroize::Zeroizing;
 
 use crate::{
-    BrokerCancellationToken, BrokerExecutionError, BrokerExecutionErrorCode, BrokerRetrySafety,
-    OAuthAccessToken,
+    ApprovalInput, BrokerCancellationToken, BrokerExecutionError, BrokerExecutionErrorCode,
+    BrokerRetrySafety, OAuthAccessToken,
 };
 
 const MAX_RESPONSE_FIELDS: usize = 32;
@@ -21,15 +21,39 @@ pub struct ConnectorInvocation {
     action: String,
     resource: String,
     destination: String,
+    input: ApprovalInput,
 }
 
 impl ConnectorInvocation {
-    pub(crate) fn new(action: &str, resource: &str, destination: &str) -> Self {
+    pub(crate) fn new(
+        action: &str,
+        resource: &str,
+        destination: &str,
+        input: ApprovalInput,
+    ) -> Self {
         Self {
             action: action.to_owned(),
             resource: resource.to_owned(),
             destination: destination.to_owned(),
+            input,
         }
+    }
+
+    /// One approved argument, exactly as the approval bound it.
+    #[must_use]
+    pub fn argument(&self, name: &str) -> Option<&str> {
+        self.input.argument(name)
+    }
+
+    /// The names of every approved argument, in order.
+    pub fn argument_names(&self) -> impl Iterator<Item = &str> {
+        self.input.argument_names()
+    }
+
+    /// The approved body, exactly as the approval bound it.
+    #[must_use]
+    pub fn body(&self) -> &[u8] {
+        self.input.body()
     }
 
     #[must_use]

@@ -602,3 +602,88 @@ fn grant_inputs_and_all_observable_surfaces_are_bounded_and_redacted() {
         assert!(!surface.contains(RESOURCE));
     }
 }
+
+/// The arguments and body one call received.
+type ReceivedInput = (Vec<(String, String)>, Vec<u8>);
+
+/// Records the input each call receives.
+#[derive(Default)]
+struct RecordingConnector {
+    seen: Mutex<Vec<ReceivedInput>>,
+}
+
+impl BrokerConnector for RecordingConnector {
+    fn name(&self) -> &'static str {
+        "github"
+    }
+
+    fn execute(
+        &self,
+        invocation: &ConnectorInvocation,
+        _token: &OAuthAccessToken,
+        _cancellation: &BrokerCancellationToken,
+    ) -> Result<ConnectorOutput, ConnectorError> {
+        let arguments = invocation
+            .argument_names()
+            .map(|name| {
+                (
+                    name.to_owned(),
+                    invocation.argument(name).unwrap_or_default().to_owned(),
+                )
+            })
+            .collect();
+        self.seen
+            .lock()
+            .expect("seen")
+            .push((arguments, invocation.body().to_vec()));
+        ConnectorOutput::try_new([("status", "created")])
+    }
+}
+
+#[test]
+fn the_connector_receives_exactly_the_approved_input() {
+    let fixture = Fixture::new();
+    let action = fixture.action(DESTINATION);
+    let approval_input = input("Bind approvals", b"exact approved body");
+    let ledger = ApprovalLedger::open(
+        MemoryApprovalStateStore::new(),
+        fixture.clock.clone(),
+        Arc::new(MemoryApprovalAuditSink::new()),
+        revocations(&fixture.clock),
+    )
+    .expect("ledger");
+    ledger
+        .issue(
+            ApprovalGrant::for_action(GRANT, &action, &approval_input, NOW_MS + 5_000, 1)
+                .expect("grant"),
+        )
+        .expect("issue");
+    let approved = ledger
+        .consume(action, GRANT, &approval_input)
+        .expect("consume");
+    let connector = Arc::new(RecordingConnector::default());
+    BrokerExecutor::new(
+        Arc::new(FakeResolver),
+        connector.clone(),
+        ResponseProjection::try_new(["status"]).expect("projection"),
+        fixture.clock.clone(),
+    )
+    .expect("executor")
+    .execute(approved, &BrokerCancellationToken::new())
+    .expect("execution");
+    let seen = connector.seen.lock().expect("seen");
+    assert_eq!(
+        seen.as_slice(),
+        [(
+            vec![
+                ("labels".to_owned(), "security,broker".to_owned()),
+                ("title".to_owned(), "Bind approvals".to_owned()),
+            ],
+            b"exact approved body".to_vec(),
+        )]
+    );
+    assert_eq!(
+        format!("{approval_input:?}"),
+        "ApprovalInput { redacted: true }"
+    );
+}
