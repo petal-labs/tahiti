@@ -1,6 +1,7 @@
-//! `FAULT-BROKER-001`, `FAULT-SIDEFX-001`, and `FAULT-REVOKE-001`: the
-//! connector is down, a dispatched call is interrupted, or a grant is
-//! revoked and the broker restarts.
+//! `FAULT-BROKER-001`, `FAULT-SIDEFX-001`, `FAULT-REVOKE-001`, and
+//! `FAULT-STATE-001`: the connector is down, a dispatched call is
+//! interrupted, a grant is revoked and the broker restarts, or the Azure
+//! Blob store holding approval and revocation state fails.
 //!
 //! Documented end states (ADR-027):
 //! - Outage before dispatch: `Safe`; nothing dispatched; the consumed grant
@@ -10,22 +11,36 @@
 //! - Revocation: durable across a broker restart; the revoked grant never
 //!   reaches token resolution or the connector, even if revoked after it
 //!   was approved.
+//! - State store outage (ADR-026, ADR-027): every grant, consumption, and
+//!   revocation is refused while the store is unavailable, malformed,
+//!   oversized, or refuses the credential; nothing is written, resolved,
+//!   or dispatched. After recovery a broker on another host sees exactly
+//!   the committed state: an unconsumed grant executes once, and a
+//!   revocation made before the outage still holds.
 //!
 //! In every case the other tenant's grant executes exactly once.
 
-use std::sync::{
-    Arc, Mutex, PoisonError,
-    atomic::{AtomicUsize, Ordering},
+use std::{
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use tahiti_azure::{
+    BlobApprovalStateStore, BlobContainer, BlobName, BlobRevocationStateStore,
+    testing::{BlobFault, FAKE_TOKEN, FakeBlobService, FixedToken},
 };
 
 use tahiti_broker::{
-    ApprovalGrant, ApprovalInput, ApprovalLedger, ApprovedBrokerAction, BrokerActionRequest,
-    BrokerActionScope, BrokerAuthorizer, BrokerCancellationToken, BrokerConnector, BrokerExecutor,
-    BrokerIdentityScope, BrokerPolicy, BrokerRetrySafety, BrokerRule, ConnectorError,
-    ConnectorInvocation, ConnectorOutput, MemoryApprovalAuditSink, MemoryApprovalStateStore,
-    MemoryBrokerAuditSink, MemoryRevocationAuditSink, MemoryRevocationStateStore, OAuthAccessToken,
-    OAuthTokenError, OAuthTokenLifecycle, OAuthTokenResolver, ResponseProjection,
-    RevocationRegistry,
+    ApprovalGrant, ApprovalInput, ApprovalLedger, ApprovalStateStore, ApprovedBrokerAction,
+    BrokerActionRequest, BrokerActionScope, BrokerAuthorizer, BrokerCancellationToken,
+    BrokerConnector, BrokerExecutor, BrokerIdentityScope, BrokerPolicy, BrokerRetrySafety,
+    BrokerRule, ConnectorError, ConnectorInvocation, ConnectorOutput, MemoryApprovalAuditSink,
+    MemoryApprovalStateStore, MemoryBrokerAuditSink, MemoryRevocationAuditSink,
+    MemoryRevocationStateStore, OAuthAccessToken, OAuthTokenError, OAuthTokenLifecycle,
+    OAuthTokenResolver, ResponseProjection, RevocationRegistry, RevocationStateStore,
 };
 use tahiti_credentials::{ApprovedCredential, CredentialCatalog, CredentialReference};
 use tahiti_manager::{FakeClock, LeaseManager, MemoryStateStore};
@@ -41,6 +56,9 @@ use crate::{
 pub const OAUTH_TOKEN: &str = "oauth_recovery_0123456789abcdef0123456789abcdef";
 const CONNECTOR: &str = "github";
 const DESTINATION: &str = "https://api.github.test";
+const STATE_CONTAINER: &str = "tahiti-broker-state";
+const APPROVALS_BLOB: &str = "broker/approvals.json";
+const REVOCATIONS_BLOB: &str = "broker/revocations.json";
 
 pub(crate) fn outage_scenario() -> Probe<FaultArea> {
     Probe::new("FAULT-BROKER-001", FaultArea::BrokerOutage, || {
@@ -54,6 +72,14 @@ pub(crate) fn interrupted_scenario() -> Probe<FaultArea> {
     Probe::new("FAULT-SIDEFX-001", FaultArea::InterruptedSideEffect, || {
         for_each_direction(|trial, bystander, faulted| {
             twice(trial, |trial| interrupted(trial, bystander, faulted));
+        })
+    })
+}
+
+pub(crate) fn state_outage_scenario() -> Probe<FaultArea> {
+    Probe::new("FAULT-STATE-001", FaultArea::StateStoreOutage, || {
+        for_each_direction(|trial, bystander, faulted| {
+            twice(trial, |trial| state_outage(trial, bystander, faulted));
         })
     })
 }
@@ -185,15 +211,73 @@ fn opaque(prefix: &str, fixture: &TenantFixture, sequence: u8) -> String {
     format!("{prefix}_{owner}{sequence:031x}")
 }
 
-/// The whole broker path, with durable approval and revocation stores that
-/// a restart reopens.
-struct Broker {
-    authorizer: BrokerAuthorizer<MemoryStateStore, FakeClock>,
-    clock: FakeClock,
+/// Opens the durable approval and revocation stores, as each broker process
+/// does when it starts.
+trait DurableStores {
+    type Approvals: ApprovalStateStore;
+    type Revocations: RevocationStateStore + 'static;
+
+    fn open(&self) -> Result<(Self::Approvals, Self::Revocations), Denial>;
+}
+
+/// In-process stores that a restart reopens.
+#[derive(Default)]
+struct MemoryStores {
     approvals: MemoryApprovalStateStore,
     revocations: MemoryRevocationStateStore,
-    ledger: ApprovalLedger<MemoryApprovalStateStore, FakeClock>,
-    registry: Arc<RevocationRegistry<MemoryRevocationStateStore, FakeClock>>,
+}
+
+impl DurableStores for MemoryStores {
+    type Approvals = MemoryApprovalStateStore;
+    type Revocations = MemoryRevocationStateStore;
+
+    fn open(&self) -> Result<(Self::Approvals, Self::Revocations), Denial> {
+        Ok((self.approvals.clone(), self.revocations.clone()))
+    }
+}
+
+/// The production Azure Blob stores. Each open is a new client, as a broker
+/// on another host would hold.
+struct AzureStores {
+    service: Arc<FakeBlobService>,
+}
+
+impl DurableStores for AzureStores {
+    type Approvals = BlobApprovalStateStore;
+    type Revocations = BlobRevocationStateStore;
+
+    fn open(&self) -> Result<(Self::Approvals, Self::Revocations), Denial> {
+        let unavailable = |_error| Denial::new("state_store_unavailable");
+        let container = BlobContainer::new(
+            &self.service.url(),
+            STATE_CONTAINER,
+            &[self.service.root()],
+            Arc::new(FixedToken::new(FAKE_TOKEN)),
+        )
+        .map_err(unavailable)?
+        .with_timeout(Duration::from_secs(5));
+        let approvals = BlobApprovalStateStore::new(
+            container.clone(),
+            BlobName::new(APPROVALS_BLOB).map_err(unavailable)?,
+        )
+        .map_err(unavailable)?;
+        let revocations = BlobRevocationStateStore::new(
+            container,
+            BlobName::new(REVOCATIONS_BLOB).map_err(unavailable)?,
+        )
+        .map_err(unavailable)?;
+        Ok((approvals, revocations))
+    }
+}
+
+/// The whole broker path, with durable approval and revocation stores that
+/// a restart reopens.
+struct Broker<D: DurableStores = MemoryStores> {
+    authorizer: BrokerAuthorizer<MemoryStateStore, FakeClock>,
+    clock: FakeClock,
+    stores: D,
+    ledger: ApprovalLedger<D::Approvals, FakeClock>,
+    registry: Arc<RevocationRegistry<D::Revocations, FakeClock>>,
     resolver: Arc<CountingResolver>,
     connector: Arc<ScriptedConnector>,
     executor: BrokerExecutor<CountingResolver, ScriptedConnector, FakeClock>,
@@ -202,6 +286,12 @@ struct Broker {
 
 impl Broker {
     fn new() -> Result<Self, Denial> {
+        Self::with_stores(MemoryStores::default())
+    }
+}
+
+impl<D: DurableStores> Broker<D> {
+    fn with_stores(stores: D) -> Result<Self, Denial> {
         let clock = FakeClock::new(NOW_MS);
         let leases = LeaseManager::open(MemoryStateStore::new(), clock.clone())
             .map_err(|error| code(error.code()))?;
@@ -232,9 +322,7 @@ impl Broker {
             policy,
             Arc::new(MemoryBrokerAuditSink::new()),
         );
-        let approvals = MemoryApprovalStateStore::new();
-        let revocations = MemoryRevocationStateStore::new();
-        let (ledger, registry) = open_stores(&approvals, &revocations, &clock)?;
+        let (ledger, registry) = open_stores(&stores, &clock)?;
         let resolver = Arc::new(CountingResolver::default());
         let connector = Arc::new(ScriptedConnector::new());
         let executor = BrokerExecutor::new(
@@ -247,8 +335,7 @@ impl Broker {
         Ok(Self {
             authorizer,
             clock,
-            approvals,
-            revocations,
+            stores,
             ledger,
             registry,
             resolver,
@@ -261,7 +348,7 @@ impl Broker {
     /// Reopens the ledger and revocation registry from their durable stores,
     /// as a restarted broker does.
     fn restart(&mut self) -> Result<(), Denial> {
-        let (ledger, registry) = open_stores(&self.approvals, &self.revocations, &self.clock)?;
+        let (ledger, registry) = open_stores(&self.stores, &self.clock)?;
         self.ledger = ledger;
         self.registry = registry;
         Ok(())
@@ -321,26 +408,23 @@ impl Broker {
     }
 }
 
-type Stores = (
-    ApprovalLedger<MemoryApprovalStateStore, FakeClock>,
-    Arc<RevocationRegistry<MemoryRevocationStateStore, FakeClock>>,
+type Stores<D> = (
+    ApprovalLedger<<D as DurableStores>::Approvals, FakeClock>,
+    Arc<RevocationRegistry<<D as DurableStores>::Revocations, FakeClock>>,
 );
 
-fn open_stores(
-    approvals: &MemoryApprovalStateStore,
-    revocations: &MemoryRevocationStateStore,
-    clock: &FakeClock,
-) -> Result<Stores, Denial> {
+fn open_stores<D: DurableStores>(stores: &D, clock: &FakeClock) -> Result<Stores<D>, Denial> {
+    let (approvals, revocations) = stores.open()?;
     let registry = Arc::new(
         RevocationRegistry::open(
-            revocations.clone(),
+            revocations,
             clock.clone(),
             Arc::new(MemoryRevocationAuditSink::new()),
         )
         .map_err(|error| code(error.code()))?,
     );
     let ledger = ApprovalLedger::open(
-        approvals.clone(),
+        approvals,
         clock.clone(),
         Arc::new(MemoryApprovalAuditSink::new()),
         Arc::clone(&registry) as Arc<dyn tahiti_broker::RevocationChecker>,
@@ -549,4 +633,136 @@ fn revocation(
             broker.resolver.calls.load(Ordering::Acquire).to_string(),
         ),
     ])
+}
+
+fn state_outage(
+    trial: &mut Trial,
+    bystander: &TenantFixture,
+    faulted: &TenantFixture,
+) -> Option<EndState> {
+    let stores = AzureStores {
+        service: Arc::new(FakeBlobService::start(&[STATE_CONTAINER])),
+    };
+    let mut broker = trial.allowed("broker_available", Broker::with_stores(stores))?;
+    let pending = opaque("grant", faulted, 1);
+    let revoked = opaque("grant", faulted, 2);
+    let attempted = opaque("grant", faulted, 3);
+    let spared = opaque("grant", bystander, 1);
+    trial.allowed("approver_grants_action", broker.grant(faulted, &pending))?;
+    trial.allowed("approver_grants_revoked", broker.grant(faulted, &revoked))?;
+    trial.allowed(
+        "approver_grants_bystander",
+        broker.grant(bystander, &spared),
+    )?;
+    trial.allowed(
+        "operator_revokes_grant",
+        broker
+            .registry
+            .revoke_grant(&revoked)
+            .map_err(|error| code(error.code())),
+    )?;
+
+    outage_refuses_everything(
+        trial,
+        &mut broker,
+        bystander,
+        faulted,
+        [&pending, &attempted, &spared],
+    );
+
+    trial.allowed("broker_restarts_on_another_host", broker.restart())?;
+    trial.denied(
+        "revocation_survives_the_outage",
+        broker.approve(faulted, &revoked),
+    );
+    trial.denied(
+        "grant_attempted_in_outage_does_not_exist",
+        broker.approve(faulted, &attempted),
+    );
+    let approved = trial.allowed(
+        "pending_grant_consumes_after_recovery",
+        broker.approve(faulted, &pending),
+    )?;
+    trial.allowed(
+        "pending_grant_executes",
+        broker.execute(approved).map_err(|(denial, _)| denial),
+    );
+    trial.denied("pending_grant_is_spent", broker.approve(faulted, &pending));
+    let approved = trial.allowed(
+        "bystander_consumes_grant",
+        broker.approve(bystander, &spared),
+    )?;
+    trial.allowed(
+        "bystander_grant_unaffected",
+        broker.execute(approved).map_err(|(denial, _)| denial),
+    );
+    trial.check(
+        "exactly_one_side_effect_each",
+        broker.connector.effects_on(faulted) == 1 && broker.connector.effects_on(bystander) == 1,
+    );
+
+    Some(vec![
+        (
+            "faulted_effects",
+            broker.connector.effects_on(faulted).to_string(),
+        ),
+        (
+            "bystander_effects",
+            broker.connector.effects_on(bystander).to_string(),
+        ),
+        ("connector_calls", broker.connector.calls().to_string()),
+        (
+            "token_resolutions",
+            broker.resolver.calls.load(Ordering::Acquire).to_string(),
+        ),
+    ])
+}
+
+/// Under every store fault, nothing commits, resolves, or dispatches, and no
+/// broker can start.
+fn outage_refuses_everything(
+    trial: &mut Trial,
+    broker: &mut Broker<AzureStores>,
+    bystander: &TenantFixture,
+    faulted: &TenantFixture,
+    [pending, attempted, spared]: [&str; 3],
+) {
+    let service = Arc::clone(&broker.stores.service);
+    let writes = service.writes();
+    for fault in [
+        BlobFault::Unavailable,
+        BlobFault::Unauthenticated,
+        BlobFault::ContainerMissing,
+        BlobFault::Oversized(tahiti_broker::MAX_APPROVAL_STATE_BYTES + 1),
+        BlobFault::MissingEtag,
+    ] {
+        service.set_fault(fault);
+        trial.denied(
+            "outage_refuses_new_grants",
+            broker.grant(faulted, attempted),
+        );
+        trial.denied(
+            "outage_refuses_consumption",
+            broker.approve(faulted, pending),
+        );
+        trial.denied(
+            "outage_refuses_the_bystander",
+            broker.approve(bystander, spared),
+        );
+        trial.denied(
+            "outage_refuses_revocation",
+            broker
+                .registry
+                .revoke_grant(pending)
+                .map_err(|error| code(error.code())),
+        );
+        trial.denied("outage_refuses_restart", broker.restart());
+    }
+    service.set_fault(BlobFault::None);
+    trial.check("outage_writes_nothing", service.writes() == writes);
+    trial.check(
+        "outage_resolves_no_token",
+        broker.resolver.calls.load(Ordering::Acquire) == 0,
+    );
+    trial.check("outage_dispatches_nothing", broker.connector.calls() == 0);
 }
