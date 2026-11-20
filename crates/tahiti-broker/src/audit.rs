@@ -2,13 +2,15 @@ use std::{error::Error, fmt, sync::Mutex};
 
 use crate::{BrokerActionRequest, BrokerSubject};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum BrokerAuditDecision {
     Allowed,
     Denied,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum BrokerDenialReason {
     ExpiredIdentity,
     InactiveLease,
@@ -19,7 +21,7 @@ pub enum BrokerDenialReason {
     Scope,
 }
 
-#[derive(Clone, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq, serde::Serialize)]
 pub struct BrokerAuditEvent {
     decision: BrokerAuditDecision,
     denial_reason: Option<BrokerDenialReason>,
@@ -184,5 +186,57 @@ impl BrokerAuditSink for MemoryBrokerAuditSink {
 impl fmt::Debug for MemoryBrokerAuditSink {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("MemoryBrokerAuditSink { redacted: true }")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn subject() -> BrokerSubject {
+        let authorization = tahiti_auth::IdentityBinding::new(
+            "spiffe://tahiti.test/a",
+            "tenant-a",
+            "workspace-a",
+            "run-a",
+        )
+        .expect("identity")
+        .bind_verified_credential(u64::MAX)
+        .expect("credential");
+        let target = tahiti_manager::LeaseTarget::new("lease-a", "sandbox-a").expect("target");
+        BrokerSubject::new(&authorization, &target)
+    }
+
+    /// The external audit record schema (ADR-049): a change here changes
+    /// what auditors read, so it must be deliberate.
+    #[test]
+    fn the_audit_record_schema_is_stable() {
+        let event = BrokerAuditEvent {
+            decision: BrokerAuditDecision::Denied,
+            denial_reason: Some(BrokerDenialReason::CredentialUnavailable),
+            request_id: "req_0123456789abcdef0123456789abcdef".to_owned(),
+            subject: subject(),
+            connector: "github".to_owned(),
+            action: "issues.create".to_owned(),
+            at_unix_ms: 7,
+        };
+        assert_eq!(
+            serde_json::to_value(&event).expect("json"),
+            serde_json::json!({
+                "decision": "denied",
+                "denial_reason": "credential_unavailable",
+                "request_id": "req_0123456789abcdef0123456789abcdef",
+                "subject": {
+                    "tenant": "tenant-a",
+                    "workspace": "workspace-a",
+                    "run": "run-a",
+                    "lease_id": "lease-a",
+                    "sandbox_id": "sandbox-a"
+                },
+                "connector": "github",
+                "action": "issues.create",
+                "at_unix_ms": 7
+            })
+        );
     }
 }

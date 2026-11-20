@@ -3,7 +3,7 @@ use std::{fmt, sync::Arc, time::Duration};
 use bytes::Bytes;
 use http::{
     HeaderMap, HeaderValue, Method, Request, StatusCode,
-    header::{AUTHORIZATION, ETAG, HOST, IF_MATCH, IF_NONE_MATCH},
+    header::{AUTHORIZATION, CONTENT_LENGTH, ETAG, HOST, IF_MATCH, IF_NONE_MATCH},
 };
 use http_body_util::Full;
 use rustls_pki_types::CertificateDer;
@@ -19,6 +19,9 @@ pub const BLOB_API_VERSION: &str = "2023-11-03";
 /// The deadline of one Blob call, token included.
 pub const BLOB_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_ETAG_BYTES: usize = 256;
+/// The largest block one append sends; Azure accepts up to 100 MiB, and
+/// audit records are far smaller.
+pub const MAX_APPEND_BLOCK_BYTES: usize = 4 << 20;
 /// The bound on a refusal's body, which is read and discarded.
 const MAX_ERROR_BYTES: usize = 16_384;
 
@@ -53,6 +56,16 @@ pub enum Precondition {
     Absent,
     /// The blob must still be at this entity tag.
     Matches(ETag),
+}
+
+/// What a conditional append did.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AppendOutcome {
+    /// The block now ends at `next`, and the blob holds `blocks` blocks.
+    Appended { next: u64, blocks: u64 },
+    /// The blob no longer ends at the given position: something else
+    /// appended, or an earlier append whose reply was lost landed.
+    PositionMismatch,
 }
 
 /// What a conditional write did.
@@ -167,6 +180,91 @@ impl BlobContainer {
             StatusCode::PRECONDITION_FAILED => Ok(PutOutcome::PreconditionFailed),
             StatusCode::CONFLICT if error_code(&parts.headers) == Some("BlobAlreadyExists") => {
                 Ok(PutOutcome::PreconditionFailed)
+            }
+            status => Err(refusal(status)),
+        }
+    }
+
+    /// Creates an empty append blob, only if no blob has the name.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Unauthenticated` when the credential is refused, and
+    /// `Unavailable` for every other failure.
+    pub async fn create_append_blob(&self, name: &BlobName) -> Result<PutOutcome, AzureError> {
+        let request = self
+            .request(Method::PUT, name)
+            .await?
+            .header("x-ms-blob-type", "AppendBlob")
+            .header(IF_NONE_MATCH, "*")
+            // Azure requires the length on every write, even an empty one.
+            .header(CONTENT_LENGTH, 0)
+            .body(Full::new(Bytes::new()))
+            .map_err(|_error| AzureError::configuration())?;
+        let (parts, _body) = self.exchange(request, MAX_ERROR_BYTES).await?;
+        match parts.status {
+            StatusCode::CREATED => Ok(PutOutcome::Written),
+            StatusCode::PRECONDITION_FAILED => Ok(PutOutcome::PreconditionFailed),
+            StatusCode::CONFLICT if error_code(&parts.headers) == Some("BlobAlreadyExists") => {
+                Ok(PutOutcome::PreconditionFailed)
+            }
+            status => Err(refusal(status)),
+        }
+    }
+
+    /// Appends `bytes` as one block, only if the blob still ends at
+    /// `position`. A block is at most [`MAX_APPEND_BLOCK_BYTES`].
+    ///
+    /// # Errors
+    ///
+    /// Returns `TooLarge` for a larger block before anything is sent,
+    /// `Malformed` when the service reports an offset other than
+    /// `position`, `Unauthenticated` when the credential is refused, and
+    /// `Unavailable` for every other failure. After `Unavailable` or
+    /// `Timeout` the block may or may not have been appended.
+    pub async fn append_block(
+        &self,
+        name: &BlobName,
+        bytes: &[u8],
+        position: u64,
+    ) -> Result<AppendOutcome, AzureError> {
+        if bytes.is_empty() || bytes.len() > MAX_APPEND_BLOCK_BYTES {
+            return Err(AzureError::of(AzureErrorKind::TooLarge));
+        }
+        let mut builder = self
+            .request(Method::PUT, name)
+            .await?
+            .header("x-ms-blob-condition-appendpos", position);
+        if let Some(uri) = builder.uri_ref() {
+            let appended = format!("{}?comp=appendblock", uri.path());
+            builder = builder.uri(appended);
+        }
+        let request = builder
+            .body(Full::new(Bytes::copy_from_slice(bytes)))
+            .map_err(|_error| AzureError::configuration())?;
+        let (parts, _body) = self.exchange(request, MAX_ERROR_BYTES).await?;
+        match parts.status {
+            StatusCode::CREATED => {
+                let number = |name: &str| {
+                    parts
+                        .headers
+                        .get(name)
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(|text| text.parse::<u64>().ok())
+                        .ok_or_else(AzureError::malformed)
+                };
+                if number("x-ms-blob-append-offset")? != position {
+                    return Err(AzureError::malformed());
+                }
+                Ok(AppendOutcome::Appended {
+                    next: position + bytes.len() as u64,
+                    blocks: number("x-ms-blob-committed-block-count")?,
+                })
+            }
+            StatusCode::PRECONDITION_FAILED
+                if error_code(&parts.headers) == Some("AppendPositionConditionNotMet") =>
+            {
+                Ok(AppendOutcome::PositionMismatch)
             }
             status => Err(refusal(status)),
         }

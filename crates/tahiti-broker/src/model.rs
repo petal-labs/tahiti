@@ -215,7 +215,7 @@ impl Serialize for BrokerActionRequest {
     }
 }
 
-#[derive(Clone, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq, serde::Serialize)]
 pub struct BrokerSubject {
     tenant: String,
     workspace: String,

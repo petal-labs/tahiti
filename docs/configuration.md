@@ -103,6 +103,26 @@ tenant. The red-team probe `RT-NET-001` fails on tenant-blind rules.
 | `ResponseProjection` | Only the named response fields reach the guest. |
 | `ApprovalStateStore`, `RevocationStateStore` | In production, `BlobApprovalStateStore` and `BlobRevocationStateStore` (see [Durable state stores](#durable-state-stores)). Snapshots up to `MAX_APPROVAL_STATE_BYTES` (1 MiB) and `MAX_REVOCATION_STATE_BYTES` (128 KiB). |
 
+## External audit
+
+Broker, approval, revocation, memory, volume, egress, and runtime decisions
+are recorded in Azure append blobs before they take effect (ADR-049).
+
+| Setting | Bounds |
+| --- | --- |
+| `BlobAuditLog::open(container, prefix)` | A `BlobContainer` as below. `prefix` is a blob name of up to 192 bytes, such as `audit/broker`. Opening creates the first segment, so a log that cannot write refuses to open. |
+| `BlobAuditSink::new(log)` | Implements every audit sink trait. One log may serve several sinks; each record names its `kind`. |
+| Records | One per append block, at most `MAX_AUDIT_RECORD_BYTES` (64 KiB), hash-chained. A segment rolls over after `MAX_SEGMENT_RECORDS` (49,000). |
+| `verify_segment(bytes)` | Checks a downloaded segment's chain and names the first line that breaks it. |
+
+The audit container must carry a time-based immutability policy with
+protected append writes allowed (`allowProtectedAppendWrites`), and a
+retention period the deployment chooses. Lock the policy once the period is
+settled. Use a container separate from the state stores': those blobs are
+replaced on every change, which an immutability policy would refuse. Grant
+the writing workload identities `Storage Blob Data Contributor` on the audit
+container only, and auditors `Storage Blob Data Reader`.
+
 ## Durable state stores
 
 The approval, revocation, and PetalFlow binding stores keep their state in

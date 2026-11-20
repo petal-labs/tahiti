@@ -36,5 +36,6 @@ pub fn catalog() -> Vec<Probe<FaultArea>> {
         broker::revocation_scenario(),
         broker::interrupted_scenario(),
         broker::state_outage_scenario(),
+        broker::audit_outage_scenario(),
     ]
 }

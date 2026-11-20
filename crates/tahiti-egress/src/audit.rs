@@ -11,7 +11,7 @@ use crate::QuotaKind;
 
 /// The authenticated owner of an egress request, taken from the manager's
 /// grant for the verified certificate. Nothing in it comes from the guest.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
 pub struct EgressSubject {
     tenant: String,
     workspace: String,
@@ -69,7 +69,8 @@ impl EgressSubject {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum EgressDecision {
     /// Policy allowed the destination; the proxy then connects to the
     /// pinned address.
@@ -110,7 +111,7 @@ pub enum EgressDecision {
 /// One request inside a tunnel, redacted: the path carries no query or
 /// fragment and is capped at [`crate::MAX_AUDIT_PATH_BYTES`]. Headers, query
 /// values, and bodies are never recorded.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
 pub struct RequestSummary {
     pub(crate) sequence: u64,
     pub(crate) method: String,
@@ -163,7 +164,8 @@ impl RequestSummary {
 }
 
 /// Why a redirect was withheld from the guest.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum RedirectDenial {
     /// `https` to `http`.
     Downgrade,
@@ -182,7 +184,8 @@ pub enum RedirectDenial {
 }
 
 /// Why traffic inside a tunnel was refused.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ProtocolDenial {
     /// The guest did not complete TLS 1.2+ with ALPN `http/1.1` (or none).
     TlsHandshake,
@@ -199,7 +202,7 @@ pub enum ProtocolDenial {
 
 /// One authorization decision. It is recorded before any upstream
 /// connection is made.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
 pub struct EgressAuditEvent {
     pub(crate) decision: EgressDecision,
     pub(crate) subject: Option<EgressSubject>,
@@ -331,5 +334,73 @@ impl EgressAuditSink for MemoryEgressAuditSink {
             .map_err(|_error| EgressAuditError)?
             .push(event.clone());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The external audit record schema (ADR-049). A request carries its
+    /// redacted path only: no query, header, or body.
+    #[test]
+    fn the_audit_record_schema_is_stable() {
+        let event = EgressAuditEvent {
+            decision: EgressDecision::RequestCompleted,
+            subject: Some(EgressSubject::new(
+                "tenant-a",
+                "workspace-a",
+                "run-a",
+                "sandbox-a",
+                "lease-a",
+            )),
+            destination: Some("api.example.test:443".to_owned()),
+            resolved: vec!["203.0.113.7".parse().expect("ip")],
+            pinned: Some("203.0.113.7:443".parse().expect("socket")),
+            redirect_denial: None,
+            protocol_denial: Some(ProtocolDenial::NestedConnect),
+            tunnel: Some(4),
+            request: Some(RequestSummary {
+                sequence: 1,
+                method: "GET".to_owned(),
+                path: "/v1/items".to_owned(),
+                status: Some(200),
+                bytes_up: 0,
+                bytes_down: 512,
+                duration_ms: 9,
+            }),
+            quota: Some(QuotaKind::Bytes),
+            at_unix_ms: 7,
+        };
+        assert_eq!(
+            serde_json::to_value(&event).expect("json"),
+            serde_json::json!({
+                "decision": "request_completed",
+                "subject": {
+                    "tenant": "tenant-a",
+                    "workspace": "workspace-a",
+                    "run": "run-a",
+                    "sandbox_id": "sandbox-a",
+                    "lease_id": "lease-a"
+                },
+                "destination": "api.example.test:443",
+                "resolved": ["203.0.113.7"],
+                "pinned": "203.0.113.7:443",
+                "redirect_denial": null,
+                "protocol_denial": "nested_connect",
+                "tunnel": 4,
+                "request": {
+                    "sequence": 1,
+                    "method": "GET",
+                    "path": "/v1/items",
+                    "status": 200,
+                    "bytes_up": 0,
+                    "bytes_down": 512,
+                    "duration_ms": 9
+                },
+                "quota": "bytes",
+                "at_unix_ms": 7
+            })
+        );
     }
 }

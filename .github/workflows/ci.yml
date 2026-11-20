@@ -69,6 +69,8 @@ jobs:
         run: ./tests/control_plane_contract.sh
       - name: Verify Azure state store contract
         run: ./tests/azure_state_contract.sh
+      - name: Verify external audit contract
+        run: ./tests/external_audit_contract.sh
 
   format:
     name: Format

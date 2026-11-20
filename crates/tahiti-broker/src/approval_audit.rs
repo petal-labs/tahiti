@@ -2,13 +2,15 @@ use std::{error::Error, fmt, sync::Mutex};
 
 use crate::BrokerSubject;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ApprovalAuditDecision {
     Consumed,
     Denied,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ApprovalDenialReason {
     Unavailable,
     Expired,
@@ -18,7 +20,7 @@ pub enum ApprovalDenialReason {
     Revoked,
 }
 
-#[derive(Clone, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq, serde::Serialize)]
 pub struct ApprovalAuditEvent {
     decision: ApprovalAuditDecision,
     denial_reason: Option<ApprovalDenialReason>,
@@ -162,5 +164,54 @@ impl ApprovalAuditSink for MemoryApprovalAuditSink {
 impl fmt::Debug for MemoryApprovalAuditSink {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("MemoryApprovalAuditSink { redacted: true }")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn subject() -> BrokerSubject {
+        let authorization = tahiti_auth::IdentityBinding::new(
+            "spiffe://tahiti.test/a",
+            "tenant-a",
+            "workspace-a",
+            "run-a",
+        )
+        .expect("identity")
+        .bind_verified_credential(u64::MAX)
+        .expect("credential");
+        let target = tahiti_manager::LeaseTarget::new("lease-a", "sandbox-a").expect("target");
+        BrokerSubject::new(&authorization, &target)
+    }
+
+    /// The external audit record schema (ADR-049).
+    #[test]
+    fn the_audit_record_schema_is_stable() {
+        let event = ApprovalAuditEvent {
+            decision: ApprovalAuditDecision::Consumed,
+            denial_reason: None,
+            grant_id: "grant_0123456789abcdef0123456789abcdef".to_owned(),
+            subject: subject(),
+            remaining_uses: Some(0),
+            at_unix_ms: 7,
+        };
+        assert_eq!(
+            serde_json::to_value(&event).expect("json"),
+            serde_json::json!({
+                "decision": "consumed",
+                "denial_reason": null,
+                "grant_id": "grant_0123456789abcdef0123456789abcdef",
+                "subject": {
+                    "tenant": "tenant-a",
+                    "workspace": "workspace-a",
+                    "run": "run-a",
+                    "lease_id": "lease-a",
+                    "sandbox_id": "sandbox-a"
+                },
+                "remaining_uses": 0,
+                "at_unix_ms": 7
+            })
+        );
     }
 }

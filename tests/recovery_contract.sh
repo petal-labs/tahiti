@@ -48,13 +48,14 @@ FAULT-LEASE-001 lease-expiry
 FAULT-REVOKE-001 revocation
 FAULT-SIDEFX-001 interrupted-side-effect
 FAULT-STATE-001 state-store-outage
+FAULT-AUDIT-002 external-audit-outage
 FAULTS
 
 if grep -Fq '"enabled": false' "${ROOT_DIR}/${REGISTRY}"; then
   fail 'a fault scenario is disabled'
 fi
-[[ "$(grep -c '"id": "FAULT-' "${ROOT_DIR}/${REGISTRY}")" -eq 10 ]] ||
-  fail 'the registry must list exactly the ten documented faults'
+[[ "$(grep -c '"id": "FAULT-' "${ROOT_DIR}/${REGISTRY}")" -eq 11 ]] ||
+  fail 'the registry must list exactly the eleven documented faults'
 
 # The operator runbook states the derived recovery point and time.
 assert_contains "${RUNBOOK}" '## Recovery point and recovery time'

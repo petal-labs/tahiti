@@ -7,7 +7,8 @@ use std::{
     },
 };
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum VolumeAuditDecision {
     ClaimAuthorized,
     AttachAuthorized,
@@ -17,7 +18,7 @@ pub enum VolumeAuditDecision {
     Denied,
 }
 
-#[derive(Clone, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq, serde::Serialize)]
 pub struct VolumeAuditEvent {
     decision: VolumeAuditDecision,
     tenant: String,
@@ -152,5 +153,34 @@ impl VolumeAuditSink for MemoryVolumeAuditSink {
 impl fmt::Debug for MemoryVolumeAuditSink {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("MemoryVolumeAuditSink { redacted: true }")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The external audit record schema (ADR-049).
+    #[test]
+    fn the_audit_record_schema_is_stable() {
+        let event = VolumeAuditEvent::new(
+            VolumeAuditDecision::AttachAuthorized,
+            "tenant-a",
+            "workspace-a",
+            "vol-a",
+            Some("compute-a"),
+            7,
+        );
+        assert_eq!(
+            serde_json::to_value(&event).expect("json"),
+            serde_json::json!({
+                "decision": "attach_authorized",
+                "tenant": "tenant-a",
+                "workspace": "workspace-a",
+                "volume_id": "vol-a",
+                "compute_id": "compute-a",
+                "at_unix_ms": 7
+            })
+        );
     }
 }

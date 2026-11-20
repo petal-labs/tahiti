@@ -7,13 +7,15 @@ use crate::MemoryRequest;
 /// The schema version of [`MemoryAuditEvent`].
 pub const MEMORY_AUDIT_VERSION: u16 = 1;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum MemoryAuditDecision {
     Allowed,
     Denied,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum MemoryDenialReason {
     ExpiredIdentity,
     InactiveLease,
@@ -26,7 +28,7 @@ pub enum MemoryDenialReason {
 /// decision takes effect. It names the trusted subject, the operation, the
 /// mapping revision that decided, and, for an allow, the namespace. It never
 /// holds a key, value, cursor, or credential.
-#[derive(Clone, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq, serde::Serialize)]
 pub struct MemoryAuditEvent {
     decision: MemoryAuditDecision,
     denial_reason: Option<MemoryDenialReason>,
@@ -241,5 +243,47 @@ impl MemoryAuditSink for InMemoryAuditSink {
 impl fmt::Debug for InMemoryAuditSink {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("InMemoryAuditSink { redacted: true }")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The external audit record schema (ADR-049). It never holds a key,
+    /// value, cursor, or credential.
+    #[test]
+    fn the_audit_record_schema_is_stable() {
+        let event = MemoryAuditEvent {
+            decision: MemoryAuditDecision::Allowed,
+            denial_reason: None,
+            request_id: "req-1".to_owned(),
+            tenant: "tenant-a".to_owned(),
+            workspace: "workspace-a".to_owned(),
+            run: "run-a".to_owned(),
+            lease_id: "lease-a".to_owned(),
+            sandbox_id: "sandbox-a".to_owned(),
+            operation: "get",
+            namespace: Some("ns-a".to_owned()),
+            mapping_revision: 3,
+            at_unix_ms: 7,
+        };
+        assert_eq!(
+            serde_json::to_value(&event).expect("json"),
+            serde_json::json!({
+                "decision": "allowed",
+                "denial_reason": null,
+                "request_id": "req-1",
+                "tenant": "tenant-a",
+                "workspace": "workspace-a",
+                "run": "run-a",
+                "lease_id": "lease-a",
+                "sandbox_id": "sandbox-a",
+                "operation": "get",
+                "namespace": "ns-a",
+                "mapping_revision": 3,
+                "at_unix_ms": 7
+            })
+        );
     }
 }
