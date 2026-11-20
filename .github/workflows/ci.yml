@@ -67,6 +67,8 @@ jobs:
         run: ./tests/release_docs_contract.sh
       - name: Verify control-plane service contract
         run: ./tests/control_plane_contract.sh
+      - name: Verify Azure state store contract
+        run: ./tests/azure_state_contract.sh
 
   format:
     name: Format

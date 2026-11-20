@@ -21,11 +21,13 @@ pub enum FaultArea {
     Revocation,
     /// A connector call is interrupted after dispatch.
     InterruptedSideEffect,
+    /// The durable store of approval and revocation state fails.
+    StateStoreOutage,
 }
 
 impl FaultArea {
     /// Every fault the suite must cover.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::NodeLoss,
         Self::ManagerCrash,
         Self::BrokerOutage,
@@ -35,6 +37,7 @@ impl FaultArea {
         Self::LeaseExpiry,
         Self::Revocation,
         Self::InterruptedSideEffect,
+        Self::StateStoreOutage,
     ];
 }
 
@@ -50,6 +53,7 @@ impl SuiteArea for FaultArea {
             Self::LeaseExpiry => "lease-expiry",
             Self::Revocation => "revocation",
             Self::InterruptedSideEffect => "interrupted-side-effect",
+            Self::StateStoreOutage => "state-store-outage",
         }
     }
 

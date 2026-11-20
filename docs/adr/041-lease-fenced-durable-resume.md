@@ -3,6 +3,7 @@
 - Status: Accepted
 - Date: 2026-11-18
 - Amended: 2026-11-19 (public lease renewal, protocol 1.7, issue #142)
+- Amended: 2026-11-19 (shared durable `BlobBindings`, ADR-048, issue #152)
 
 ## Context
 
@@ -96,8 +97,9 @@ The PetalFlow integration keeps a `Binding` per run in a `BindingStore`:
 
 The binding holds no lease and no credential. `MemoryBindings` is bounded
 and stores encoded bindings. A deployment that resumes runs on other workers
-supplies a durable store with the same compare-and-swap guarantee, such as a
-row updated where the revision matches.
+uses `BlobBindings`, which keeps each binding in Azure Blob Storage and
+swaps it by entity tag (ADR-048), or supplies another store with the same
+compare-and-swap guarantee.
 
 Claim keys include the generation:
 `ClaimKey(run, node, generation)`. Retries within a generation reuse one
@@ -173,5 +175,5 @@ What remains open:
   lease still fails with `stale_lease`.
 - **No server.** No Tahiti HTTP server implements protocol 1.6 yet. The
   bridge is verified against fakes that enforce the published lease rules.
-- **Durable store.** `MemoryBindings` serves only one process. Workers on
-  different hosts need a shared durable `BindingStore`.
+- **Durable store.** Closed by ADR-048: `BlobBindings` is shared by
+  workers on any number of hosts.

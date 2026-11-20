@@ -23,7 +23,7 @@ mod validation;
 
 pub use approval::{
     ApprovalGrant, ApprovalInput, ApprovalLedger, ApprovedBrokerAction, MAX_APPROVAL_ARGUMENTS,
-    MAX_APPROVAL_BODY_BYTES, MAX_APPROVAL_GRANTS, MAX_APPROVAL_USES,
+    MAX_APPROVAL_BODY_BYTES, MAX_APPROVAL_GRANTS, MAX_APPROVAL_STATE_BYTES, MAX_APPROVAL_USES,
 };
 pub use approval_audit::{
     ApprovalAuditDecision, ApprovalAuditError, ApprovalAuditEvent, ApprovalAuditSink,
@@ -56,7 +56,8 @@ pub use policy::{
     BrokerPolicy, BrokerPolicyError, BrokerPolicyEvaluator, BrokerRule, MAX_BROKER_RULES,
 };
 pub use revocation::{
-    MAX_REVOKED_CONNECTORS, MAX_REVOKED_GRANTS, RevocationChecker, RevocationRegistry,
+    MAX_REVOCATION_STATE_BYTES, MAX_REVOKED_CONNECTORS, MAX_REVOKED_GRANTS, RevocationChecker,
+    RevocationRegistry,
 };
 pub use revocation_audit::{
     MemoryRevocationAuditSink, RevocationAuditDecision, RevocationAuditError, RevocationAuditEvent,

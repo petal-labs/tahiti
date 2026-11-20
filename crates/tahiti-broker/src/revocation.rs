@@ -14,7 +14,7 @@ use crate::{
 
 pub const MAX_REVOKED_CONNECTORS: usize = 64;
 pub const MAX_REVOKED_GRANTS: usize = 1_024;
-const MAX_REVOCATION_STATE_BYTES: usize = 131_072;
+pub const MAX_REVOCATION_STATE_BYTES: usize = 131_072;
 const MAX_COMMIT_ATTEMPTS: usize = 8;
 const REVOCATION_STATE_VERSION: u8 = 1;
 

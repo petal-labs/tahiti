@@ -101,6 +101,27 @@ tenant. The red-team probe `RT-NET-001` fails on tenant-blind rules.
 | `OAuthTokenResolver` | Supplied by the deployment. Tokens live at most `MAX_OAUTH_TOKEN_LIFETIME_MS` (5 minutes), and stay inside broker execution (ADR-025). |
 | Revocation | Up to `MAX_REVOKED_CONNECTORS` (64) and `MAX_REVOKED_GRANTS` (1,024). Durable before audit (ADR-027). |
 | `ResponseProjection` | Only the named response fields reach the guest. |
+| `ApprovalStateStore`, `RevocationStateStore` | In production, `BlobApprovalStateStore` and `BlobRevocationStateStore` (see [Durable state stores](#durable-state-stores)). Snapshots up to `MAX_APPROVAL_STATE_BYTES` (1 MiB) and `MAX_REVOCATION_STATE_BYTES` (128 KiB). |
+
+## Durable state stores
+
+The approval, revocation, and PetalFlow binding stores keep their state in
+Azure Blob Storage and replace it only by compare-and-swap on the blob's
+entity tag (ADR-048). Every broker and worker that names the same container
+shares the state.
+
+| Setting | Bounds |
+| --- | --- |
+| `BlobContainer::new(account_url, container, roots, tokens)` | `account_url` is the account's HTTPS origin, such as `https://account.blob.core.windows.net`, with no path or query. `container` is an existing container: 3 to 63 lowercase letters, digits, and single hyphens. `roots` are the only CAs trusted, over TLS 1.3. Each call, token included, has a deadline of `BLOB_TIMEOUT` (30 s). |
+| `BlobName::new` | 1 to 256 bytes of lowercase letters, digits, `-`, `_`, `.`, and `/` between segments; no `.` or `..` segment. Give the approval and revocation stores distinct names, such as `broker/approvals.json` and `broker/revocations.json`. |
+| `WorkloadIdentityConfig::from_env` | `AZURE_TENANT_ID` and `AZURE_CLIENT_ID` (GUIDs), and `AZURE_FEDERATED_TOKEN_FILE` (an absolute path), as the AKS workload identity webhook sets them. `AZURE_AUTHORITY_HOST` defaults to `https://login.microsoftonline.com`. The token file is at most `MAX_TOKEN_BYTES` (16 KiB). |
+| `WorkloadIdentity::new(config, STORAGE_SCOPE, roots)` | Exchanges the federated token for a Blob Storage token, cached until five minutes before it expires. Token responses are at most 64 KiB; lifetimes are 1 minute to 24 hours. |
+| `BlobBindingsConfig` (Go) | `AccountURL`, `Container`, and `Tokens` as above, and a `Prefix` of up to 128 bytes, such as `petalflow/bindings`. `RootCAs` defaults to the system roots. `Timeout` defaults to `DefaultBlobTimeout` (30 s). `NewWorkloadIdentity(WorkloadIdentityFromEnv(StorageScope))` is the token source. |
+
+Grant the workload identities the `Storage Blob Data Contributor` role on
+that container only. Any party that can write the container can replace
+the state. A missing container is never read as empty state: it fails
+closed, as does every other unexpected answer.
 
 ## Memory broker
 
