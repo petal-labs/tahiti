@@ -23,8 +23,7 @@ kubectl apply -f "${manifest}"
 kubectl rollout status deployment/agent-sandbox-controller -n agent-sandbox-system --timeout=300s
 kubectl create namespace tahiti-conformance --dry-run=client -o yaml | kubectl apply -f -
 
-for runtime_class in kata-qemu gvisor; do
-  kubectl get runtimeclass "${runtime_class}" >/dev/null || fail "missing RuntimeClass ${runtime_class}; no fallback is permitted"
-done
+# Production needs Kata. gVisor is an optional development tier (ADR-005).
+kubectl get runtimeclass kata-qemu >/dev/null || fail "missing RuntimeClass kata-qemu; no fallback is permitted"
 
 printf 'installed Agent Sandbox %s for context %s\n' "${VERSION}" "${EXPECTED_CONTEXT}"
