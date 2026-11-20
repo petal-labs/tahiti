@@ -1570,6 +1570,30 @@ dependencies = [
 [[package]]
 name = "tahiti"
 version = "0.1.0"
+dependencies = [
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "k8s-openapi",
+ "rcgen",
+ "ring",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "tahiti-auth",
+ "tahiti-client",
+ "tahiti-driver",
+ "tahiti-driver-k8s",
+ "tahiti-guest-channel",
+ "tahiti-manager",
+ "tahiti-protocol",
+ "tokio",
+ "tokio-rustls",
+ "x509-parser",
+]
 
 [[package]]
 name = "tahiti-artifacts"

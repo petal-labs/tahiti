@@ -1,0 +1,133 @@
+use std::{error::Error, fmt};
+
+use http::StatusCode;
+use tahiti_protocol::{ErrorCode, ErrorEnvelope, ProtocolVersion};
+
+/// Why the service refused a request. Each kind has one HTTP status, one
+/// stable protocol code, and one fixed message: nothing from the request,
+/// the identity, or the cause ever reaches the caller.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ServiceErrorKind {
+    InvalidRequest,
+    UntrustedIdentity,
+    MessageTooLarge,
+    IncompatibleVersion,
+    MissingCredential,
+    InvalidIdentity,
+    ExpiredIdentity,
+    Forbidden,
+    StaleLease,
+    LeaseConflict,
+    UnknownOperation,
+    MethodNotAllowed,
+    GuestUnavailable,
+    Internal,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ServiceError {
+    kind: ServiceErrorKind,
+}
+
+impl ServiceError {
+    #[must_use]
+    pub const fn new(kind: ServiceErrorKind) -> Self {
+        Self { kind }
+    }
+
+    #[must_use]
+    pub const fn kind(&self) -> ServiceErrorKind {
+        self.kind
+    }
+
+    pub(crate) const fn invalid_request() -> Self {
+        Self::new(ServiceErrorKind::InvalidRequest)
+    }
+
+    pub(crate) const fn internal() -> Self {
+        Self::new(ServiceErrorKind::Internal)
+    }
+
+    pub(crate) const fn stale_lease() -> Self {
+        Self::new(ServiceErrorKind::StaleLease)
+    }
+
+    #[must_use]
+    pub const fn status(&self) -> StatusCode {
+        match self.kind {
+            ServiceErrorKind::InvalidRequest | ServiceErrorKind::UntrustedIdentity => {
+                StatusCode::BAD_REQUEST
+            }
+            ServiceErrorKind::MessageTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            ServiceErrorKind::IncompatibleVersion => StatusCode::UPGRADE_REQUIRED,
+            ServiceErrorKind::MissingCredential
+            | ServiceErrorKind::InvalidIdentity
+            | ServiceErrorKind::ExpiredIdentity => StatusCode::UNAUTHORIZED,
+            ServiceErrorKind::Forbidden => StatusCode::FORBIDDEN,
+            ServiceErrorKind::StaleLease | ServiceErrorKind::LeaseConflict => StatusCode::CONFLICT,
+            ServiceErrorKind::UnknownOperation => StatusCode::NOT_FOUND,
+            ServiceErrorKind::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
+            ServiceErrorKind::GuestUnavailable | ServiceErrorKind::Internal => {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        }
+    }
+
+    #[must_use]
+    pub const fn code(&self) -> ErrorCode {
+        match self.kind {
+            ServiceErrorKind::InvalidRequest
+            | ServiceErrorKind::UnknownOperation
+            | ServiceErrorKind::MethodNotAllowed => ErrorCode::InvalidRequest,
+            ServiceErrorKind::UntrustedIdentity => ErrorCode::UntrustedIdentity,
+            ServiceErrorKind::MessageTooLarge => ErrorCode::MessageTooLarge,
+            ServiceErrorKind::IncompatibleVersion => ErrorCode::IncompatibleVersion,
+            ServiceErrorKind::MissingCredential => ErrorCode::MissingCredential,
+            ServiceErrorKind::InvalidIdentity => ErrorCode::InvalidIdentity,
+            ServiceErrorKind::ExpiredIdentity => ErrorCode::ExpiredIdentity,
+            ServiceErrorKind::Forbidden => ErrorCode::Forbidden,
+            ServiceErrorKind::StaleLease => ErrorCode::StaleLease,
+            ServiceErrorKind::LeaseConflict => ErrorCode::LeaseConflict,
+            ServiceErrorKind::GuestUnavailable | ServiceErrorKind::Internal => ErrorCode::Internal,
+        }
+    }
+
+    #[must_use]
+    pub const fn message(&self) -> &'static str {
+        match self.kind {
+            ServiceErrorKind::InvalidRequest => "request is invalid",
+            ServiceErrorKind::UntrustedIdentity => {
+                "request contains an untrusted identity assertion"
+            }
+            ServiceErrorKind::MessageTooLarge => "request exceeds the protocol size limit",
+            ServiceErrorKind::IncompatibleVersion => "protocol version is unsupported",
+            ServiceErrorKind::MissingCredential => "workload credential is required",
+            ServiceErrorKind::InvalidIdentity => "workload identity is invalid",
+            ServiceErrorKind::ExpiredIdentity => "workload identity is expired",
+            ServiceErrorKind::Forbidden => "request is not authorized",
+            ServiceErrorKind::StaleLease => "lease is no longer active",
+            ServiceErrorKind::LeaseConflict => "sandbox already has an active lease",
+            ServiceErrorKind::UnknownOperation => "operation is not published",
+            ServiceErrorKind::MethodNotAllowed => "method is not allowed for this operation",
+            ServiceErrorKind::GuestUnavailable => "sandbox guest is unavailable",
+            ServiceErrorKind::Internal => "service is unavailable",
+        }
+    }
+
+    #[must_use]
+    pub fn envelope(&self) -> ErrorEnvelope {
+        ErrorEnvelope {
+            version: ProtocolVersion::current(),
+            code: self.code(),
+            message: self.message().to_owned(),
+        }
+    }
+}
+
+impl fmt::Display for ServiceError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.message())
+    }
+}
+
+impl Error for ServiceError {}

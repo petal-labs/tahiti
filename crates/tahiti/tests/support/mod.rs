@@ -1,0 +1,595 @@
+//! A real service over real mutual TLS, with a scriptable sandbox backend,
+//! in-memory audit, and in-process guest helpers.
+#![allow(dead_code)]
+
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use bytes::Bytes;
+use http_body_util::{BodyExt as _, Full};
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use tahiti::{
+    DeliveryError, DeliveryFuture, GuestDelivery, IdentityPolicy, MemoryControlAuditSink,
+    NoGuestHelper, PreflightFuture, SandboxBackend, Service, ServiceParts, TlsPaths,
+};
+use tahiti_auth::{AuthorizationContext, IdentityBinding};
+use tahiti_client::{Client, ClientIdentity};
+use tahiti_driver::{
+    CancellationToken, DriverError, DriverFuture, LeasedSandboxDriver, ReconcileDriver,
+    ReconcileFuture, ReconcileObservation, ReconcileTarget,
+};
+use tahiti_guest_channel::{ExecConfig, GuestBundle, GuestServer, MemoryExecAuditSink};
+use tahiti_manager::{
+    LeaseManager, LeaseTarget, MemoryLifecycleAuditSink, MemoryStateStore, SystemClock,
+};
+use tahiti_protocol::{ProtocolVersion, SandboxSpec, SandboxState, SandboxStatus};
+use tokio::{net::TcpListener, sync::watch};
+
+pub const WORKLOAD_A: &str = "spiffe://tahiti.test/workload/a";
+pub const WORKLOAD_B: &str = "spiffe://tahiti.test/workload/b";
+/// A well-formed principal that no binding names.
+pub const UNBOUND: &str = "spiffe://tahiti.test/workload/unbound";
+/// Text a test plants in requests; no response may ever echo it.
+pub const MARKER: &str = "planted-secret-marker";
+
+static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
+
+/// A private directory removed when dropped.
+pub struct TempDir {
+    pub path: PathBuf,
+}
+
+impl TempDir {
+    pub fn new(label: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "tahiti-service-{label}-{}-{}",
+            std::process::id(),
+            NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&path).expect("temp dir");
+        Self { path }
+    }
+
+    pub fn join(&self, name: &str) -> PathBuf {
+        self.path.join(name)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ignored = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// A certificate authority for the server and for workload identities.
+pub struct Pki {
+    pub root: CertificateDer<'static>,
+    root_pem: String,
+    issuer: rcgen::Issuer<'static, rcgen::KeyPair>,
+}
+
+pub struct Leaf {
+    pub chain: Vec<CertificateDer<'static>>,
+    pub key: PrivatePkcs8KeyDer<'static>,
+    pub chain_pem: String,
+    pub key_pem: String,
+}
+
+impl Leaf {
+    pub fn identity(&self) -> ClientIdentity {
+        ClientIdentity::new(
+            self.chain.clone(),
+            PrivateKeyDer::Pkcs8(self.key.clone_key()),
+        )
+    }
+}
+
+impl Pki {
+    pub fn new() -> Self {
+        let key = rcgen::KeyPair::generate().expect("key");
+        let mut params = rcgen::CertificateParams::default();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params.key_usages = vec![
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::DigitalSignature,
+        ];
+        let certificate = params.self_signed(&key).expect("authority");
+        Self {
+            root: certificate.der().clone(),
+            root_pem: certificate.pem(),
+            issuer: rcgen::Issuer::new(params, key),
+        }
+    }
+
+    pub fn server(&self) -> Leaf {
+        let params = rcgen::CertificateParams::new(vec!["localhost".to_owned()]).expect("params");
+        self.sign(&params)
+    }
+
+    /// A workload certificate naming `principals` as URI SANs.
+    pub fn workload(&self, principals: &[&str]) -> Leaf {
+        let mut params = rcgen::CertificateParams::default();
+        params.subject_alt_names = principals
+            .iter()
+            .map(|principal| {
+                rcgen::SanType::URI(rcgen::string::Ia5String::try_from(*principal).expect("uri"))
+            })
+            .collect();
+        self.sign(&params)
+    }
+
+    pub fn expired_workload(&self, principal: &str) -> Leaf {
+        let mut params = rcgen::CertificateParams::default();
+        params.subject_alt_names = vec![rcgen::SanType::URI(
+            rcgen::string::Ia5String::try_from(principal).expect("uri"),
+        )];
+        params.not_before = rcgen::date_time_ymd(2020, 1, 1);
+        params.not_after = rcgen::date_time_ymd(2021, 1, 1);
+        self.sign(&params)
+    }
+
+    fn sign(&self, params: &rcgen::CertificateParams) -> Leaf {
+        let key = rcgen::KeyPair::generate().expect("key");
+        let certificate = params.signed_by(&key, &self.issuer).expect("leaf");
+        Leaf {
+            chain: vec![certificate.der().clone()],
+            key: PrivatePkcs8KeyDer::from(key.serialize_der()),
+            chain_pem: certificate.pem(),
+            key_pem: key.serialize_pem(),
+        }
+    }
+
+    /// Writes the server's TLS material and this CA as the client CA.
+    pub fn write_server_files(&self, dir: &TempDir) -> TlsPaths {
+        let server = self.server();
+        let paths = TlsPaths {
+            certificate_chain: dir.join("server.crt"),
+            private_key: dir.join("server.key"),
+            client_ca: dir.join("client-ca.crt"),
+        };
+        std::fs::write(&paths.certificate_chain, &server.chain_pem).expect("chain");
+        std::fs::write(&paths.private_key, &server.key_pem).expect("key");
+        std::fs::write(&paths.client_ca, &self.root_pem).expect("client ca");
+        paths
+    }
+}
+
+/// A sandbox runtime whose behavior a test scripts. Created sandboxes stay
+/// until reaped.
+#[derive(Default)]
+pub struct TestBackend {
+    running: Mutex<HashMap<String, String>>,
+    creates: AtomicUsize,
+    reaps: AtomicUsize,
+    fail_creates: AtomicBool,
+    pending: AtomicBool,
+    fail_preflight: AtomicBool,
+}
+
+impl TestBackend {
+    pub fn creates(&self) -> usize {
+        self.creates.load(Ordering::SeqCst)
+    }
+
+    pub fn reaps(&self) -> usize {
+        self.reaps.load(Ordering::SeqCst)
+    }
+
+    pub fn running(&self) -> usize {
+        self.running.lock().expect("running").len()
+    }
+
+    pub fn fail_creates(&self, failing: bool) {
+        self.fail_creates.store(failing, Ordering::SeqCst);
+    }
+
+    pub fn stay_pending(&self, pending: bool) {
+        self.pending.store(pending, Ordering::SeqCst);
+    }
+
+    pub fn fail_preflight(&self) {
+        self.fail_preflight.store(true, Ordering::SeqCst);
+    }
+}
+
+impl LeasedSandboxDriver for TestBackend {
+    fn create_leased<'a>(
+        &'a self,
+        _authorization: &'a AuthorizationContext,
+        spec: &'a SandboxSpec,
+        lease_id: &'a str,
+        _cancellation: &'a CancellationToken,
+    ) -> DriverFuture<'a> {
+        Box::pin(async move {
+            self.creates.fetch_add(1, Ordering::SeqCst);
+            if self.fail_creates.load(Ordering::SeqCst) {
+                return Err(DriverError::internal());
+            }
+            self.running
+                .lock()
+                .expect("running")
+                .entry(lease_id.to_owned())
+                .or_insert_with(|| format!("uid-{lease_id}"));
+            let state = if self.pending.load(Ordering::SeqCst) {
+                SandboxState::Pending
+            } else {
+                SandboxState::Ready
+            };
+            Ok(SandboxStatus {
+                version: ProtocolVersion::current(),
+                sandbox_id: spec.sandbox_id.clone(),
+                state,
+            })
+        })
+    }
+}
+
+impl ReconcileDriver for TestBackend {
+    fn observe<'a>(
+        &'a self,
+        target: &'a ReconcileTarget,
+        _cancellation: &'a CancellationToken,
+    ) -> ReconcileFuture<'a, Option<ReconcileObservation>> {
+        Box::pin(async move {
+            let uid = self
+                .running
+                .lock()
+                .expect("running")
+                .get(target.lease_id())
+                .cloned();
+            uid.map(|uid| ReconcileObservation::new(&uid)).transpose()
+        })
+    }
+
+    fn reap<'a>(
+        &'a self,
+        target: &'a ReconcileTarget,
+        _observation: &'a ReconcileObservation,
+        _cancellation: &'a CancellationToken,
+    ) -> ReconcileFuture<'a, ()> {
+        Box::pin(async move {
+            if self
+                .running
+                .lock()
+                .expect("running")
+                .remove(target.lease_id())
+                .is_some()
+            {
+                self.reaps.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(())
+        })
+    }
+}
+
+impl SandboxBackend for TestBackend {
+    fn preflight(&self) -> PreflightFuture<'_> {
+        Box::pin(async move {
+            if self.fail_preflight.load(Ordering::SeqCst) {
+                Err(DriverError::runtime_unavailable())
+            } else {
+                Ok(())
+            }
+        })
+    }
+}
+
+/// Starts one real guest helper per lease, with its own workspace, and
+/// rotates its credentials on later deliveries. The current executable is
+/// the exec shim, so only a test binary that answers the shim flag can run
+/// commands.
+#[derive(Default)]
+pub struct InProcessGuests {
+    servers: Mutex<HashMap<String, (GuestServer, SocketAddr)>>,
+    workspaces: Mutex<Vec<TempDir>>,
+}
+
+impl GuestDelivery for InProcessGuests {
+    fn deliver<'a>(&'a self, target: &'a LeaseTarget, bundle: GuestBundle) -> DeliveryFuture<'a> {
+        Box::pin(async move {
+            if let Some((server, address)) = self
+                .servers
+                .lock()
+                .map_err(|_error| DeliveryError)?
+                .get(target.lease_id())
+            {
+                server.rotate(&bundle).map_err(|_error| DeliveryError)?;
+                return Ok(*address);
+            }
+            let workspace = TempDir::new("workspace");
+            let shim = std::env::current_exe().map_err(|_error| DeliveryError)?;
+            let config = ExecConfig::new(&workspace.path, &shim).map_err(|_error| DeliveryError)?;
+            let server = GuestServer::with_exec(&bundle, config, SystemClock)
+                .map_err(|_error| DeliveryError)?;
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .map_err(|_error| DeliveryError)?;
+            let address = listener.local_addr().map_err(|_error| DeliveryError)?;
+            let serving = server.clone();
+            tokio::spawn(async move { serving.serve(listener).await });
+            self.servers
+                .lock()
+                .map_err(|_error| DeliveryError)?
+                .insert(target.lease_id().to_owned(), (server, address));
+            self.workspaces
+                .lock()
+                .map_err(|_error| DeliveryError)?
+                .push(workspace);
+            Ok(address)
+        })
+    }
+}
+
+pub struct Options {
+    /// Lease state shared with an earlier service, as after a restart.
+    pub store: Option<MemoryStateStore>,
+    pub lease_duration_ms: u64,
+    pub reconcile_interval: Option<Duration>,
+    pub guests: Guests,
+}
+
+pub enum Guests {
+    InProcess,
+    None,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            store: None,
+            lease_duration_ms: 600_000,
+            reconcile_interval: None,
+            guests: Guests::InProcess,
+        }
+    }
+}
+
+/// A running service on a loopback port.
+pub struct TestService {
+    pub url: String,
+    pub address: SocketAddr,
+    pub pki: Pki,
+    pub service: Arc<Service<MemoryStateStore, SystemClock>>,
+    pub backend: Arc<TestBackend>,
+    pub control_audit: Arc<MemoryControlAuditSink>,
+    pub lifecycle_audit: Arc<MemoryLifecycleAuditSink>,
+    pub exec_audit: Arc<MemoryExecAuditSink>,
+    stop: watch::Sender<bool>,
+    _files: TempDir,
+}
+
+impl Drop for TestService {
+    fn drop(&mut self) {
+        self.stop.send_replace(true);
+        self.service.shut_down();
+    }
+}
+
+pub fn bindings() -> Vec<IdentityBinding> {
+    vec![
+        IdentityBinding::new(WORKLOAD_A, "tenant-a", "workspace-a", "run-a").expect("binding"),
+        IdentityBinding::new(WORKLOAD_B, "tenant-b", "workspace-b", "run-b").expect("binding"),
+    ]
+}
+
+impl TestService {
+    pub async fn start() -> Self {
+        Self::start_with(Options::default()).await
+    }
+
+    pub async fn start_with(options: Options) -> Self {
+        let pki = Pki::new();
+        let files = TempDir::new("tls");
+        let tls = tahiti::tls_config(&pki.write_server_files(&files)).expect("tls");
+        let backend = Arc::new(TestBackend::default());
+        let control_audit = Arc::new(MemoryControlAuditSink::new());
+        let lifecycle_audit = Arc::new(MemoryLifecycleAuditSink::new());
+        let exec_audit = Arc::new(MemoryExecAuditSink::new());
+        let guests: Arc<dyn GuestDelivery> = match options.guests {
+            Guests::InProcess => Arc::new(InProcessGuests::default()),
+            Guests::None => Arc::new(NoGuestHelper),
+        };
+        let service = Arc::new(
+            Service::new(ServiceParts {
+                manager: LeaseManager::open(options.store.unwrap_or_default(), SystemClock)
+                    .expect("manager"),
+                clock: SystemClock,
+                backend: Arc::clone(&backend) as Arc<dyn SandboxBackend>,
+                guests,
+                identities: IdentityPolicy::new(bindings()).expect("identities"),
+                control_audit: Arc::clone(&control_audit) as _,
+                lifecycle_audit: Arc::clone(&lifecycle_audit) as _,
+                exec_audit: Arc::clone(&exec_audit) as _,
+                lease_duration_ms: options.lease_duration_ms,
+            })
+            .expect("service"),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("address");
+        let (stop, shutdown) = watch::channel(false);
+        tokio::spawn(tahiti::serve(
+            Arc::clone(&service),
+            listener,
+            tls,
+            shutdown.clone(),
+        ));
+        if let Some(interval) = options.reconcile_interval {
+            tokio::spawn(tahiti::reconcile_continuously(
+                Arc::clone(&service),
+                interval,
+                shutdown,
+            ));
+        }
+        Self {
+            url: format!("https://localhost:{}", address.port()),
+            address,
+            pki,
+            service,
+            backend,
+            control_audit,
+            lifecycle_audit,
+            exec_audit,
+            stop,
+            _files: files,
+        }
+    }
+
+    pub fn client(&self, principal: &str) -> Client {
+        self.client_with(Some(self.pki.workload(&[principal]).identity()))
+    }
+
+    pub fn client_with(&self, identity: Option<ClientIdentity>) -> Client {
+        Client::new(&self.url, std::slice::from_ref(&self.pki.root), identity).expect("client")
+    }
+
+    /// Sends one hand-built request as workload A and returns the status,
+    /// the negotiated version header, and the body.
+    pub async fn raw(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Vec<u8>,
+    ) -> Raw {
+        let leaf = self.pki.workload(&[WORKLOAD_A]);
+        raw_request(self, &leaf, method, path, headers, body).await
+    }
+}
+
+#[derive(Debug)]
+pub struct Raw {
+    pub status: u16,
+    pub version: Option<String>,
+    pub content_type: Option<String>,
+    pub body: Bytes,
+}
+
+impl Raw {
+    /// The closed error envelope, which must not echo planted input.
+    pub fn error_code(&self) -> String {
+        let envelope: tahiti_protocol::ErrorEnvelope =
+            tahiti_protocol::decode(&self.body).expect("closed error envelope");
+        assert!(
+            !envelope.message.contains(MARKER),
+            "error echoed request input"
+        );
+        assert_eq!(self.content_type.as_deref(), Some("application/json"));
+        serde_json::to_value(envelope.code)
+            .expect("code")
+            .as_str()
+            .expect("code text")
+            .to_owned()
+    }
+}
+
+async fn raw_request(
+    service: &TestService,
+    leaf: &Leaf,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Vec<u8>,
+) -> Raw {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(service.pki.root.clone()).expect("root");
+    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .expect("tls13")
+    .with_root_certificates(roots)
+    .with_client_auth_cert(
+        leaf.chain.clone(),
+        PrivateKeyDer::Pkcs8(leaf.key.clone_key()),
+    )
+    .expect("client auth");
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let stream = tokio::net::TcpStream::connect(service.address)
+        .await
+        .expect("connect");
+    let stream = tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(
+            rustls_pki_types::ServerName::try_from("localhost").expect("name"),
+            stream,
+        )
+        .await
+        .expect("handshake");
+    let (mut sender, connection) =
+        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
+            .await
+            .expect("http handshake");
+    tokio::spawn(connection);
+    let mut builder = http::Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", "localhost");
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    let response = sender
+        .send_request(builder.body(Full::new(Bytes::from(body))).expect("request"))
+        .await
+        .expect("response");
+    let header = |name: &str| {
+        response
+            .headers()
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned)
+    };
+    let (status, version, content_type) = (
+        response.status().as_u16(),
+        header("tahiti-protocol-version"),
+        header("content-type"),
+    );
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .expect("body")
+        .to_bytes();
+    Raw {
+        status,
+        version,
+        content_type,
+        body,
+    }
+}
+
+pub fn spec(sandbox_id: &str, scopes: &[&str]) -> SandboxSpec {
+    SandboxSpec {
+        version: ProtocolVersion::current(),
+        sandbox_id: sandbox_id.to_owned(),
+        image: "registry.test/workload@sha256:1111111111111111111111111111111111111111111111111111111111111111".to_owned(),
+        scopes: scopes.iter().map(|scope| (*scope).to_owned()).collect(),
+    }
+}
+
+pub fn key(value: &str) -> tahiti_client::IdempotencyKey {
+    tahiti_client::IdempotencyKey::new(value).expect("key")
+}
+
+/// Polls `condition` every 20 ms for up to `limit`.
+pub async fn eventually(limit: Duration, mut condition: impl FnMut() -> bool) -> bool {
+    let deadline = tokio::time::Instant::now() + limit;
+    while tokio::time::Instant::now() < deadline {
+        if condition() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    condition()
+}
+
+pub fn assert_no_marker(path: &Path) {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    assert!(!text.contains(MARKER), "a file leaked planted input");
+}
