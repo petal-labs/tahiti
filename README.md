@@ -56,6 +56,8 @@ TAHITI_CHROMIUM=<absolute chromium binary> ./scripts/verify-phase6-gate.sh
 ./scripts/test-security-gates.sh dependency
 cargo test -p tahiti-protocol --test protocol_contract
 cargo test -p tahiti-client --test conformance
+cargo test -p tahiti --all-targets
+./tests/control_plane_contract.sh
 cargo test -p tahiti-auth --all-targets
 cargo test -p tahiti-driver --all-targets
 cargo test -p tahiti-manager --all-targets
@@ -109,6 +111,10 @@ recorded in
 PetalFlow sandbox lifecycle nodes, the run guard, and protocol 1.5's
 `releaseSandbox` are recorded in
 [`docs/adr/039-petalflow-lifecycle-nodes.md`](docs/adr/039-petalflow-lifecycle-nodes.md).
+The `tahiti` control-plane service, its mutual-TLS identity, closed
+configuration, audit-before-effect, guest delivery, and continuous
+reconciliation are recorded in
+[`docs/adr/047-control-plane-service.md`](docs/adr/047-control-plane-service.md).
 Protocol 1.6's lease-fenced data plane, protocol 1.7's public lease renewal,
 and the PetalFlow durable resume bridge are recorded in
 [`docs/adr/041-lease-fenced-durable-resume.md`](docs/adr/041-lease-fenced-durable-resume.md).

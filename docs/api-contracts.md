@@ -31,8 +31,9 @@ Every request carries the lease it acts under. The server derives identity
 from the authenticated workload, never from the request body (ADR-002,
 ADR-003).
 
-No deployable server implements this protocol yet (blocker B1). The clients
-are verified against fakes that enforce the published rules.
+The `tahiti` service implements this protocol (ADR-047). The Rust client is
+tested against it in `crates/tahiti/tests/service.rs`, and both clients also
+replay the golden exchanges. Deploying the service is still open (blocker B1).
 
 ## Compatibility rules
 

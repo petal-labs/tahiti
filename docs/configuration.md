@@ -1,10 +1,10 @@
 # Configuration reference
 
-Tahiti's control-plane components are libraries. An embedding service, until
-the deployable service in blocker B1 exists, builds each one from trusted
-deployment configuration. Workloads never supply that configuration. Every
-input is a closed schema with explicit bounds. Malformed, oversized, unknown,
-or uncertain configuration fails closed.
+The `tahiti` service builds its components from one trusted configuration
+document. Components that are not yet wired into the service are built by
+the embedding deployment. Workloads never supply configuration. Every input
+is a closed schema with explicit bounds. Malformed, oversized, unknown, or
+uncertain configuration fails closed.
 
 ## Defaults
 
@@ -22,6 +22,38 @@ A component that is given no configuration grants nothing:
 
 [`install.md`](install.md#secure-defaults) lists the tests that prove each
 default.
+
+## Service
+
+`tahiti --config <path>` reads one JSON document of at most 4 MiB, version 1
+(ADR-047). Every field is required, and an unknown field refuses the whole
+document.
+
+| Field | Bounds |
+| --- | --- |
+| `listen` | A socket address, such as `0.0.0.0:8443` |
+| `tls.certificate_chain`, `tls.private_key` | PEM files for the server's TLS 1.3 identity |
+| `tls.client_ca` | PEM CA that issues workload certificates. Every caller needs a certificate under it: mutual TLS is not optional. |
+| `identities` | 1 to `MAX_IDENTITIES` (10,000) bindings of `principal` (a SPIFFE ID, the workload certificate's only URI SAN) to `tenant`, `workspace`, and `run` identifiers. Principals are unique. |
+| `leases.duration_ms` | `MIN_LEASE_DURATION_MS` (1 second) to 24 hours. Every grant and renewal lasts exactly this long. Suggested: 900,000 (15 minutes). |
+| `reconcile.interval_ms` | `MIN_RECONCILE_INTERVAL_MS` (100 ms) to `MAX_RECONCILE_INTERVAL_MS` (60 s). Suggested: 5,000. |
+| `state.path` | The `FileStateStore` file |
+| `audit.control`, `audit.lifecycle`, `audit.exec`, `audit.runtime` | Four distinct append-only, owner-only JSONL files |
+| `kubernetes.namespace` | The sandbox namespace, a DNS label. The runtime is always the production Kata profile; no field selects another. |
+
+Every path is absolute, with no `.` or `..` component, and no two paths name
+the same file. At startup the service proves its TLS material, its identity
+policy, every audit file, the Kata `RuntimeClass` and namespace isolation,
+and its lease state, in that order. It refuses to start on the first
+failure.
+
+| Limit | Value |
+| --- | --- |
+| Concurrent connections | `MAX_CONNECTIONS` (256); one request per connection |
+| Handshake, request head, whole request | `HANDSHAKE_TIMEOUT` (10 s), `HEADER_TIMEOUT` (10 s), `REQUEST_TIMEOUT` (120 s) |
+| Request bodies | 65,536 bytes of JSON; 16 MiB for a file write |
+| Running commands | `MAX_ACTIVE_EXECS` (64); a further exec is refused |
+| Reaps per reconciliation pass | `MAX_REAPS_PER_PASS` (32) |
 
 ## Runtime profiles
 

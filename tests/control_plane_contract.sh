@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+readonly ROOT_DIR
+readonly SRC=crates/tahiti/src
+
+fail() {
+  printf 'control-plane contract failed: %s\n' "$1" >&2
+  exit 1
+}
+
+assert_contains() {
+  grep -Fq -- "$2" "${ROOT_DIR}/$1" || fail "$1 does not contain $2"
+}
+
+for file in "${SRC}/main.rs" "${SRC}/config.rs" "${SRC}/identity.rs" "${SRC}/http.rs" \
+  "${SRC}/service.rs" "${SRC}/startup.rs" crates/tahiti/tests/service.rs \
+  crates/tahiti/tests/startup.rs crates/tahiti/tests/guest_data_plane.rs \
+  docs/adr/047-control-plane-service.md; do
+  [[ -f "${ROOT_DIR}/${file}" ]] || fail "missing ${file}"
+done
+
+# Every caller authenticates with a client certificate over TLS 1.3 only.
+assert_contains "${SRC}/server.rs" 'with_client_cert_verifier'
+assert_contains "${SRC}/server.rs" 'rustls::version::TLS13'
+if grep -Eq 'allow_unauthenticated|with_no_client_auth|danger' "${ROOT_DIR}/${SRC}/server.rs"; then
+  fail 'the listener can accept a caller without a verified certificate'
+fi
+# Identity comes from the certificate's SPIFFE URI, never from a header.
+assert_contains "${SRC}/identity.rs" 'spiffe://'
+assert_contains "${SRC}/http.rs" 'UntrustedIdentity'
+if grep -Eq 'AuthMiddleware|RequestMetadata' "${ROOT_DIR}/${SRC}"/*.rs; then
+  fail 'the service accepts bearer or header identity'
+fi
+# The configuration is closed, and no field selects a weaker runtime.
+sections="$(grep -c '^struct [A-Za-z]*Document ' "${ROOT_DIR}/${SRC}/config.rs")"
+closed="$(grep -B1 '^struct [A-Za-z]*Document ' "${ROOT_DIR}/${SRC}/config.rs" | grep -c 'deny_unknown_fields')"
+[[ "${sections}" -gt 0 && "${sections}" -eq "${closed}" ]] ||
+  fail 'a configuration section accepts unknown fields'
+if grep -Eiq 'gvisor|runsc|runc|local_development' "${ROOT_DIR}/${SRC}/config.rs" "${ROOT_DIR}/${SRC}/main.rs"; then
+  fail 'the service configuration can select a non-Kata runtime'
+fi
+# Every operation is audited before effect; startup proves the runtime.
+[[ "$(grep -c 'self.record(' "${ROOT_DIR}/${SRC}/service.rs")" -ge 9 ]] ||
+  fail 'an operation is not audited before effect'
+assert_contains "${SRC}/startup.rs" '.preflight()'
+assert_contains crates/tahiti-driver-k8s/src/driver.rs 'pub async fn preflight'
+# Kubernetes has no guest helper yet (B3): the data plane must refuse there.
+assert_contains "${SRC}/main.rs" 'NoGuestHelper'
+assert_contains docs/release-blockers.md '[#79]'
+
+# The required negative tests exist.
+for test in only_a_trusted_bound_workload_certificate_reaches_the_service \
+  a_workload_can_neither_see_nor_use_another_tenants_lease \
+  malformed_requests_are_refused_with_stable_redacted_envelopes \
+  an_audit_outage_refuses_every_operation_before_any_effect \
+  an_expired_lease_is_stale_and_reconciliation_reaps_its_sandbox; do
+  assert_contains crates/tahiti/tests/service.rs "fn ${test}"
+done
+assert_contains crates/tahiti/tests/startup.rs 'fn the_service_starts_only_once_every_security_dependency_is_proven'
+
+assert_contains docs/recovery.md 'reconcile.interval_ms'
+assert_contains docs/configuration.md '## Service'
+assert_contains docs/release-checklist.md 'adr/047-control-plane-service.md'
+assert_contains .github/workflows/ci.yml 'cargo test -p tahiti --all-targets'
+assert_contains README.md './tests/control_plane_contract.sh'
+
+printf 'control-plane contract passed\n'

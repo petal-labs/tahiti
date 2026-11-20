@@ -93,9 +93,19 @@ RTO ≤ remaining lease time + reconcile interval × attempts + driver delete ti
 
 | Term | Bound |
 | --- | --- |
-| Remaining lease time | At most the lease duration the worker requested. That is capped at `MAX_LEASE_DURATION_MS` (24 hours). Shorter leases with regular renewal shorten recovery. |
-| Reconcile interval | Deployment configuration: how often the operator runs `reconcile_once`. |
-| Attempts | One pass reaps a sandbox when the cluster API is healthy. Failed passes retry, up to `MAX_RECONCILE_ATTEMPTS` (3). |
+| Remaining lease time | At most the service's `leases.duration_ms`, which every grant and renewal uses (1 second to 24 hours, `MAX_LEASE_DURATION_MS`). Clients cannot ask for longer. Shorter leases with regular renewal shorten recovery. |
+| Reconcile interval | The service's `reconcile.interval_ms` (100 ms to 60 s). The `tahiti` service runs a pass continuously at this interval: it marks expired leases, then reaps up to `MAX_REAPS_PER_PASS` (32) ended sandboxes. A pass that fails stops and is retried at the next tick. |
+| Attempts | One pass reaps a sandbox when the cluster API is healthy. Failed passes retry, up to `MAX_RECONCILE_ATTEMPTS` (3). More than 32 ended sandboxes take one interval per 32. |
+
+With the defaults in [`configuration.md`](configuration.md) (15-minute
+leases, a 5-second interval), a sandbox whose worker is lost is reaped within
+about 15 minutes and 15 seconds, plus the driver's delete time. A released
+sandbox is reaped within one interval.
+
+A service restart keeps lease state (RPO 0), but not the guest credential
+authority, which lives only in memory (ADR-012). After a restart, a ready
+sandbox's exec and file operations refuse with `internal` until its next
+renewal delivers fresh guest credentials.
 
 The sandbox ID can be leased again as soon as the reaping pass commits.
 Outages of the key manager, storage, audit store, or connector need no
