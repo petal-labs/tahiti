@@ -1,13 +1,13 @@
 use std::sync::{Mutex, atomic::AtomicBool};
 
 use tahiti_auth::AuthorizationContext;
-use tahiti_protocol::{Lease, ProtocolVersion, SandboxState, SandboxStatus};
+use tahiti_protocol::{Lease, ProtocolVersion, SandboxState, SandboxStatus, validate_identifier};
 
 use crate::{
     AuditEvent, Clock, IdempotentAcquireRequest, LeaseAudit, LeaseRequest, LeaseTarget,
     ManagerError, StateStore,
     audit::StoredAudit,
-    input::validate_duration,
+    input::{validate_duration, validate_idempotency_key},
     state::{
         CleanupProgress, IDEMPOTENCY_RETENTION_MS, IdempotencyOutcome, IdempotencyRecord,
         LeaseState, MAX_IDEMPOTENCY_RECORDS, Owner, PauseState, PersistedState, Record,
@@ -147,8 +147,109 @@ impl<S: StateStore, C: Clock> LeaseManager<S, C> {
         let record = record_mut(&mut next, target)?;
         record.expires_at_unix_ms = expires;
         record.audit = audit(AuditEvent::Renewed, now);
+        let owner = record.owner.clone();
+        extend_claim(&mut next, &owner, target.lease_id(), expires);
         self.commit(&mut state, next)?;
         Ok(lease(target.lease_id(), target.sandbox_id(), expires))
+    }
+
+    /// Releases the claim that `idempotency_key` made on `sandbox_id`.
+    ///
+    /// Release is idempotent: a claim that is already released, has expired,
+    /// never existed, belongs to another owner, or named another sandbox
+    /// reports `Stopped` and changes nothing. Only the lease that the key
+    /// acquired is released, never a later claim on the same sandbox.
+    ///
+    /// # Errors
+    ///
+    /// Rejects malformed input, expired authorization, and persistence failures.
+    pub fn release_claim(
+        &self,
+        authorization: &AuthorizationContext,
+        idempotency_key: &str,
+        sandbox_id: &str,
+    ) -> Result<SandboxStatus, ManagerError> {
+        validate_idempotency_key(idempotency_key)?;
+        validate_identifier(sandbox_id).map_err(|_error| ManagerError::invalid_request())?;
+        let now = self.clock.now_unix_ms()?;
+        validate_authorization(authorization, now)?;
+        let owner = Owner::from(authorization);
+        let mut state = self.lock_state()?;
+        let claimed = state
+            .idempotency
+            .get(&idempotency_scope(&owner, idempotency_key))
+            .filter(|record| record.retain_until_unix_ms > now && record.owner == owner)
+            .and_then(|record| record.outcome.lease.as_ref())
+            .filter(|lease| lease.sandbox_id == sandbox_id);
+        let releasable = claimed.is_some_and(|lease| {
+            state.records.get(sandbox_id).is_some_and(|record| {
+                record.lease_id == lease.lease_id
+                    && record.owner == owner
+                    && record.lease_state == LeaseState::Active
+                    && record.expires_at_unix_ms > now
+            })
+        });
+        if releasable {
+            let mut next = state.clone();
+            let record = next
+                .records
+                .get_mut(sandbox_id)
+                .ok_or_else(ManagerError::internal)?;
+            record.lease_state = LeaseState::Released;
+            record.audit = audit(AuditEvent::Released, now);
+            self.commit(&mut state, next)?;
+        }
+        Ok(status(sandbox_id, SandboxState::Stopped))
+    }
+
+    /// Returns the caller's active lease named only by its ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns `NotFound` for an unknown lease or another owner's, so the two
+    /// look the same, and `StaleLease` for the caller's own lease once it is
+    /// released, expired, or superseded.
+    pub fn lease_by_id(
+        &self,
+        authorization: &AuthorizationContext,
+        lease_id: &str,
+    ) -> Result<Lease, ManagerError> {
+        validate_identifier(lease_id).map_err(|_error| ManagerError::invalid_request())?;
+        let now = self.clock.now_unix_ms()?;
+        let owner = Owner::from(authorization);
+        let state = self.lock_state()?;
+        if let Some(record) = state
+            .records
+            .values()
+            .find(|record| record.lease_id == lease_id)
+        {
+            if record.owner != owner {
+                return Err(ManagerError::not_found());
+            }
+            if record.lease_state != LeaseState::Active || record.expires_at_unix_ms <= now {
+                return Err(ManagerError::stale_lease());
+            }
+            return Ok(lease(
+                &record.lease_id,
+                &record.sandbox_id,
+                record.expires_at_unix_ms,
+            ));
+        }
+        // A later claim replaced the sandbox record; the key that acquired
+        // this lease still remembers it.
+        let superseded = state.idempotency.values().any(|record| {
+            record.owner == owner
+                && record
+                    .outcome
+                    .lease
+                    .as_ref()
+                    .is_some_and(|lease| lease.lease_id == lease_id)
+        });
+        if superseded {
+            Err(ManagerError::stale_lease())
+        } else {
+            Err(ManagerError::not_found())
+        }
     }
 
     /// Releases an active owner-bound lease.
@@ -323,10 +424,34 @@ fn replay(
     owner: &Owner,
     fingerprint: &RequestFingerprint,
 ) -> Result<Lease, ManagerError> {
-    if &record.owner != owner || &record.fingerprint != fingerprint {
+    // The server chooses a fresh lease ID for every call, so a replay is the
+    // same request when its spec and duration match.
+    if &record.owner != owner
+        || record.fingerprint.spec != fingerprint.spec
+        || record.fingerprint.duration_ms != fingerprint.duration_ms
+    {
         return Err(ManagerError::conflict());
     }
     outcome_result(&record.outcome)
+}
+
+/// Keeps a renewed claim's key valid for the whole lease: a replay returns
+/// the renewed expiry, and release by key still finds the lease.
+fn extend_claim(state: &mut PersistedState, owner: &Owner, lease_id: &str, expires: u64) {
+    for record in state.idempotency.values_mut() {
+        if &record.owner != owner {
+            continue;
+        }
+        if let Some(lease) = record
+            .outcome
+            .lease
+            .as_mut()
+            .filter(|lease| lease.lease_id == lease_id)
+        {
+            lease.expires_at_unix_ms = expires;
+            record.retain_until_unix_ms = record.retain_until_unix_ms.max(expires);
+        }
+    }
 }
 
 fn prune_idempotency(state: &mut PersistedState, now: u64) {
