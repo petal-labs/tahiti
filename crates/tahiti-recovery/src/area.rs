@@ -32,11 +32,13 @@ pub enum FaultArea {
     ArtifactStoreOutage,
     /// The Key Vault signing for the GitHub App, or GitHub, fails.
     GitHubOutage,
+    /// Cortex, or the authenticating proxy in front of it, fails.
+    CortexOutage,
 }
 
 impl FaultArea {
     /// Every fault the suite must cover.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::NodeLoss,
         Self::ManagerCrash,
         Self::BrokerOutage,
@@ -51,6 +53,7 @@ impl FaultArea {
         Self::KeyVaultOutage,
         Self::ArtifactStoreOutage,
         Self::GitHubOutage,
+        Self::CortexOutage,
     ];
 }
 
@@ -71,6 +74,7 @@ impl SuiteArea for FaultArea {
             Self::KeyVaultOutage => "key-vault-outage",
             Self::ArtifactStoreOutage => "artifact-store-outage",
             Self::GitHubOutage => "github-outage",
+            Self::CortexOutage => "cortex-outage",
         }
     }
 

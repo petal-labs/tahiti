@@ -10,6 +10,7 @@ mod area;
 mod artifacts;
 mod audit;
 mod broker;
+mod cortex;
 mod github;
 mod lease;
 mod node;
@@ -42,5 +43,6 @@ pub fn catalog() -> Vec<Probe<FaultArea>> {
         workspace::key_vault_outage_scenario(),
         artifacts::scenario(),
         github::scenario(),
+        cortex::scenario(),
     ]
 }
