@@ -65,6 +65,8 @@ jobs:
         run: ./tests/capacity_contract.sh
       - name: Verify release documentation contract
         run: ./tests/release_docs_contract.sh
+      - name: Verify control-plane service contract
+        run: ./tests/control_plane_contract.sh
 
   format:
     name: Format
@@ -200,6 +202,8 @@ jobs:
         run: cargo test -p tahiti-protocol --test protocol_contract
       - name: Run Rust client conformance
         run: cargo test -p tahiti-client --test conformance
+      - name: Run the control-plane service against the Rust client
+        run: cargo test -p tahiti --all-targets
       - name: Download locked Go modules
         working-directory: protocol/go
         run: |

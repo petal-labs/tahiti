@@ -1,0 +1,139 @@
+# ADR-047: Control-plane service
+
+- Status: Accepted
+- Date: 2026-11-19
+
+## Context
+
+Every control-plane component was a library: the lease manager, the
+Kubernetes driver, the guest credential issuer, and the guest channel. No
+binary served sandbox protocol 1.7, so the clients were verified only
+against fakes (release blocker B1, issue #142). A service that wires those
+components together decides several things the libraries leave open: how a
+connection becomes an authorization, which configuration it trusts, what it
+audits, how the data plane reaches a guest, and when it reconciles.
+
+## Decision
+
+### One binary, one closed configuration
+
+- `tahiti --config <path>` is the service. Its configuration is one closed
+  JSON document of at most 4 MiB (`ServiceConfig`).
+- Every security setting is required and has no default:
+  - the TLS chain, key, and client CA;
+  - the identity bindings;
+  - the lease duration;
+  - the reconcile interval;
+  - the state file;
+  - four audit files;
+  - the sandbox namespace.
+- An unknown field, a relative or traversing path, two streams sharing one
+  file, or an out-of-bounds value refuses the document.
+- There is no runtime field. The service always uses the driver's
+  production Kata profile, and no configuration can select gVisor.
+
+### Identity is the client certificate
+
+- The listener speaks only TLS 1.3, and requires a client certificate
+  issued under the configured client CA.
+- The principal is the leaf certificate's only URI SAN, which must be a
+  SPIFFE ID. A certificate with no URI, two URIs, or another scheme is
+  `invalid_identity`.
+- A trusted binding maps the principal to its tenant, workspace, and run
+  (ADR-003). The certificate's `notAfter` is the credential expiry the
+  lease manager checks. An unbound principal is `invalid_identity`.
+- Headers never carry identity. A request with `Authorization`, `Cookie`,
+  `Forwarded`, a forwarded client certificate, or a header naming a tenant,
+  workspace, run, principal, identity, subject, or SPIFFE ID is refused
+  with 400 `untrusted_identity`, even when it matches.
+
+### Fixed checks and redacted refusals
+
+- Checks run in a fixed order, and each refuses before anything later runs:
+  1. identity headers;
+  2. the route;
+  3. the negotiated version;
+  4. the certificate identity;
+  5. the closed request schema;
+  6. the operation.
+- Every refusal is the protocol's error envelope, with one status, code,
+  and fixed message per kind. Nothing from the request, the identity, or
+  the cause reaches the caller.
+- A foreign lease is `stale_lease` on renewal and the data plane, and
+  `forbidden` on `getLease`. In both cases it looks the same as an unknown
+  lease.
+- Bodies are bounded before they are read: 64 KiB for JSON, and 16 MiB for
+  a file write. Each connection carries one request, with a 10-second
+  handshake, a 10-second header, and a 120-second request deadline. The
+  service serves at most 256 connections at once.
+
+### Audit before effect
+
+- Every authenticated request records one control audit event before it has
+  any effect: the operation, tenant, workspace, run, and the sandbox and
+  lease it names. It records no path, argv, content, or credential.
+- If the event cannot be recorded, the request is refused with `internal`
+  and nothing happens. Lifecycle, exec, and runtime decisions keep their own
+  append-only streams (ADR-005, ADR-013, ADR-046).
+
+### Lease IDs and creation
+
+- The service chooses each lease ID: `lease_` and 128 random bits. The
+  Idempotency-Key decides a replay (ADR-041).
+- A claim is created once. A replay of a pending claim asks the driver
+  again, which is idempotent, so a claim becomes ready on replay. A replay
+  of an ended claim reports `stopped` and creates nothing.
+- A runtime failure marks the sandbox `failed`, and the caller gets
+  `internal`. A failed sandbox never becomes ready.
+
+### The data plane reaches only a delivered guest
+
+- When a sandbox is ready, the service issues a lease-bound guest bundle
+  (ADR-012) and hands it to the runtime's `GuestDelivery`, which returns the
+  guest helper's address. Exec and file operations use only that endpoint,
+  over the guest channel's mutual TLS.
+- Renewal delivers fresh credentials to a ready sandbox. This also restores
+  the endpoint after a restart, because the guest authority lives only in
+  memory.
+- On Kubernetes, no guest helper runs in the sandbox yet (B3, #79). The
+  service uses `NoGuestHelper`: every delivery fails, and exec and file
+  operations refuse with `internal`. They never reach anything else.
+- Exec is unary (ADR-009): the service accepts the command, runs it in the
+  background, and keeps no output. A running command stops when its lease
+  ends or the service shuts down. At most 64 run at once, and a further exec
+  is refused rather than queued.
+
+### Continuous reconciliation
+
+- Every `reconcile.interval_ms`, one pass marks expired leases, then reaps up
+  to 32 ended sandboxes. Each is UID-bound and audited before deletion
+  (ADR-046).
+- A failed pass stops and is retried at the next tick. Its RTO terms are in
+  `docs/recovery.md`.
+
+### Fail-closed startup
+
+- Before it listens, the service proves these, in order:
+  1. the TLS material;
+  2. the identity policy;
+  3. that every audit file opens for owner-only appending;
+  4. the driver's preflight: the `kata-qemu` `RuntimeClass` is backed by its
+     handler, and the namespace's isolation policy denies all traffic, with
+     the runtime decision audited;
+  5. the lease state.
+- Any failure exits with a fixed message, and nothing is served.
+
+## Consequences
+
+- The Rust client now passes its operations against the real service, over
+  real mutual TLS. Unauthenticated, cross-tenant, stale-lease, malformed,
+  and dependency-failure cases are tested against it.
+- Lease state is still owned by one process (R1, #146). Two replicas would
+  each accept leases.
+- On Kubernetes, the data plane stays refused until #79 delivers the guest
+  helper.
+- The egress proxy is not wired into the service: its guest forwarder
+  depends on the same delivery (B3).
+- Still open for B1: the deployment manifests, RBAC, the installation in
+  `docs/install.md`, the default-install check, and the Go client against
+  the deployed service.

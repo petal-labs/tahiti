@@ -64,6 +64,7 @@ plan. Their enforced parts live in the repository ADRs listed here.
 | [ADR-044](adr/044-image-supply-chain-admission.md) | Image supply-chain admission and evidence | Supply-chain admission ([#51](https://github.com/petal-labs/tahiti/issues/51)); `tests/supply_chain_contract.sh`; `Supply-chain evidence` job | B2, B4 |
 | [ADR-045](adr/045-cross-tenant-red-team.md) | Automated cross-tenant red-team suite | Cross-tenant red team ([#53](https://github.com/petal-labs/tahiti/issues/53)); `Run cross-tenant red-team suite` step | None |
 | [ADR-046](adr/046-failure-and-disaster-recovery.md) | Failure and disaster-recovery fault suite | Failure and recovery ([#54](https://github.com/petal-labs/tahiti/issues/54)); `Run failure and recovery suite` step | None |
+| [ADR-047](adr/047-control-plane-service.md) | Control-plane service | Control-plane service ([#142](https://github.com/petal-labs/tahiti/issues/142)); `cargo test -p tahiti`; `tests/control_plane_contract.sh` | B1, B3, R1 |
 
 ## Release gates
 

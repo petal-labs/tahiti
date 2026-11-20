@@ -1123,3 +1123,58 @@ async fn a_sandbox_found_on_another_runtime_is_never_reported_or_reused() {
         );
     }
 }
+
+#[tokio::test]
+async fn preflight_proves_the_runtime_and_isolation_before_a_service_starts() {
+    let verified = rig(kata(), RuntimeProfile::Production);
+    verified
+        .driver
+        .preflight()
+        .await
+        .expect("verified Kata and deny-all isolation");
+    let events = verified.audit.events().expect("audit");
+    assert_eq!(events.len(), 1, "the preflight decision is audited");
+    assert_eq!(events[0].decision(), RuntimeAuditDecision::Admitted);
+    assert_eq!(
+        verified.sandboxes.create_attempts(),
+        0,
+        "preflight creates no sandbox"
+    );
+
+    for runtimes in [
+        FakeRuntimeClasses::with(&[("kata-qemu", "runc")]),
+        FakeRuntimeClasses::with(&[("gvisor", "runsc")]),
+        FakeRuntimeClasses::unreachable(),
+    ] {
+        let error = rig(runtimes, RuntimeProfile::Production)
+            .driver
+            .preflight()
+            .await
+            .expect_err("no verified Kata runtime, no service");
+        assert_eq!(error.code(), DriverErrorCode::RuntimeUnavailable);
+    }
+
+    let failing = Arc::new(InMemoryRuntimeAuditSink::new());
+    failing.fail();
+    let unaudited = KubernetesSandboxDriver::with_runtime(
+        Arc::new(FakeApi::default()),
+        Arc::new(FakeApi::default()),
+        kata(),
+        failing,
+        RuntimeProfile::Production,
+    );
+    unaudited
+        .preflight()
+        .await
+        .expect_err("an audit outage refuses to start");
+
+    let policies = Arc::new(FakeApi::default());
+    let mut weakened = render_isolation_policy();
+    weakened["spec"]["egress"] = json!([{}]);
+    policies.insert(ISOLATION_POLICY, weakened);
+    let driver = KubernetesSandboxDriver::with_apis(Arc::new(FakeApi::default()), policies);
+    driver
+        .preflight()
+        .await
+        .expect_err("a weakened isolation policy refuses to start");
+}

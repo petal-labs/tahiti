@@ -71,7 +71,7 @@ probes above.
 | Risk | Why it remains | Tracking |
 | --- | --- | --- |
 | Kernel or hypervisor escape from a Kata guest | VM isolation reduces this risk but cannot eliminate it. The node runs only sandboxes, and holds no credentials. | Accepted architecture (ADR-005); revisit at #57 |
-| No deployable service yet | The components are verified as libraries. Real wiring, configuration loading, and RBAC are unproven. | B1, [#142](https://github.com/petal-labs/tahiti/issues/142) |
+| Service not yet deployed | The `tahiti` service wires the components and is tested in-process over mutual TLS (ADR-047). Its deployment, RBAC, and live validation are unproven. | B1, [#142](https://github.com/petal-labs/tahiti/issues/142) |
 | Production adapters are unimplemented | Storage, key management, connectors, transport, telemetry, and audit durability are deployment-supplied. | B2, [#143](https://github.com/petal-labs/tahiti/issues/143) |
 | The guest helper is not live in Kata | In-guest confinement is proven outside Kata only. | B3, [#79](https://github.com/petal-labs/tahiti/issues/79) |
 | Single manager, no rollback protection | A restored older state snapshot is accepted. | R1, [#146](https://github.com/petal-labs/tahiti/issues/146) |

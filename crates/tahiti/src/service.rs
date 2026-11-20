@@ -1,0 +1,709 @@
+//! The protocol operations, independent of HTTP.
+//!
+//! Every operation takes an authorization derived from the caller's verified
+//! certificate, records its control audit event before any effect, and
+//! checks the lease on every protected action. Uncertain state fails closed.
+
+use std::{
+    collections::HashMap,
+    fmt,
+    future::Future,
+    net::SocketAddr,
+    pin::Pin,
+    sync::{Arc, Mutex},
+};
+
+use ring::rand::{SecureRandom as _, SystemRandom};
+use tahiti_auth::AuthorizationContext;
+use tahiti_driver::{
+    CancellationToken, DriverError, LeasedSandboxDriver, ReconcileDriver, ReconcileFuture,
+    ReconcileObservation, ReconcileTarget,
+};
+use tahiti_guest_channel::{
+    EXEC_SCOPE, ExecAuditSink, ExecSession, FileSession, GuestChannelClient, GuestChannelError,
+    GuestChannelErrorCode, GuestCredentialIssuer, ManagerCredential,
+};
+use tahiti_manager::{
+    AuditSinkError, Clock, IdempotentAcquireRequest, LeaseManager, LeaseTarget,
+    LifecycleAuditEvent, LifecycleAuditSink, ManagerError, ManagerErrorCode, ReconcileStatus,
+    StateStore,
+};
+use tahiti_protocol::{
+    DirectoryCreateRequest, DirectoryCreateResult, ExecRequest, FileListRequest, FileListing,
+    FileReadRequest, FileReadResult, FileWriteRequest, FileWriteResult, Lease, LeaseRenewRequest,
+    ProtocolVersion, SandboxClaim, SandboxSpec, SandboxState, SandboxStatus,
+};
+use tokio::sync::{Semaphore, watch};
+
+use crate::{
+    ServiceError, ServiceErrorKind,
+    audit::{ControlAuditEvent, ControlAuditSink, ControlOperation},
+    guest::GuestDelivery,
+    identity::IdentityPolicy,
+};
+
+/// The most commands running at once across every sandbox. A further exec
+/// is refused rather than queued.
+pub const MAX_ACTIVE_EXECS: usize = 64;
+/// The most ended leases one reconciliation pass reaps.
+pub const MAX_REAPS_PER_PASS: usize = 32;
+
+pub type PreflightFuture<'a> = Pin<Box<dyn Future<Output = Result<(), DriverError>> + Send + 'a>>;
+
+/// The sandbox runtime the service drives: lease-bound creation, UID-bound
+/// reaping, and a startup proof that the runtime is the one configured.
+pub trait SandboxBackend: LeasedSandboxDriver + ReconcileDriver {
+    /// Proves the runtime and its isolation before any request is served.
+    fn preflight(&self) -> PreflightFuture<'_>;
+}
+
+impl SandboxBackend for tahiti_driver_k8s::KubernetesSandboxDriver {
+    fn preflight(&self) -> PreflightFuture<'_> {
+        Box::pin(Self::preflight(self))
+    }
+}
+
+/// Everything a [`Service`] is built from.
+pub struct ServiceParts<S, C> {
+    pub manager: LeaseManager<S, C>,
+    pub clock: C,
+    pub backend: Arc<dyn SandboxBackend>,
+    pub guests: Arc<dyn GuestDelivery>,
+    pub identities: IdentityPolicy,
+    pub control_audit: Arc<dyn ControlAuditSink>,
+    pub lifecycle_audit: Arc<dyn LifecycleAuditSink>,
+    pub exec_audit: Arc<dyn ExecAuditSink>,
+    /// How long every granted or renewed lease lasts.
+    pub lease_duration_ms: u64,
+}
+
+#[derive(Clone)]
+struct Endpoint {
+    authorization: AuthorizationContext,
+    target: LeaseTarget,
+    address: SocketAddr,
+    credential: Arc<ManagerCredential>,
+}
+
+pub struct Service<S, C> {
+    manager: LeaseManager<S, C>,
+    clock: C,
+    backend: Arc<dyn SandboxBackend>,
+    guests: Arc<dyn GuestDelivery>,
+    identities: IdentityPolicy,
+    control_audit: Arc<dyn ControlAuditSink>,
+    lifecycle_audit: Arc<dyn LifecycleAuditSink>,
+    exec_audit: Arc<dyn ExecAuditSink>,
+    lease_duration_ms: u64,
+    issuer: GuestCredentialIssuer<C>,
+    guest_client: GuestChannelClient<C>,
+    /// Delivered guest endpoints, by lease ID. The guest authority lives only
+    /// in this process, so a restart forgets them and the next renewal
+    /// delivers fresh credentials.
+    endpoints: Mutex<HashMap<String, Endpoint>>,
+    execs: Arc<Semaphore>,
+    shutdown: watch::Sender<bool>,
+    random: SystemRandom,
+}
+
+impl<S, C> fmt::Debug for Service<S, C> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("Service { redacted: true }")
+    }
+}
+
+impl<S: StateStore + 'static, C: Clock + Clone + 'static> Service<S, C> {
+    /// # Errors
+    ///
+    /// Returns an internal error when the guest credential authority cannot
+    /// be created.
+    pub fn new(parts: ServiceParts<S, C>) -> Result<Self, ServiceError> {
+        let issuer = GuestCredentialIssuer::new(parts.clock.clone())
+            .map_err(|_error| ServiceError::internal())?;
+        Ok(Self {
+            guest_client: GuestChannelClient::new(parts.clock.clone()),
+            manager: parts.manager,
+            clock: parts.clock,
+            backend: parts.backend,
+            guests: parts.guests,
+            identities: parts.identities,
+            control_audit: parts.control_audit,
+            lifecycle_audit: parts.lifecycle_audit,
+            exec_audit: parts.exec_audit,
+            lease_duration_ms: parts.lease_duration_ms,
+            issuer,
+            endpoints: Mutex::new(HashMap::new()),
+            execs: Arc::new(Semaphore::new(MAX_ACTIVE_EXECS)),
+            shutdown: watch::channel(false).0,
+            random: SystemRandom::new(),
+        })
+    }
+
+    #[must_use]
+    pub const fn identities(&self) -> &IdentityPolicy {
+        &self.identities
+    }
+
+    /// The trusted clock every lease and identity decision uses.
+    ///
+    /// # Errors
+    ///
+    /// Returns an internal error when trusted time is unavailable.
+    pub fn now_unix_ms(&self) -> Result<u64, ServiceError> {
+        self.clock
+            .now_unix_ms()
+            .map_err(|_error| ServiceError::internal())
+    }
+
+    /// Stops every running exec; their guests kill the process trees.
+    pub fn shut_down(&self) {
+        self.shutdown.send_replace(true);
+    }
+
+    /// `createSandbox`: claims `spec.sandbox_id` under `key`, creates the
+    /// sandbox once, and delivers its guest credentials when it is ready. A
+    /// replay returns the same lease; a replay of a claim that has ended
+    /// reports `stopped` and creates nothing.
+    ///
+    /// # Errors
+    ///
+    /// `LeaseConflict` when another claim holds the sandbox or the key named
+    /// another request, and `Internal` when audit, state, or the runtime
+    /// fails. A runtime failure marks the sandbox `failed`.
+    pub async fn create_sandbox(
+        &self,
+        authorization: &AuthorizationContext,
+        key: &str,
+        spec: SandboxSpec,
+    ) -> Result<SandboxClaim, ServiceError> {
+        let lease_id = self.new_lease_id()?;
+        let request =
+            IdempotentAcquireRequest::new(key, &lease_id, spec.clone(), self.lease_duration_ms)
+                .map_err(|_error| ServiceError::invalid_request())?;
+        self.record(
+            ControlOperation::CreateSandbox,
+            authorization,
+            Some(&spec.sandbox_id),
+            None,
+        )?;
+        let lease = self
+            .manager
+            .acquire_idempotent(authorization, &request)
+            .map_err(|error| acquire_error(&error))?;
+        let target = LeaseTarget::new(&lease.lease_id, &lease.sandbox_id)
+            .map_err(|_error| ServiceError::internal())?;
+        let state = match self.manager.status(authorization, &target) {
+            Ok(status) => status.state,
+            Err(error) if is_ended(&error) => SandboxState::Stopped,
+            Err(_error) => return Err(ServiceError::internal()),
+        };
+        let state = match state {
+            SandboxState::Pending => self.provision(authorization, &spec, &target).await?,
+            other => other,
+        };
+        Ok(SandboxClaim {
+            version: ProtocolVersion::current(),
+            sandbox_id: lease.sandbox_id,
+            state,
+            lease_id: lease.lease_id,
+            expires_at_unix_ms: lease.expires_at_unix_ms,
+        })
+    }
+
+    async fn provision(
+        &self,
+        authorization: &AuthorizationContext,
+        spec: &SandboxSpec,
+        target: &LeaseTarget,
+    ) -> Result<SandboxState, ServiceError> {
+        let cancellation = CancellationToken::new();
+        let created = self
+            .backend
+            .create_leased(authorization, spec, target.lease_id(), &cancellation)
+            .await;
+        let Ok(status) = created else {
+            let _failed = self
+                .manager
+                .transition(authorization, target, SandboxState::Failed);
+            return Err(ServiceError::internal());
+        };
+        if !matches!(status.state, SandboxState::Pending | SandboxState::Ready) {
+            let _failed = self
+                .manager
+                .transition(authorization, target, SandboxState::Failed);
+            return Ok(SandboxState::Failed);
+        }
+        self.manager
+            .transition(authorization, target, status.state)
+            .map_err(|error| lease_error(&error))?;
+        if status.state == SandboxState::Ready {
+            self.deliver(authorization, target).await;
+        }
+        Ok(status.state)
+    }
+
+    /// Issues guest credentials for the lease and hands them to the runtime.
+    /// A failed delivery leaves the lease without a guest endpoint, so its
+    /// exec and file operations refuse.
+    async fn deliver(&self, authorization: &AuthorizationContext, target: &LeaseTarget) {
+        let Ok(issued) = self.issuer.issue(&self.manager, authorization, target) else {
+            return;
+        };
+        let (bundle, credential) = issued.into_parts();
+        if let Ok(address) = self.guests.deliver(target, bundle).await
+            && let Ok(mut endpoints) = self.endpoints.lock()
+        {
+            endpoints.insert(
+                target.lease_id().to_owned(),
+                Endpoint {
+                    authorization: authorization.clone(),
+                    target: target.clone(),
+                    address,
+                    credential: Arc::new(credential),
+                },
+            );
+        }
+    }
+
+    /// `releaseSandbox`: releases the claim `key` made on `sandbox_id`.
+    /// Release is idempotent and always reports `stopped`; reconciliation
+    /// reaps the sandbox.
+    ///
+    /// # Errors
+    ///
+    /// `ExpiredIdentity` for an expired credential and `Internal` when audit
+    /// or state fails.
+    pub fn release_sandbox(
+        &self,
+        authorization: &AuthorizationContext,
+        key: &str,
+        sandbox_id: &str,
+    ) -> Result<SandboxStatus, ServiceError> {
+        self.record(
+            ControlOperation::ReleaseSandbox,
+            authorization,
+            Some(sandbox_id),
+            None,
+        )?;
+        self.manager
+            .release_claim(authorization, key, sandbox_id)
+            .map_err(|error| match error.code() {
+                ManagerErrorCode::InvalidRequest => ServiceError::invalid_request(),
+                ManagerErrorCode::ExpiredAuthorization => {
+                    ServiceError::new(ServiceErrorKind::ExpiredIdentity)
+                }
+                _ => ServiceError::internal(),
+            })
+    }
+
+    /// `getLease`: the caller's active lease.
+    ///
+    /// # Errors
+    ///
+    /// `Forbidden` for an unknown lease or another workload's, which look the
+    /// same, and `StaleLease` for the caller's own ended lease.
+    pub fn get_lease(
+        &self,
+        authorization: &AuthorizationContext,
+        lease_id: &str,
+    ) -> Result<Lease, ServiceError> {
+        self.record(
+            ControlOperation::GetLease,
+            authorization,
+            None,
+            Some(lease_id),
+        )?;
+        self.manager
+            .lease_by_id(authorization, lease_id)
+            .map_err(|error| match error.code() {
+                ManagerErrorCode::NotFound => ServiceError::new(ServiceErrorKind::Forbidden),
+                ManagerErrorCode::StaleLease => ServiceError::stale_lease(),
+                ManagerErrorCode::InvalidRequest => ServiceError::invalid_request(),
+                _ => ServiceError::internal(),
+            })
+    }
+
+    /// `renewLease`: extends the caller's active lease by the configured
+    /// duration and delivers fresh guest credentials to a ready sandbox.
+    ///
+    /// # Errors
+    ///
+    /// `StaleLease` for a released, expired, superseded, or foreign lease.
+    pub async fn renew_lease(
+        &self,
+        authorization: &AuthorizationContext,
+        lease_id: &str,
+        request: &LeaseRenewRequest,
+    ) -> Result<Lease, ServiceError> {
+        let target = LeaseTarget::new(lease_id, &request.sandbox_id)
+            .map_err(|_error| ServiceError::invalid_request())?;
+        self.record(
+            ControlOperation::RenewLease,
+            authorization,
+            Some(&request.sandbox_id),
+            Some(lease_id),
+        )?;
+        let lease = self
+            .manager
+            .renew(authorization, &target, self.lease_duration_ms)
+            .map_err(|error| lease_error(&error))?;
+        // Rotate the guest's credentials, or deliver fresh ones after a
+        // restart forgot the endpoint.
+        let ready = self
+            .manager
+            .status(authorization, &target)
+            .is_ok_and(|status| status.state == SandboxState::Ready);
+        if ready {
+            self.deliver(authorization, &target).await;
+        }
+        Ok(lease)
+    }
+
+    /// `execSandbox`: starts the command in the lease's guest and returns
+    /// once it is accepted. The command runs until it exits, times out, or
+    /// the lease ends; its output is not returned (ADR-009).
+    ///
+    /// # Errors
+    ///
+    /// `StaleLease` for a lease that cannot act, `Forbidden` without the
+    /// exec scope, `GuestUnavailable` without a delivered guest, and
+    /// `Internal` when audit fails or [`MAX_ACTIVE_EXECS`] are running.
+    pub fn exec(
+        self: &Arc<Self>,
+        authorization: &AuthorizationContext,
+        lease_id: &str,
+        request: ExecRequest,
+    ) -> Result<(), ServiceError> {
+        self.record(
+            ControlOperation::ExecSandbox,
+            authorization,
+            Some(&request.sandbox_id),
+            Some(lease_id),
+        )?;
+        let endpoint = self.endpoint(authorization, lease_id, &request.sandbox_id)?;
+        if !request.scopes.iter().any(|scope| scope == EXEC_SCOPE) {
+            return Err(ServiceError::new(ServiceErrorKind::Forbidden));
+        }
+        let permit = Arc::clone(&self.execs)
+            .try_acquire_owned()
+            .map_err(|_error| ServiceError::internal())?;
+        let service = Arc::clone(self);
+        let mut shutdown = self.shutdown.subscribe();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let session = ExecSession {
+                manager: &service.manager,
+                authorization: &endpoint.authorization,
+                target: &endpoint.target,
+                credential: &endpoint.credential,
+                address: endpoint.address,
+                audit: service.exec_audit.as_ref(),
+            };
+            let cancel = async move {
+                let _stopped = shutdown.wait_for(|stopped| *stopped).await;
+            };
+            // The exec audit records how the command ended.
+            let _termination = service
+                .guest_client
+                .exec(&session, &request, cancel, |_stream, _chunk| {})
+                .await;
+        });
+        Ok(())
+    }
+
+    /// `readFile`.
+    ///
+    /// # Errors
+    ///
+    /// The lease and guest errors of [`Service::exec`], and
+    /// `InvalidRequest` when the guest refuses the path.
+    pub async fn read_file(
+        &self,
+        authorization: &AuthorizationContext,
+        lease_id: &str,
+        request: &FileReadRequest,
+    ) -> Result<FileReadResult, ServiceError> {
+        self.record(
+            ControlOperation::ReadFile,
+            authorization,
+            Some(&request.sandbox_id),
+            Some(lease_id),
+        )?;
+        let endpoint = self.endpoint(authorization, lease_id, &request.sandbox_id)?;
+        self.guest_client
+            .read_file(&self.session(&endpoint), request)
+            .await
+            .map_err(|error| guest_error(&error))
+    }
+
+    /// `listFiles`.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Service::read_file`].
+    pub async fn list_files(
+        &self,
+        authorization: &AuthorizationContext,
+        lease_id: &str,
+        request: &FileListRequest,
+    ) -> Result<FileListing, ServiceError> {
+        self.record(
+            ControlOperation::ListFiles,
+            authorization,
+            Some(&request.sandbox_id),
+            Some(lease_id),
+        )?;
+        let endpoint = self.endpoint(authorization, lease_id, &request.sandbox_id)?;
+        self.guest_client
+            .list_files(&self.session(&endpoint), request)
+            .await
+            .map_err(|error| guest_error(&error))
+    }
+
+    /// `writeFile`.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Service::read_file`].
+    pub async fn write_file(
+        &self,
+        authorization: &AuthorizationContext,
+        lease_id: &str,
+        request: &FileWriteRequest,
+        content: &[u8],
+    ) -> Result<FileWriteResult, ServiceError> {
+        self.record(
+            ControlOperation::WriteFile,
+            authorization,
+            Some(&request.sandbox_id),
+            Some(lease_id),
+        )?;
+        let endpoint = self.endpoint(authorization, lease_id, &request.sandbox_id)?;
+        self.guest_client
+            .write_file(&self.session(&endpoint), request, content)
+            .await
+            .map_err(|error| guest_error(&error))
+    }
+
+    /// `createDirectory`.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Service::read_file`].
+    pub async fn create_directory(
+        &self,
+        authorization: &AuthorizationContext,
+        lease_id: &str,
+        request: &DirectoryCreateRequest,
+    ) -> Result<DirectoryCreateResult, ServiceError> {
+        self.record(
+            ControlOperation::CreateDirectory,
+            authorization,
+            Some(&request.sandbox_id),
+            Some(lease_id),
+        )?;
+        let endpoint = self.endpoint(authorization, lease_id, &request.sandbox_id)?;
+        self.guest_client
+            .create_directory(&self.session(&endpoint), request)
+            .await
+            .map_err(|error| guest_error(&error))
+    }
+
+    /// One reconciliation pass: marks expired leases, then reaps up to
+    /// [`MAX_REAPS_PER_PASS`] ended sandboxes, each UID-bound and audited
+    /// before deletion. Returns how many were reaped or found already gone.
+    ///
+    /// # Errors
+    ///
+    /// Returns an internal error when state, audit, or the runtime fails, or
+    /// a sandbox has exhausted its cleanup retries. The pass stops there; the
+    /// next pass retries.
+    pub async fn reconcile(&self) -> Result<usize, ServiceError> {
+        self.manager
+            .expire()
+            .map_err(|_error| ServiceError::internal())?;
+        let cancellation = CancellationToken::new();
+        let backend = Backend(self.backend.as_ref());
+        let audit = Lifecycle(self.lifecycle_audit.as_ref());
+        let mut reaped = 0;
+        let mut outcome = Ok(());
+        for _pass in 0..MAX_REAPS_PER_PASS {
+            match self
+                .manager
+                .reconcile_once(&backend, &audit, &cancellation)
+                .await
+            {
+                Ok(report) if report.status() == ReconcileStatus::NoWork => break,
+                Ok(_report) => reaped += 1,
+                Err(_error) => {
+                    outcome = Err(ServiceError::internal());
+                    break;
+                }
+            }
+        }
+        self.forget_ended_endpoints();
+        outcome.map(|()| reaped)
+    }
+
+    fn forget_ended_endpoints(&self) {
+        if let Ok(mut endpoints) = self.endpoints.lock() {
+            endpoints.retain(|_lease, endpoint| {
+                self.manager
+                    .active_lease(&endpoint.authorization, &endpoint.target)
+                    .is_ok()
+            });
+        }
+    }
+
+    fn endpoint_for(&self, lease_id: &str) -> Option<Endpoint> {
+        self.endpoints
+            .lock()
+            .ok()
+            .and_then(|endpoints| endpoints.get(lease_id).cloned())
+    }
+
+    /// The guest endpoint of the caller's active lease on `sandbox_id`.
+    fn endpoint(
+        &self,
+        authorization: &AuthorizationContext,
+        lease_id: &str,
+        sandbox_id: &str,
+    ) -> Result<Endpoint, ServiceError> {
+        let target = LeaseTarget::new(lease_id, sandbox_id)
+            .map_err(|_error| ServiceError::invalid_request())?;
+        self.manager
+            .active_lease(authorization, &target)
+            .map_err(|error| lease_error(&error))?;
+        self.endpoint_for(lease_id)
+            .filter(|endpoint| endpoint.target == target)
+            .ok_or(ServiceError::new(ServiceErrorKind::GuestUnavailable))
+    }
+
+    fn session<'a>(&'a self, endpoint: &'a Endpoint) -> FileSession<'a, S, C> {
+        FileSession {
+            manager: &self.manager,
+            authorization: &endpoint.authorization,
+            target: &endpoint.target,
+            credential: &endpoint.credential,
+            address: endpoint.address,
+        }
+    }
+
+    fn record(
+        &self,
+        operation: ControlOperation,
+        authorization: &AuthorizationContext,
+        sandbox_id: Option<&str>,
+        lease_id: Option<&str>,
+    ) -> Result<(), ServiceError> {
+        let event = ControlAuditEvent::new(
+            operation,
+            authorization,
+            sandbox_id,
+            lease_id,
+            self.now_unix_ms()?,
+        );
+        self.control_audit
+            .record(&event)
+            .map_err(|_error| ServiceError::internal())
+    }
+
+    /// A fresh, unguessable lease ID: `lease_` and 32 hexadecimal digits.
+    fn new_lease_id(&self) -> Result<String, ServiceError> {
+        use std::fmt::Write as _;
+        let mut bytes = [0_u8; 16];
+        self.random
+            .fill(&mut bytes)
+            .map_err(|_error| ServiceError::internal())?;
+        Ok(bytes.iter().fold(String::from("lease_"), |mut text, byte| {
+            let _written = write!(text, "{byte:02x}");
+            text
+        }))
+    }
+}
+
+const fn is_ended(error: &ManagerError) -> bool {
+    matches!(
+        error.code(),
+        ManagerErrorCode::StaleLease | ManagerErrorCode::NotFound
+    )
+}
+
+fn acquire_error(error: &ManagerError) -> ServiceError {
+    match error.code() {
+        ManagerErrorCode::Conflict => ServiceError::new(ServiceErrorKind::LeaseConflict),
+        ManagerErrorCode::InvalidRequest => ServiceError::invalid_request(),
+        ManagerErrorCode::ExpiredAuthorization => {
+            ServiceError::new(ServiceErrorKind::ExpiredIdentity)
+        }
+        _ => ServiceError::internal(),
+    }
+}
+
+/// A lease that cannot act, including another workload's, is `stale_lease`.
+fn lease_error(error: &ManagerError) -> ServiceError {
+    match error.code() {
+        ManagerErrorCode::NotFound | ManagerErrorCode::StaleLease => ServiceError::stale_lease(),
+        ManagerErrorCode::InvalidRequest => ServiceError::invalid_request(),
+        ManagerErrorCode::ExpiredAuthorization => {
+            ServiceError::new(ServiceErrorKind::ExpiredIdentity)
+        }
+        _ => ServiceError::internal(),
+    }
+}
+
+fn guest_error(error: &GuestChannelError) -> ServiceError {
+    match error.code() {
+        GuestChannelErrorCode::Forbidden => ServiceError::new(ServiceErrorKind::Forbidden),
+        GuestChannelErrorCode::InvalidRequest
+        | GuestChannelErrorCode::ChecksumMismatch
+        | GuestChannelErrorCode::Rejected
+        | GuestChannelErrorCode::NotFound
+        | GuestChannelErrorCode::NotADirectory
+        | GuestChannelErrorCode::IsADirectory
+        | GuestChannelErrorCode::UnsupportedFileType
+        | GuestChannelErrorCode::AlreadyExists
+        | GuestChannelErrorCode::QuotaExceeded => ServiceError::invalid_request(),
+        GuestChannelErrorCode::Audit | GuestChannelErrorCode::Internal => ServiceError::internal(),
+        GuestChannelErrorCode::Expired
+        | GuestChannelErrorCode::Unauthenticated
+        | GuestChannelErrorCode::Unavailable
+        | GuestChannelErrorCode::InvalidResponse
+        | GuestChannelErrorCode::InvalidBundle
+        | GuestChannelErrorCode::InvalidConfiguration
+        | GuestChannelErrorCode::Privileged => {
+            ServiceError::new(ServiceErrorKind::GuestUnavailable)
+        }
+    }
+}
+
+/// Lends the backend to the manager's reconciliation, which takes a sized
+/// driver.
+struct Backend<'a>(&'a dyn SandboxBackend);
+
+impl ReconcileDriver for Backend<'_> {
+    fn observe<'a>(
+        &'a self,
+        target: &'a ReconcileTarget,
+        cancellation: &'a CancellationToken,
+    ) -> ReconcileFuture<'a, Option<ReconcileObservation>> {
+        self.0.observe(target, cancellation)
+    }
+
+    fn reap<'a>(
+        &'a self,
+        target: &'a ReconcileTarget,
+        observation: &'a ReconcileObservation,
+        cancellation: &'a CancellationToken,
+    ) -> ReconcileFuture<'a, ()> {
+        self.0.reap(target, observation, cancellation)
+    }
+}
+
+struct Lifecycle<'a>(&'a dyn LifecycleAuditSink);
+
+impl LifecycleAuditSink for Lifecycle<'_> {
+    fn record(&self, event: &LifecycleAuditEvent) -> Result<(), AuditSinkError> {
+        self.0.record(event)
+    }
+}
