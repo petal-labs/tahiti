@@ -78,6 +78,8 @@ cargo run --quiet -p tahiti-recovery --bin recovery -- security/recovery.json
 cargo test -p tahiti-driver-k8s-spike --all-targets
 ./scripts/qualify-kata-profile.sh <exact-kube-context> <namespace> <probe image@sha256:...> <evidence.json>  # live Kata cluster only
 ./tests/capacity_contract.sh
+./tests/release_docs_contract.sh
+./scripts/verify-default-install.sh <exact-kube-context> <namespace> <production|development>  # live cluster only
 cargo test -p tahiti-bench --all-targets
 ./scripts/benchmark-capacity.sh <exact-kube-context> <namespace> <workload image@sha256:...> <browser image@sha256:...> <azure region> <azure vm size> <evidence.json>  # live cluster only
 (cd protocol/go && go generate ./... && go test ./...)
@@ -142,6 +144,17 @@ The automated cross-tenant red-team suite, its probes, and its injected-
 vulnerability proof are documented in
 [`docs/security/red-team.md`](docs/security/red-team.md) and
 [`docs/adr/045-cross-tenant-red-team.md`](docs/adr/045-cross-tenant-red-team.md).
+Installing and validating a cluster from scratch is in
+[`docs/install.md`](docs/install.md). Supported versions, every configuration
+surface and its bounds, versioned API contracts, operator runbooks, the
+release checklist, open release blockers, and the threat model are in
+[`docs/compatibility.md`](docs/compatibility.md),
+[`docs/configuration.md`](docs/configuration.md),
+[`docs/api-contracts.md`](docs/api-contracts.md),
+[`docs/operations.md`](docs/operations.md),
+[`docs/release-checklist.md`](docs/release-checklist.md),
+[`docs/release-blockers.md`](docs/release-blockers.md), and
+[`docs/security/threat-model.md`](docs/security/threat-model.md).
 Capacity and performance results for both runtime profiles, their mapping to
 ADR-005, and operational thresholds are in
 [`docs/capacity-performance.md`](docs/capacity-performance.md).

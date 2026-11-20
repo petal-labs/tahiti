@@ -1,0 +1,118 @@
+# Operations runbook
+
+This runbook covers routine change and incidents on a cluster built with
+[`install.md`](install.md). For each injected fault,
+[`recovery.md`](recovery.md) gives the documented end state, the recovery
+point (RPO), and the recovery time (RTO). The same principle applies
+throughout: when identity, policy, network, credential, or audit state is
+uncertain, Tahiti denies. Recovery restores that state; it never bypasses
+the check.
+
+## Upgrades
+
+Change one component at a time, through a reviewed change to its pin:
+
+| Component | Pin | Change |
+| --- | --- | --- |
+| containerd, Kubernetes, CNI | `deploy/cluster/prepare-node.sh`, `deploy/cluster/kubeadm.yaml` | Versions |
+| Pod network, Metrics Server, Kata | `deploy/cluster/install-addons.sh` | Manifest and chart SHA-256s, image digests |
+| Agent Sandbox | `scripts/install-agent-sandbox.sh`, `runtime/components.json` | Manifest SHA-256, controller digest |
+| Node baseline | `deploy/node/` | The ruleset and its verifier |
+
+Then roll it out one sandbox node at a time:
+
+1. **Take the node out of service:**
+
+   ```sh
+   kubectl label node <sandbox-node> tahiti.dev/network-baseline-
+   kubectl cordon <sandbox-node>
+   ```
+
+   Removing the label stops new sandboxes from being scheduled there.
+   Running sandboxes finish, or their leases expire and reconciliation reaps
+   them (`FAULT-NODE-001`).
+2. **Drain the node** once it runs no sandbox:
+
+   ```sh
+   kubectl drain <sandbox-node> --ignore-daemonsets
+   ```
+
+3. **Apply the reviewed change:** re-run the pinned script, or apply the
+   reviewed upgrade for the component.
+4. **Re-attest the node:** reload and verify the baseline, then return it to
+   service:
+
+   ```sh
+   kubectl uncordon <sandbox-node>
+   kubectl label node <sandbox-node> tahiti.dev/network-baseline=v1
+   ```
+
+5. **Re-run the verification set** in [`install.md`](install.md#verify-the-installation):
+   - `scripts/verify-default-install.sh`;
+   - `scripts/qualify-kata-profile.sh`;
+   - the threat, red-team, and recovery suites.
+
+   A Kata or Kubernetes change also needs a new capacity run
+   (`scripts/benchmark-capacity.sh`) when pod overhead or requests change. The
+   node's capacity is `floor((allocatable CPU − system requests) ÷ (100m + Kata overhead))`
+   ([`capacity-performance.md`](capacity-performance.md)).
+
+Tahiti libraries follow the protocol's compatibility rules
+([`api-contracts.md`](api-contracts.md)): a minor version is additive, and a
+major version needs a coordinated client and server change.
+
+## Rollback
+
+Roll back by redeploying the previous reviewed pin, using the same
+node-by-node procedure:
+
+- **Packages:** reinstall the previous pinned versions on the cordoned node.
+- **Kata:** `helm rollback kata-deploy <revision> -n kata-system`, or
+  re-run the previous `install-addons.sh`, then re-run qualification.
+- **Agent Sandbox:** re-apply the previous pinned manifest through the
+  previous `install-agent-sandbox.sh`.
+
+Some state must never roll back, because rolling it back re-grants something
+that was withdrawn:
+
+- **Trust policy and namespace bindings:** their revisions only increase.
+  Load a new document at a higher revision instead.
+- **Revocations:** restoring an older revocation store would un-revoke a
+  connector or grant. Revocations are only ever added.
+- **Approval grants:** an older approval store could let a consumed grant be
+  replayed.
+
+Manager state is a closed, versioned schema. An older binary refuses state
+it cannot read, so it fails closed instead of misreading it. Downgrading
+across a state schema change therefore needs a reviewed migration.
+
+## Backup and restore
+
+| State | Where | Back up | Restore |
+| --- | --- | --- | --- |
+| Lease and lifecycle state | `FileStateStore` file, at most 1 MiB, owner-only | A snapshot after each change window, plus continuous copies of the lifecycle audit | Restore the newest snapshot only, then run reconciliation before serving. Leases that expired are reaped, and a released ID stays reserved until it is reaped. |
+| Lifecycle, broker, memory, and other audit | External append-only sinks | The audit store's own retention | Never edit it. A gap in audit is an incident. |
+| Approval grants | Durable `ApprovalStateStore` | With the deployment's database | Never restore an older copy. If it is lost, revoke every outstanding grant and have approvers re-issue. |
+| Revocations | Durable `RevocationStateStore` | With the deployment's database | Never restore an older copy. If it is lost, revoke every connector, then re-enable each one deliberately. |
+| Trust policy, namespace bindings, egress rules, broker policy | Reviewed configuration documents | In version control | Re-apply at a higher revision |
+| Workspace volumes | Encrypted backend, with keys in the key manager | Backend snapshots. Keys stay in the key manager and are never exported. | A restored volume attaches only for its own workspace and key (ADR-028), and only after its old compute is reaped (ADR-029) |
+| Browser profiles | Encrypted per-workspace volume with a separate key | As for workspace volumes | As for workspace volumes. Cookies are never copied into the workspace. |
+
+Snapshots are secret-free by design (ADR-030), and a restore re-authorizes
+instead of reusing old credentials. [`recovery.md`](recovery.md) gives the
+RPO for each kind of state.
+
+## Incident response
+
+Each action below is fail-closed. First, contain the incident without
+destroying evidence. Then restore from trusted pins.
+
+| Signal | Contain | Then |
+| --- | --- | --- |
+| Suspected guest escape or host breakout | Remove the node's baseline label and cordon it. Revoke every connector used by tenants on that node (`RevocationRegistry::revoke_connector`). Keep the node for forensics; do not delete it. | Rebuild the node from scratch with `install.md`, re-attest it, and re-run qualification. Rotate any credential the node could reach. |
+| Leaked or misused credential | Revoke the connector or grant. Revocation is durable, and blocks the next action before token resolution (ADR-027). | Rotate the credential with the provider. Review the broker audit for actions taken under it. |
+| Baseline check timer fails, or unexpected egress | Remove the node's baseline label. The driver stops scheduling there. | Reload and verify the baseline. Review egress rules for unscoped entries (`RT-NET-001`). |
+| RuntimeClass handler changed or missing | Nothing more: the driver already refuses every create, and audits the refusal (`RT-RUNTIME-001`). | Restore the class with `install-addons.sh`. Investigate who changed cluster-scoped objects. |
+| Audit store outage | Nothing more: protected actions and cleanup already deny (`FAULT-AUDIT-001`). | Restore the store. Reconciliation resumes within its retry budget. |
+| Cross-tenant exposure suspected | Release the affected leases. Detach and quarantine the affected volumes. Keep the audit. | Re-run the red-team suite. Treat any finding as a release blocker. |
+| Cleanup exhausted (`retries_exhausted`) | The sandbox ID stays reserved. | Follow [`recovery.md`](recovery.md#when-cleanup-is-exhausted). |

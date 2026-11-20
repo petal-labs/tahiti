@@ -1,0 +1,92 @@
+# Release checklist
+
+This checklist ties each accepted decision and each gate to its evidence. A
+1.0 candidate needs all of the following:
+
+- every row below verified;
+- every gate green;
+- Phase 8 complete;
+- no critical or high exploitable finding;
+- every blocker in [`release-blockers.md`](release-blockers.md) closed, or
+  explicitly accepted, with an owner, at the Phase 8 gate (#57).
+
+A passing suite is evidence, not a security guarantee. The release also
+needs explicit security sign-off.
+
+## Accepted decisions
+
+Every architecture decision in `docs/adr/` is accepted. The decisions on
+workspace isolation, the Agent Sandbox substrate, state, network and
+credentials, and the browser direction were also approved in the project
+plan. Their enforced parts live in the repository ADRs listed here.
+
+| Decision | Summary | Verified by | Open gaps |
+| --- | --- | --- | --- |
+| [ADR-001](adr/001-bootstrap-conventions.md) | Rust workspace bootstrap conventions | Phase 0 gate ([#7](https://github.com/petal-labs/tahiti/issues/7)); `Bootstrap contract and negative gates`, `Format`, `Clippy`, `Unsafe code policy`, `Dependency policy` jobs | None |
+| [ADR-002](adr/002-workload-authentication.md) | Workload authentication | Phase 1 gate ([#13](https://github.com/petal-labs/tahiti/issues/13)), `scripts/verify-phase1-gate.sh`; `tests/auth_policy_contract.sh` | None |
+| [ADR-003](adr/003-authorization-context.md) | Immutable authorization context | Phase 1 gate ([#13](https://github.com/petal-labs/tahiti/issues/13)), `scripts/verify-phase1-gate.sh` | None |
+| [ADR-005](adr/005-runtime-selection.md) | Runtime selection | Phase 1 gate ([#13](https://github.com/petal-labs/tahiti/issues/13)), `scripts/verify-phase1-gate.sh`; Kata qualification ([#52](https://github.com/petal-labs/tahiti/issues/52), `runtime/evidence/azure-2026-11-19-kata-production.json`); capacity ([#55](https://github.com/petal-labs/tahiti/issues/55), `docs/capacity-performance.md`); `RT-RUNTIME-001` | None |
+| [ADR-009](adr/009-control-protocol.md) | Control protocol format | Phase 0 gate ([#7](https://github.com/petal-labs/tahiti/issues/7)); `Bootstrap contract and negative gates`, `Format`, `Clippy`, `Unsafe code policy`, `Dependency policy` jobs; `Protocol interoperability` job; `tests/protocol_schema_contract.sh` | None |
+| [ADR-010](adr/010-supply-chain-policy.md) | Supply-chain and CI policy | Phase 0 gate ([#7](https://github.com/petal-labs/tahiti/issues/7)); `Bootstrap contract and negative gates`, `Format`, `Clippy`, `Unsafe code policy`, `Dependency policy` jobs; `Supply-chain evidence` and signed-provenance jobs | None |
+| [ADR-011](adr/011-threat-probe-harness.md) | Reusable threat probe harness | Phase 0 gate ([#7](https://github.com/petal-labs/tahiti/issues/7)); `Bootstrap contract and negative gates`, `Format`, `Clippy`, `Unsafe code policy`, `Dependency policy` jobs; `Run threat probes (container-vm)` step | None |
+| [ADR-012](adr/012-guest-channel.md) | Authenticated guest channel | Phase 2 gate ([#19](https://github.com/petal-labs/tahiti/issues/19)), `scripts/verify-phase2-gate.sh` | B3 |
+| [ADR-013](adr/013-guest-exec.md) | Guest exec without an implicit shell | Phase 2 gate ([#19](https://github.com/petal-labs/tahiti/issues/19)), `scripts/verify-phase2-gate.sh` | B3 |
+| [ADR-014](adr/014-process-tree-budgets.md) | Process-tree cancellation and exec budgets | Phase 2 gate ([#19](https://github.com/petal-labs/tahiti/issues/19)), `scripts/verify-phase2-gate.sh` | B3 |
+| [ADR-015](adr/015-confined-workspace-reads.md) | Confined workspace reads and listings | Phase 2 gate ([#19](https://github.com/petal-labs/tahiti/issues/19)), `scripts/verify-phase2-gate.sh` | B3 |
+| [ADR-016](adr/016-atomic-workspace-writes.md) | Atomic workspace writes and directory creation | Phase 2 gate ([#19](https://github.com/petal-labs/tahiti/issues/19)), `scripts/verify-phase2-gate.sh` | B3, B6 |
+| [ADR-017](adr/017-sandbox-network-isolation-baseline.md) | Sandbox network isolation baseline | Phase 2 gate ([#19](https://github.com/petal-labs/tahiti/issues/19)), `scripts/verify-phase2-gate.sh`; `tests/network_baseline_contract.sh` | None |
+| [ADR-018](adr/018-node-network-baseline.md) | Node-enforced network deny-all baseline | Phase 3 gate ([#25](https://github.com/petal-labs/tahiti/issues/25)), `scripts/verify-phase3-gate.sh`; `Network deny-all baseline` job | None |
+| [ADR-019](adr/019-egress-proxy-identity.md) | Authenticated egress proxy identity | Phase 3 gate ([#25](https://github.com/petal-labs/tahiti/issues/25)), `scripts/verify-phase3-gate.sh`; `Network deny-all baseline` job | None |
+| [ADR-020](adr/020-egress-dns-and-ip-controls.md) | Egress DNS resolution and IP controls | Phase 3 gate ([#25](https://github.com/petal-labs/tahiti/issues/25)), `scripts/verify-phase3-gate.sh`; `Network deny-all baseline` job | None |
+| [ADR-021](adr/021-egress-redirects-and-protocols.md) | Egress redirect and protocol revalidation | Phase 3 gate ([#25](https://github.com/petal-labs/tahiti/issues/25)), `scripts/verify-phase3-gate.sh`; `Network deny-all baseline` job | None |
+| [ADR-022](adr/022-egress-accounting-and-quotas.md) | Egress accounting and per-workspace quotas | Phase 3 gate ([#25](https://github.com/petal-labs/tahiti/issues/25)), `scripts/verify-phase3-gate.sh`; `Network deny-all baseline` job | None |
+| [ADR-023](adr/023-opaque-credential-references.md) | Opaque credential references and metadata boundary | Phase 4 gate ([#31](https://github.com/petal-labs/tahiti/issues/31)), `scripts/verify-phase4-gate.sh` | None |
+| [ADR-024](adr/024-broker-action-authorization.md) | Broker action authorization by identity and exact scope | Phase 4 gate ([#31](https://github.com/petal-labs/tahiti/issues/31)), `scripts/verify-phase4-gate.sh` | None |
+| [ADR-025](adr/025-broker-internal-oauth-execution.md) | OAuth tokens remain inside trusted broker execution | Phase 4 gate ([#31](https://github.com/petal-labs/tahiti/issues/31)), `scripts/verify-phase4-gate.sh` | B2 |
+| [ADR-026](adr/026-exact-action-approval-grants.md) | Approval grants bind exact broker actions | Phase 4 gate ([#31](https://github.com/petal-labs/tahiti/issues/31)), `scripts/verify-phase4-gate.sh` | B2 |
+| [ADR-027](adr/027-broker-revocation-and-failure-semantics.md) | Broker revocation is fresh, durable, and fail closed | Phase 4 gate ([#31](https://github.com/petal-labs/tahiti/issues/31)), `scripts/verify-phase4-gate.sh` | B2 |
+| [ADR-028](adr/028-encrypted-workspace-volumes.md) | Encrypted workspace volume claims | Phase 5 gate ([#36](https://github.com/petal-labs/tahiti/issues/36)), `scripts/verify-phase5-gate.sh` | B2, B5 |
+| [ADR-029](adr/029-safe-workspace-pause-resume.md) | Safe workspace compute pause and resume | Phase 5 gate ([#36](https://github.com/petal-labs/tahiti/issues/36)), `scripts/verify-phase5-gate.sh` | None |
+| [ADR-030](adr/030-secret-free-disk-snapshot-manifests.md) | Secret-free disk snapshot manifests | Phase 5 gate ([#36](https://github.com/petal-labs/tahiti/issues/36)), `scripts/verify-phase5-gate.sh` | None |
+| [ADR-031](adr/031-quarantined-immutable-artifact-publication.md) | Quarantined immutable artifact publication | Phase 5 gate ([#36](https://github.com/petal-labs/tahiti/issues/36)), `scripts/verify-phase5-gate.sh` | B2 |
+| [ADR-032](adr/032-isolated-browser-broker.md) | Isolated browser broker and encrypted browser profile | Phase 6 gate ([#43](https://github.com/petal-labs/tahiti/issues/43)), `scripts/verify-phase6-gate.sh` against real Chromium | B2, B7 |
+| [ADR-033](adr/033-redacted-accessibility-snapshots.md) | Redacted accessibility snapshots and lease-bound element IDs | Phase 6 gate ([#43](https://github.com/petal-labs/tahiti/issues/43)), `scripts/verify-phase6-gate.sh` against real Chromium | None |
+| [ADR-034](adr/034-policy-guarded-browser-actions.md) | Policy-guarded browser navigation and actions | Phase 6 gate ([#43](https://github.com/petal-labs/tahiti/issues/43)), `scripts/verify-phase6-gate.sh` against real Chromium | None |
+| [ADR-035](adr/035-browser-secret-autofill.md) | Broker-held browser credential autofill | Phase 6 gate ([#43](https://github.com/petal-labs/tahiti/issues/43)), `scripts/verify-phase6-gate.sh` against real Chromium | None |
+| [ADR-036](adr/036-exclusive-browser-takeover.md) | Exclusive user/agent browser takeover | Phase 6 gate ([#43](https://github.com/petal-labs/tahiti/issues/43)), `scripts/verify-phase6-gate.sh` against real Chromium | None |
+| [ADR-037](adr/037-quarantined-browser-downloads.md) | Quarantined browser downloads | Phase 6 gate ([#43](https://github.com/petal-labs/tahiti/issues/43)), `scripts/verify-phase6-gate.sh` against real Chromium | None |
+| [ADR-038](adr/038-protocol-clients.md) | Versioned Go and Rust protocol clients | Phase 7 gate ([#50](https://github.com/petal-labs/tahiti/issues/50)), `scripts/verify-phase7-gate.sh`; `Protocol interoperability` job | None |
+| [ADR-039](adr/039-petalflow-lifecycle-nodes.md) | Deterministic PetalFlow sandbox lifecycle nodes | Phase 7 gate ([#50](https://github.com/petal-labs/tahiti/issues/50)), `scripts/verify-phase7-gate.sh` | B4 |
+| [ADR-040](adr/040-governed-computer-tools.md) | Governed PetalFlow exec and file tools | Phase 7 gate ([#50](https://github.com/petal-labs/tahiti/issues/50)), `scripts/verify-phase7-gate.sh` | None |
+| [ADR-041](adr/041-lease-fenced-durable-resume.md) | Lease-fenced durable resume | Phase 7 gate ([#50](https://github.com/petal-labs/tahiti/issues/50)), `scripts/verify-phase7-gate.sh` | B1, B2 |
+| [ADR-042](adr/042-cortex-namespace-broker.md) | Cortex namespace authorization through a memory broker | Phase 7 gate ([#50](https://github.com/petal-labs/tahiti/issues/50)), `scripts/verify-phase7-gate.sh` | B2 |
+| [ADR-043](adr/043-telemetry-schema.md) | Tahiti telemetry schema v1 and PetalFlow trace mapping | Phase 7 gate ([#50](https://github.com/petal-labs/tahiti/issues/50)), `scripts/verify-phase7-gate.sh`; `tests/telemetry_contract.sh` | B2 |
+| [ADR-044](adr/044-image-supply-chain-admission.md) | Image supply-chain admission and evidence | Supply-chain admission ([#51](https://github.com/petal-labs/tahiti/issues/51)); `tests/supply_chain_contract.sh`; `Supply-chain evidence` job | B2, B4 |
+| [ADR-045](adr/045-cross-tenant-red-team.md) | Automated cross-tenant red-team suite | Cross-tenant red team ([#53](https://github.com/petal-labs/tahiti/issues/53)); `Run cross-tenant red-team suite` step | None |
+| [ADR-046](adr/046-failure-and-disaster-recovery.md) | Failure and disaster-recovery fault suite | Failure and recovery ([#54](https://github.com/petal-labs/tahiti/issues/54)); `Run failure and recovery suite` step | None |
+
+## Release gates
+
+| Gate | Status | Evidence |
+| --- | --- | --- |
+| Phase 0 to Phase 7 exit gates | Closed: #7, #13, #19, #25, #31, #36, #43, #50 | `docs/phase1-exit-gate.md` through `docs/phase7-exit-gate.md`; CI gate jobs |
+| Image integrity, provenance, and SBOM (TH-08.1) | Closed: #51 | `tests/supply_chain_contract.sh`; `Supply-chain evidence` job |
+| Kata production profile (TH-08.2) | Closed: #52 | `runtime/evidence/azure-2026-11-19-kata-production.json` |
+| Cross-tenant red team (TH-08.3) | Closed: #53 | `docs/security/red-team.md`; CI suite step |
+| Failure and disaster recovery (TH-08.4) | Closed: #54 | `docs/recovery.md`; CI suite step |
+| Capacity and performance (TH-08.5) | Closed: #55 | `docs/capacity-performance.md`; `runtime/evidence/azure-2026-11-19-capacity.json` |
+| Release documentation and fresh-cluster validation (TH-08.6) | #56 | This document set; `runtime/evidence/azure-2026-11-20-fresh-install.json` |
+| Phase 8 release gate and security sign-off | Open: #57 | Requires every row above, plus [`release-blockers.md`](release-blockers.md) resolved or accepted |
+
+## Release policy
+
+These release levels come from the project plan:
+
+| Release | Scope |
+| --- | --- |
+| Alpha | Sandbox lifecycle, compute and file tools, enforced deny-all network (phases 0 to 2) |
+| Private beta | Egress, brokered secrets, encrypted persistence, and integration (phases 3 to 5 and 7), without the browser |
+| Browser beta | Phase 6, after all its negative tests pass |
+| 1.0 candidate | Phase 8 complete, with no critical or high exploitable finding and no missing hard boundary |
+
+The project makes no date commitments.

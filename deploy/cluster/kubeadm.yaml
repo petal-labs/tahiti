@@ -1,0 +1,13 @@
+# kubeadm configuration for a Tahiti cluster. See docs/install.md.
+apiVersion: kubeadm.k8s.io/v1beta4
+kind: ClusterConfiguration
+kubernetesVersion: v1.34.13
+networking:
+  podSubnet: 10.244.0.0/16
+---
+apiVersion: kubelet.config.k8s.io/v1beta1
+kind: KubeletConfiguration
+cgroupDriver: systemd
+# Kubelets request serving certificates from the cluster CA, so Metrics
+# Server can verify them instead of skipping TLS verification.
+serverTLSBootstrap: true
