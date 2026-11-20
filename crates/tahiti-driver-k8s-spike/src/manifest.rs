@@ -31,7 +31,12 @@ pub fn render_sandbox(
         "apiVersion": "agents.x-k8s.io/v1beta1", "kind": "Sandbox",
         "metadata": {"name": name, "namespace": config.namespace, "labels": {"app.kubernetes.io/part-of": "tahiti-conformance"}},
         "spec": {"podTemplate": {"spec": {
-            "runtimeClassName": runtime_class, "automountServiceAccountToken": false,
+            "runtimeClassName": runtime_class,
+            // Only on sandbox nodes that verified the deny-all baseline, as
+            // production sandboxes are scheduled (ADR-018).
+            "nodeSelector": {"tahiti.dev/network-baseline": "v1"},
+            "tolerations": [{"key": "tahiti.dev/sandbox", "operator": "Equal", "value": "true", "effect": "NoSchedule"}],
+            "automountServiceAccountToken": false,
             "enableServiceLinks": false, "hostNetwork": false, "hostPID": false, "hostIPC": false,
             "restartPolicy": "Never",
             "securityContext": {"runAsNonRoot": true, "runAsUser": 65532, "runAsGroup": 65532, "fsGroup": 65532, "seccompProfile": {"type": "RuntimeDefault"}},

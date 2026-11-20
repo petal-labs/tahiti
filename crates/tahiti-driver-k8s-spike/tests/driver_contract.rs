@@ -71,6 +71,28 @@ fn manifest_denies_credentials_host_access_and_privilege() {
 }
 
 #[test]
+fn conformance_sandboxes_schedule_only_on_attested_sandbox_nodes() {
+    // Like production sandboxes: only on nodes that verified the deny-all
+    // baseline, and tolerating the taint that keeps everything else off them.
+    let manifest = render_sandbox(&config(&["kata-qemu"]), "kata-qemu", "hello-001")
+        .expect("valid config should render");
+    let pod = &manifest["spec"]["podTemplate"]["spec"];
+    assert_eq!(
+        pod["nodeSelector"],
+        serde_json::json!({"tahiti.dev/network-baseline": "v1"})
+    );
+    assert_eq!(
+        pod["tolerations"],
+        serde_json::json!([{
+            "key": "tahiti.dev/sandbox",
+            "operator": "Equal",
+            "value": "true",
+            "effect": "NoSchedule"
+        }])
+    );
+}
+
+#[test]
 fn fake_cluster_provisions_each_runtime_and_captures_matrix() {
     let script = fake_kubectl();
     let mut fixture = config(&["kata-qemu", "gvisor"]);
