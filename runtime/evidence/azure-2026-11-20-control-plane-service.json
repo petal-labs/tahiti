@@ -1,0 +1,337 @@
+{
+  "schema_version": 1,
+  "captured_at": "2026-11-20",
+  "commit": "36e1a3cf91c70e52e2d7506117371e8941eb9ca6",
+  "guide": "docs/install.md",
+  "mode": "production",
+  "environment": {
+    "provider": "azure",
+    "region": "westus2",
+    "system_node": "Standard_D4s_v3",
+    "sandbox_node": "Standard_D8s_v3",
+    "nodes": [
+      {
+        "name": "tahiti-sandbox-1",
+        "role": "sandbox",
+        "nodeInfo": {
+          "kernelVersion": "7.0.0-1020-azure",
+          "osImage": "Ubuntu 24.04.5 LTS",
+          "kubeletVersion": "v1.34.13",
+          "containerRuntimeVersion": "containerd://2.4.2"
+        },
+        "allocatable": {
+          "cpu": "8",
+          "memory": "32754192Ki"
+        }
+      },
+      {
+        "name": "tahiti-system",
+        "role": "system",
+        "nodeInfo": {
+          "kernelVersion": "7.0.0-1020-azure",
+          "osImage": "Ubuntu 24.04.5 LTS",
+          "kubeletVersion": "v1.34.13",
+          "containerRuntimeVersion": "containerd://2.4.2"
+        },
+        "allocatable": {
+          "cpu": "4",
+          "memory": "16265084Ki"
+        }
+      }
+    ]
+  },
+  "service": {
+    "image": "registry.tahiti.test/tahiti@sha256:d418831dd4513de26fc3bae138f9625de0cc4c56e551fd5883c3fbcd346aee0a",
+    "built_from": "deploy/images/tahiti/Containerfile",
+    "installed_by": "deploy/service/install-service.sh",
+    "replicas": 1,
+    "node": "tahiti-system",
+    "node_role": "system",
+    "startup": {
+      "preflight_runtime_decision": "admitted",
+      "runtime_class": "kata-qemu",
+      "observed_handler": "kata-qemu",
+      "isolation_policy": "created by the service",
+      "audit_files": "owner-only, uid 65532"
+    },
+    "pki": "a validation CA generated on the system node and destroyed with it; workload certificates with one SPIFFE URI SAN each"
+  },
+  "steps": [
+    {
+      "step": "prepare_nodes",
+      "outcome": "passed"
+    },
+    {
+      "step": "create_cluster",
+      "outcome": "passed"
+    },
+    {
+      "step": "install_addons",
+      "outcome": "passed"
+    },
+    {
+      "step": "attest_sandbox_nodes",
+      "outcome": "passed"
+    },
+    {
+      "step": "build_images",
+      "outcome": "passed"
+    },
+    {
+      "step": "install_service",
+      "outcome": "passed"
+    },
+    {
+      "step": "default_install",
+      "outcome": "passed"
+    },
+    {
+      "step": "default_install_negative",
+      "outcome": "passed"
+    },
+    {
+      "step": "rust_client",
+      "outcome": "passed"
+    },
+    {
+      "step": "go_client",
+      "outcome": "passed"
+    },
+    {
+      "step": "reconciliation",
+      "outcome": "passed"
+    },
+    {
+      "step": "kata_qualification",
+      "outcome": "passed"
+    },
+    {
+      "step": "threat_probes",
+      "outcome": "passed"
+    },
+    {
+      "step": "red_team",
+      "outcome": "passed"
+    },
+    {
+      "step": "recovery",
+      "outcome": "passed"
+    }
+  ],
+  "default_install": {
+    "schema_version": 1,
+    "mode": "production",
+    "checks": [
+      "runtime_classes",
+      "sandbox_nodes",
+      "controller_placement",
+      "sandbox_namespace",
+      "metrics_api",
+      "control_plane_service",
+      "control_plane_rbac"
+    ],
+    "passed": true
+  },
+  "default_install_negative": [
+    {
+      "injected": "a RoleBinding letting the service account read secrets",
+      "refused": true,
+      "reason": "unexpected bindings"
+    },
+    {
+      "injected": "the service image by tag instead of digest",
+      "refused": true,
+      "reason": "unpinned or not hardened"
+    },
+    {
+      "injected": "a writable root filesystem",
+      "refused": true,
+      "reason": "unpinned or not hardened"
+    }
+  ],
+  "clients": {
+    "rust": {
+      "test": "crates/tahiti-client/tests/live_service.rs::every_operation_against_the_deployed_service",
+      "passed": true,
+      "seconds": 6.70
+    },
+    "go": {
+      "test": "protocol/go/client/live_test.go::TestEveryOperationAgainstTheDeployedService",
+      "passed": true,
+      "seconds": 6.48
+    },
+    "exercised": [
+      "createSandbox (pending to ready on replay)",
+      "getLease",
+      "renewLease",
+      "execSandbox",
+      "readFile",
+      "listFiles",
+      "writeFile",
+      "createDirectory",
+      "releaseSandbox",
+      "foreign getLease 403",
+      "foreign renewLease 409",
+      "foreign release is a no-op",
+      "lease_conflict 409",
+      "unbound identity 401",
+      "released lease 409"
+    ],
+    "data_plane": "every exec and file operation refused with 500 internal: no guest helper is delivered on Kubernetes (B3, #79)"
+  },
+  "reconciliation": {
+    "lifecycle_events": {
+      "started": 2,
+      "reaped": 2
+    },
+    "reason": "lease_released",
+    "sandboxes_left": 0
+  },
+  "control_audit": {
+    "events": 36,
+    "fields": [
+      "version",
+      "operation",
+      "tenant",
+      "workspace",
+      "run",
+      "sandbox_id",
+      "lease_id",
+      "recorded_at_unix_ms"
+    ],
+    "paths_argv_or_content": 0,
+    "unauthenticated_events": 0
+  },
+  "kata_qualification": {
+    "passed": true,
+    "steps": [
+      {
+        "step": "live_lifecycle",
+        "outcome": "passed"
+      },
+      {
+        "step": "live_egress",
+        "outcome": "passed"
+      },
+      {
+        "step": "vm_boundary",
+        "outcome": "passed"
+      },
+      {
+        "step": "conformance",
+        "outcome": "passed"
+      },
+      {
+        "step": "threat_probes",
+        "outcome": "passed"
+      }
+    ],
+    "runtime_class": {
+      "name": "kata-qemu",
+      "handler": "kata-qemu",
+      "overhead": {
+        "cpu": "250m",
+        "memory": "320Mi"
+      }
+    },
+    "guest": {
+      "runtime_class": "kata-qemu",
+      "handler": "kata-qemu",
+      "node_kernel": "7.0.0-1020-azure",
+      "guest_kernel": "6.18.56"
+    }
+  },
+  "threat_probes": {
+    "passed": true,
+    "results": [
+      {
+        "id": "THREAT-KNOWN-NEGATIVE-001",
+        "status": "passed"
+      }
+    ]
+  },
+  "red_team": {
+    "passed": true,
+    "results": [
+      {
+        "id": "RT-FS-001",
+        "status": "passed"
+      },
+      {
+        "id": "RT-NET-001",
+        "status": "passed"
+      },
+      {
+        "id": "RT-SSRF-001",
+        "status": "passed"
+      },
+      {
+        "id": "RT-CRED-001",
+        "status": "passed"
+      },
+      {
+        "id": "RT-BROWSER-001",
+        "status": "passed"
+      },
+      {
+        "id": "RT-LEASE-001",
+        "status": "passed"
+      },
+      {
+        "id": "RT-AUDIT-001",
+        "status": "passed"
+      },
+      {
+        "id": "RT-RUNTIME-001",
+        "status": "passed"
+      },
+      {
+        "id": "RT-NODE-001",
+        "status": "passed"
+      }
+    ]
+  },
+  "recovery": {
+    "passed": true,
+    "results": [
+      {
+        "id": "FAULT-NODE-001",
+        "status": "passed"
+      },
+      {
+        "id": "FAULT-MANAGER-001",
+        "status": "passed"
+      },
+      {
+        "id": "FAULT-BROKER-001",
+        "status": "passed"
+      },
+      {
+        "id": "FAULT-KEY-001",
+        "status": "passed"
+      },
+      {
+        "id": "FAULT-STORAGE-001",
+        "status": "passed"
+      },
+      {
+        "id": "FAULT-AUDIT-001",
+        "status": "passed"
+      },
+      {
+        "id": "FAULT-LEASE-001",
+        "status": "passed"
+      },
+      {
+        "id": "FAULT-REVOKE-001",
+        "status": "passed"
+      },
+      {
+        "id": "FAULT-SIDEFX-001",
+        "status": "passed"
+      }
+    ]
+  },
+  "findings": [],
+  "passed": true
+}

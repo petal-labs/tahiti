@@ -1,0 +1,12 @@
+# The tahiti control-plane service. Build from the repository root:
+#   docker build -f deploy/images/tahiti/Containerfile -t <registry>/tahiti .
+# then deploy it by digest with deploy/service/install-service.sh.
+FROM docker.io/library/rust:1.100.0-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea AS build
+WORKDIR /src
+COPY . .
+RUN cargo build --locked --release -p tahiti --bin tahiti
+
+FROM docker.io/library/debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc
+COPY --from=build /src/target/release/tahiti /usr/local/bin/tahiti
+USER 65532:65532
+ENTRYPOINT ["/usr/local/bin/tahiti", "--config", "/etc/tahiti/config.json"]

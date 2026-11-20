@@ -35,6 +35,10 @@ readonly OPERATOR_FILES=(
 readonly DEPLOY_SCRIPTS=(
   deploy/cluster/prepare-node.sh
   deploy/cluster/install-addons.sh
+  deploy/service/install-service.sh
+  deploy/service/namespace.yaml
+  deploy/service/tahiti.yaml
+  deploy/service/state-volume.yaml
   scripts/verify-default-install.sh
 )
 

@@ -289,3 +289,12 @@ fn the_binary_exits_without_serving_on_any_invalid_input() {
         "tahiti: the Kubernetes API is unavailable\n"
     );
 }
+
+#[test]
+fn the_shipped_example_configuration_is_valid() {
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/service/config.example.json");
+    let config = ServiceConfig::load(&path).expect("the example the install guide starts from");
+    assert_eq!(config.namespace(), "tahiti-sandboxes");
+    assert_eq!(config.lease_duration_ms(), 900_000);
+}

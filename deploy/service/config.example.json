@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "listen": "0.0.0.0:8443",
+  "tls": {
+    "certificate_chain": "/etc/tahiti-tls/tls.crt",
+    "private_key": "/etc/tahiti-tls/tls.key",
+    "client_ca": "/etc/tahiti-tls/client-ca.crt"
+  },
+  "identities": [
+    {
+      "principal": "spiffe://example.test/petalflow/worker-a",
+      "tenant": "tenant-a",
+      "workspace": "workspace-a",
+      "run": "run-a"
+    }
+  ],
+  "leases": { "duration_ms": 900000 },
+  "reconcile": { "interval_ms": 5000 },
+  "state": { "path": "/var/lib/tahiti/state.json" },
+  "audit": {
+    "control": "/var/lib/tahiti/control.jsonl",
+    "lifecycle": "/var/lib/tahiti/lifecycle.jsonl",
+    "exec": "/var/lib/tahiti/exec.jsonl",
+    "runtime": "/var/lib/tahiti/runtime.jsonl"
+  },
+  "kubernetes": { "namespace": "tahiti-sandboxes" }
+}

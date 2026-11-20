@@ -60,6 +60,45 @@ for test in only_a_trusted_bound_workload_certificate_reaches_the_service \
 done
 assert_contains crates/tahiti/tests/startup.rs 'fn the_service_starts_only_once_every_security_dependency_is_proven'
 
+# The deployment: one hardened, digest-pinned replica, off sandbox nodes,
+# with exactly the driver's API entitlements.
+readonly MANIFEST=deploy/service/tahiti.yaml
+for setting in 'replicas: 1' 'type: Recreate' 'runAsNonRoot: true' 'readOnlyRootFilesystem: true' \
+  'allowPrivilegeEscalation: false' 'drop: ["ALL"]' 'type: RuntimeDefault' \
+  'key: tahiti.dev/network-baseline' 'operator: DoesNotExist' 'image: TAHITI_IMAGE_DIGEST_REFERENCE'; do
+  assert_contains "${MANIFEST}" "${setting}"
+done
+assert_contains deploy/service/namespace.yaml 'pod-security.kubernetes.io/enforce: restricted'
+if grep -Eq 'tolerations:|hostNetwork: true|hostPID: true|privileged: true|hostPath:' "${ROOT_DIR}/${MANIFEST}"; then
+  fail 'the service can run on a sandbox node or with host access'
+fi
+rbac_rules="$(grep -E '^\s+(resources|verbs|resourceNames):' "${ROOT_DIR}/${MANIFEST}")"
+if grep -Eq '"\*"|secrets|pods|nodes|exec|list|watch|update|patch|escalate|bind|impersonate' <<<"${rbac_rules}"; then
+  fail 'the service account has more than the driver needs'
+fi
+assert_contains "${MANIFEST}" 'resourceNames: ["kata-qemu"]'
+# shellcheck disable=SC2016 # the pattern is the script's own text
+assert_contains deploy/service/install-service.sh '@sha256:[0-9a-f]{64}$ ]]'
+assert_contains scripts/verify-default-install.sh 'pass control_plane_rbac'
+assert_contains crates/tahiti-client/tests/live_service.rs 'fn every_operation_against_the_deployed_service'
+assert_contains protocol/go/client/live_test.go 'func TestEveryOperationAgainstTheDeployedService'
+
+# A cluster built from the guide served both clients through the service.
+readonly EVIDENCE=runtime/evidence/azure-2026-11-20-control-plane-service.json
+command -v jq >/dev/null || fail 'jq is not on PATH'
+jq -e '.passed == true and ([.steps[] | select(.outcome != "passed")] | length == 0)' \
+  "${ROOT_DIR}/${EVIDENCE}" >/dev/null || fail 'the deployed service validation did not pass'
+for step in install_service default_install default_install_negative rust_client go_client reconciliation \
+  kata_qualification red_team recovery; do
+  jq -e --arg step "${step}" '[.steps[].step] | index($step) != null' "${ROOT_DIR}/${EVIDENCE}" >/dev/null ||
+    fail "the deployed service validation did not run ${step}"
+done
+jq -e '.default_install.checks | index("control_plane_rbac") != null' "${ROOT_DIR}/${EVIDENCE}" >/dev/null ||
+  fail 'the deployed service RBAC was not checked'
+if grep -Fq '| B1 |' "${ROOT_DIR}/docs/release-blockers.md"; then
+  fail 'B1 is still open in the register'
+fi
+
 assert_contains docs/recovery.md 'reconcile.interval_ms'
 assert_contains docs/configuration.md '## Service'
 assert_contains docs/release-checklist.md 'adr/047-control-plane-service.md'

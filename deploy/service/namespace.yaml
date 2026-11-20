@@ -1,0 +1,9 @@
+# The service's namespace. Pods there must meet the restricted Pod Security
+# Standard: non-root, no privilege escalation, every capability dropped.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: tahiti-system
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: v1.34

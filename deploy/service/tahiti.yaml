@@ -1,0 +1,178 @@
+# The tahiti control-plane service (ADR-047). Apply with
+# deploy/service/install-service.sh, which substitutes the image digest and
+# refuses anything but a digest reference. namespace.yaml comes first.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: tahiti
+  namespace: tahiti-system
+---
+# Exactly what the driver calls, in the sandbox namespace only: create, read,
+# and UID-bound delete of Sandboxes, and create or verify the isolation
+# policy. No pods, exec, secrets, or list and watch.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: tahiti-sandboxes
+  namespace: tahiti-sandboxes
+rules:
+  - apiGroups: ["agents.x-k8s.io"]
+    resources: ["sandboxes"]
+    verbs: ["create", "get", "delete"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    verbs: ["create", "get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: tahiti-sandboxes
+  namespace: tahiti-sandboxes
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: tahiti-sandboxes
+subjects:
+  - kind: ServiceAccount
+    name: tahiti
+    namespace: tahiti-system
+---
+# The runtime preflight reads the one RuntimeClass production uses.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: tahiti-runtime-class
+rules:
+  - apiGroups: ["node.k8s.io"]
+    resources: ["runtimeclasses"]
+    resourceNames: ["kata-qemu"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: tahiti-runtime-class
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: tahiti-runtime-class
+subjects:
+  - kind: ServiceAccount
+    name: tahiti
+    namespace: tahiti-system
+---
+# Only the protocol port is reachable; the service authenticates every
+# caller with mutual TLS.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: tahiti-ingress
+  namespace: tahiti-system
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: tahiti
+  policyTypes: ["Ingress"]
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: 8443
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: tahiti
+  namespace: tahiti-system
+spec:
+  selector:
+    app.kubernetes.io/name: tahiti
+  ports:
+    - name: protocol
+      protocol: TCP
+      port: 8443
+      targetPort: 8443
+---
+# One replica: lease state has one owning process (R1, #146). Recreate never
+# runs two at once.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tahiti
+  namespace: tahiti-system
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: tahiti
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: tahiti
+    spec:
+      serviceAccountName: tahiti
+      # The driver calls the Kubernetes API with this account's token.
+      automountServiceAccountToken: true
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        # Mounted secret files are group-owned by the service so mode 0440
+        # lets only it read the TLS key.
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: tahiti.dev/network-baseline
+                    operator: DoesNotExist
+                  - key: katacontainers.io/kata-runtime-host
+                    operator: DoesNotExist
+      containers:
+        - name: tahiti
+          image: TAHITI_IMAGE_DIGEST_REFERENCE
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: protocol
+              containerPort: 8443
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          readinessProbe:
+            tcpSocket:
+              port: protocol
+            periodSeconds: 5
+          volumeMounts:
+            - name: config
+              mountPath: /etc/tahiti
+              readOnly: true
+            - name: tls
+              mountPath: /etc/tahiti-tls
+              readOnly: true
+            - name: state
+              mountPath: /var/lib/tahiti
+      volumes:
+        - name: config
+          configMap:
+            name: tahiti-config
+        - name: tls
+          secret:
+            secretName: tahiti-tls
+            defaultMode: 0440
+        - name: state
+          persistentVolumeClaim:
+            claimName: tahiti-state

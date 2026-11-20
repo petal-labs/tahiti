@@ -18,6 +18,7 @@ Change one component at a time, through a reviewed change to its pin:
 | Pod network, Metrics Server, Kata | `deploy/cluster/install-addons.sh` | Manifest and chart SHA-256s, image digests |
 | Agent Sandbox | `scripts/install-agent-sandbox.sh`, `runtime/components.json` | Manifest SHA-256, controller digest |
 | Node baseline | `deploy/node/` | The ruleset and its verifier |
+| Control-plane service | `deploy/images/tahiti/Containerfile`, `deploy/service/` | Image digest, through `install-service.sh` |
 
 Then roll it out one sandbox node at a time:
 
@@ -56,6 +57,12 @@ Then roll it out one sandbox node at a time:
    (`scripts/benchmark-capacity.sh`) when pod overhead or requests change. The
    node's capacity is `floor((allocatable CPU − system requests) ÷ (100m + Kata overhead))`
    ([`capacity-performance.md`](capacity-performance.md)).
+
+The service runs one replica with the `Recreate` strategy, so an upgrade
+stops the old process before the new one starts (R1). Requests fail during
+the restart. Lease state survives on its volume, and after the restart each
+ready sandbox's guest credentials return with its next renewal
+([`recovery.md`](recovery.md)).
 
 Tahiti libraries follow the protocol's compatibility rules
 ([`api-contracts.md`](api-contracts.md)): a minor version is additive, and a
