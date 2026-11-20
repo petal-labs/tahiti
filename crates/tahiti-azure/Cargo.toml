@@ -1,0 +1,46 @@
+[package]
+name = "tahiti-azure"
+description = "Azure-native production adapters for Tahiti's durable state boundaries"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+# An in-process Azure Blob service and token source for tests and the
+# recovery suite. Never enabled by the service binary.
+testing = ["dep:rcgen", "hyper/server", "hyper-util/server"]
+
+[dependencies]
+bytes = "1.10.1"
+http = "1.5.0"
+http-body-util = "0.1.5"
+httpdate = "1.0.3"
+hyper = { version = "1.12.0", features = ["client", "http1"] }
+hyper-util = { version = "0.1.21", features = ["tokio"] }
+rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem", "ring"], optional = true }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
+rustls-pki-types = { version = "1.16.0", features = ["std"] }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.145"
+tahiti-broker = { version = "0.1.0", path = "../tahiti-broker" }
+tokio = { version = "1.48.0", features = ["macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] }
+zeroize = { version = "1.9.1", features = ["serde"] }
+
+[dev-dependencies]
+tahiti-auth = { version = "0.1.0", path = "../tahiti-auth" }
+tahiti-credentials = { version = "0.1.0", path = "../tahiti-credentials" }
+tahiti-manager = { version = "0.1.0", path = "../tahiti-manager" }
+
+[[test]]
+name = "blob_state_stores"
+required-features = ["testing"]
+
+[[test]]
+name = "workload_identity"
+required-features = ["testing"]
+
+[lints]
+workspace = true

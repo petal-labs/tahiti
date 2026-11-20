@@ -1621,6 +1621,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "tahiti-azure"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "http",
+ "http-body-util",
+ "httpdate",
+ "hyper",
+ "hyper-util",
+ "rcgen",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "tahiti-auth",
+ "tahiti-broker",
+ "tahiti-credentials",
+ "tahiti-manager",
+ "tokio",
+ "tokio-rustls",
+ "zeroize",
+]
+
+[[package]]
 name = "tahiti-bench"
 version = "0.1.0"
 dependencies = [
@@ -1832,6 +1856,7 @@ dependencies = [
  "k8s-openapi",
  "serde_json",
  "tahiti-auth",
+ "tahiti-azure",
  "tahiti-broker",
  "tahiti-credentials",
  "tahiti-driver",
@@ -2309,6 +2334,9 @@ name = "zeroize"
 version = "1.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e13084392c5e4bc371903e2935a5eaeed24905a7511356b883835e18a78f6879"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "zmij"

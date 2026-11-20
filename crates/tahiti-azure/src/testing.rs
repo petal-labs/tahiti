@@ -1,0 +1,621 @@
+//! In-process stand-ins for Azure Blob Storage and the Entra token
+//! endpoint, served over real TLS, for tests and the recovery suite.
+//!
+//! The Blob service keeps the semantics the adapters rely on: an entity tag
+//! that changes on every write, `If-None-Match: *` and `If-Match`
+//! preconditions, `BlobNotFound` versus `ContainerNotFound`, and bearer
+//! authentication. It refuses an unconditional write, so a test also proves
+//! the adapters never send one.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    convert::Infallible,
+    future::Future,
+    net::SocketAddr,
+    pin::Pin,
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use bytes::Bytes;
+use http::{
+    HeaderValue, Method, Request, Response, StatusCode,
+    header::{AUTHORIZATION, CONTENT_TYPE, ETAG, IF_MATCH, IF_NONE_MATCH},
+};
+use http_body_util::{BodyExt as _, Full, Limited};
+use hyper::{body::Incoming, service::service_fn};
+use hyper_util::rt::TokioIo;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use tokio::{net::TcpListener, sync::oneshot};
+use tokio_rustls::TlsAcceptor;
+
+use crate::{AccessToken, AzureError, TokenFuture, TokenSource};
+
+/// The bearer token the fake Blob service accepts, unless replaced.
+pub const FAKE_TOKEN: &str = "fake-blob-token-0123456789abcdef";
+const MAX_FAKE_BODY_BYTES: usize = 4 << 20;
+
+/// A token source that always returns one token.
+pub struct FixedToken(AccessToken);
+
+impl FixedToken {
+    /// # Panics
+    ///
+    /// Panics when `token` is not a valid [`AccessToken`].
+    #[must_use]
+    pub fn new(token: &str) -> Self {
+        Self(AccessToken::new(token).expect("a valid fixed token"))
+    }
+}
+
+impl TokenSource for FixedToken {
+    fn token(&self) -> TokenFuture<'_> {
+        let token = self.0.clone();
+        Box::pin(async move { Ok(token) })
+    }
+}
+
+/// A token source whose every call fails.
+pub struct FailingToken(pub AzureError);
+
+impl TokenSource for FailingToken {
+    fn token(&self) -> TokenFuture<'_> {
+        let error = self.0;
+        Box::pin(async move { Err(error) })
+    }
+}
+
+/// A fault the fake Blob service injects into every following request
+/// until it is cleared.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum BlobFault {
+    #[default]
+    None,
+    /// Every request is answered `503 ServerBusy`.
+    Unavailable,
+    /// Every request is answered `403 AuthenticationFailed`.
+    Unauthenticated,
+    /// Every request is answered as if the container did not exist.
+    ContainerMissing,
+    /// A read returns this many bytes.
+    Oversized(usize),
+    /// A read returns its blob without an entity tag.
+    MissingEtag,
+    /// No request is answered.
+    Stall,
+    /// Once: before the next write is applied, another writer replaces the
+    /// blob with these bytes, so the write's precondition no longer holds.
+    RaceNextWrite(Vec<u8>),
+}
+
+#[derive(Default)]
+struct BlobState {
+    containers: BTreeSet<String>,
+    blobs: BTreeMap<String, (Bytes, u64)>,
+    fault: BlobFault,
+}
+
+struct Shared {
+    token: Mutex<String>,
+    state: Mutex<BlobState>,
+    next_etag: AtomicU64,
+    requests: AtomicUsize,
+    writes: AtomicUsize,
+}
+
+impl Shared {
+    fn state(&self) -> std::sync::MutexGuard<'_, BlobState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// An Azure Blob service over TLS on a loopback port.
+pub struct FakeBlobService {
+    server: Server,
+    shared: Arc<Shared>,
+}
+
+impl FakeBlobService {
+    /// Starts a service holding the empty `containers`, accepting
+    /// [`FAKE_TOKEN`].
+    ///
+    /// # Panics
+    ///
+    /// Panics when the service cannot bind or start.
+    #[must_use]
+    pub fn start(containers: &[&str]) -> Self {
+        let shared = Arc::new(Shared {
+            token: Mutex::new(FAKE_TOKEN.to_owned()),
+            state: Mutex::new(BlobState {
+                containers: containers.iter().map(|name| (*name).to_owned()).collect(),
+                ..BlobState::default()
+            }),
+            next_etag: AtomicU64::new(1),
+            requests: AtomicUsize::new(0),
+            writes: AtomicUsize::new(0),
+        });
+        let handler = Arc::clone(&shared);
+        let server = Server::start(move |request| {
+            let shared = Arc::clone(&handler);
+            Box::pin(async move { blob(&shared, request).await })
+        });
+        Self { server, shared }
+    }
+
+    /// The account origin, `https://localhost:<port>`.
+    #[must_use]
+    pub fn url(&self) -> String {
+        self.server.url()
+    }
+
+    /// The only root that issues the service's certificate.
+    #[must_use]
+    pub fn root(&self) -> CertificateDer<'static> {
+        self.server.root.clone()
+    }
+
+    pub fn set_fault(&self, fault: BlobFault) {
+        self.shared.state().fault = fault;
+    }
+
+    /// Replaces the accepted bearer token.
+    pub fn set_token(&self, token: &str) {
+        token.clone_into(
+            &mut self
+                .shared
+                .token
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+    }
+
+    /// Writes a blob directly, as another party with access would.
+    pub fn put_raw(&self, container: &str, name: &str, bytes: &[u8]) {
+        let etag = self.shared.next_etag.fetch_add(1, Ordering::SeqCst);
+        self.shared.state().blobs.insert(
+            format!("{container}/{name}"),
+            (Bytes::copy_from_slice(bytes), etag),
+        );
+    }
+
+    /// Reads a blob directly.
+    #[must_use]
+    pub fn get_raw(&self, container: &str, name: &str) -> Option<Vec<u8>> {
+        self.shared
+            .state()
+            .blobs
+            .get(&format!("{container}/{name}"))
+            .map(|(bytes, _etag)| bytes.to_vec())
+    }
+
+    /// The number of requests received, answered or not.
+    #[must_use]
+    pub fn requests(&self) -> usize {
+        self.shared.requests.load(Ordering::SeqCst)
+    }
+
+    /// The number of writes that changed a blob.
+    #[must_use]
+    pub fn writes(&self) -> usize {
+        self.shared.writes.load(Ordering::SeqCst)
+    }
+}
+
+async fn blob(shared: &Shared, request: Request<Incoming>) -> Response<Full<Bytes>> {
+    shared.requests.fetch_add(1, Ordering::SeqCst);
+    let fault = shared.state().fault.clone();
+    match &fault {
+        BlobFault::Stall => {
+            tokio::time::sleep(Duration::from_secs(3_600)).await;
+            return refuse(StatusCode::SERVICE_UNAVAILABLE, "ServerBusy");
+        }
+        BlobFault::Unavailable => return refuse(StatusCode::SERVICE_UNAVAILABLE, "ServerBusy"),
+        BlobFault::Unauthenticated => {
+            return refuse(StatusCode::FORBIDDEN, "AuthenticationFailed");
+        }
+        _other => {}
+    }
+    let expected = format!(
+        "Bearer {}",
+        shared.token.lock().unwrap_or_else(PoisonError::into_inner)
+    );
+    if request
+        .headers()
+        .get(AUTHORIZATION)
+        .map(HeaderValue::as_bytes)
+        != Some(expected.as_bytes())
+    {
+        return refuse(StatusCode::FORBIDDEN, "AuthenticationFailed");
+    }
+    if request.headers().get("x-ms-version").is_none()
+        || request.headers().get("x-ms-date").is_none()
+    {
+        return refuse(StatusCode::BAD_REQUEST, "MissingRequiredHeader");
+    }
+    let path = request.uri().path().trim_start_matches('/').to_owned();
+    let Some((container, _name)) = path.split_once('/') else {
+        return refuse(StatusCode::BAD_REQUEST, "InvalidUri");
+    };
+    let known = shared.state().containers.contains(container);
+    if !known || fault == BlobFault::ContainerMissing {
+        return refuse(StatusCode::NOT_FOUND, "ContainerNotFound");
+    }
+    match *request.method() {
+        Method::GET => read(shared, &path, &fault),
+        Method::PUT => write(shared, &path, request).await,
+        _ => refuse(StatusCode::METHOD_NOT_ALLOWED, "UnsupportedHttpVerb"),
+    }
+}
+
+fn read(shared: &Shared, path: &str, fault: &BlobFault) -> Response<Full<Bytes>> {
+    let Some((bytes, etag)) = shared.state().blobs.get(path).cloned() else {
+        return refuse(StatusCode::NOT_FOUND, "BlobNotFound");
+    };
+    let bytes = match fault {
+        BlobFault::Oversized(size) => Bytes::from(vec![b'x'; *size]),
+        _other => bytes,
+    };
+    let mut response = Response::new(Full::new(bytes));
+    if *fault != BlobFault::MissingEtag {
+        response.headers_mut().insert(ETAG, etag_value(etag));
+    }
+    response
+}
+
+async fn write(shared: &Shared, path: &str, request: Request<Incoming>) -> Response<Full<Bytes>> {
+    if request
+        .headers()
+        .get("x-ms-blob-type")
+        .map(HeaderValue::as_bytes)
+        != Some(b"BlockBlob")
+    {
+        return refuse(StatusCode::BAD_REQUEST, "MissingRequiredHeader");
+    }
+    let absent = request
+        .headers()
+        .get(IF_NONE_MATCH)
+        .map(HeaderValue::as_bytes)
+        == Some(b"*");
+    let matches = request.headers().get(IF_MATCH).cloned();
+    if !absent && matches.is_none() {
+        return refuse(StatusCode::BAD_REQUEST, "UnconditionalWriteRefusedByFake");
+    }
+    let Ok(body) = Limited::new(request.into_body(), MAX_FAKE_BODY_BYTES)
+        .collect()
+        .await
+    else {
+        return refuse(StatusCode::PAYLOAD_TOO_LARGE, "RequestBodyTooLarge");
+    };
+    let body = body.to_bytes();
+    let mut state = shared.state();
+    if let BlobFault::RaceNextWrite(other) = std::mem::take(&mut state.fault) {
+        let etag = shared.next_etag.fetch_add(1, Ordering::SeqCst);
+        state
+            .blobs
+            .insert(path.to_owned(), (Bytes::from(other), etag));
+    }
+    let current = state.blobs.get(path).map(|(_bytes, etag)| *etag);
+    match (current, absent, matches) {
+        (Some(_current), true, _) => return refuse(StatusCode::CONFLICT, "BlobAlreadyExists"),
+        (Some(current), false, Some(matches)) if etag_value(current) == matches => {}
+        (None, true, _) => {}
+        _otherwise => return refuse(StatusCode::PRECONDITION_FAILED, "ConditionNotMet"),
+    }
+    let etag = shared.next_etag.fetch_add(1, Ordering::SeqCst);
+    state.blobs.insert(path.to_owned(), (body, etag));
+    shared.writes.fetch_add(1, Ordering::SeqCst);
+    let mut response = Response::new(Full::new(Bytes::new()));
+    *response.status_mut() = StatusCode::CREATED;
+    response.headers_mut().insert(ETAG, etag_value(etag));
+    response
+}
+
+fn etag_value(etag: u64) -> HeaderValue {
+    HeaderValue::from_str(&format!("\"0x8DC{etag:012X}\"")).expect("etag")
+}
+
+fn refuse(status: StatusCode, code: &'static str) -> Response<Full<Bytes>> {
+    let mut response = Response::new(Full::new(Bytes::from_static(
+        b"<?xml version=\"1.0\" encoding=\"utf-8\"?><Error><Code>refused</Code></Error>",
+    )));
+    *response.status_mut() = status;
+    response
+        .headers_mut()
+        .insert("x-ms-error-code", HeaderValue::from_static(code));
+    response
+}
+
+/// How the fake Entra authority answers token requests.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AuthorityBehavior {
+    /// Issues `token` for `expires_in` seconds to a request carrying the
+    /// expected assertion.
+    Issue { token: String, expires_in: u64 },
+    /// Answers `400 invalid_client`.
+    Refuse,
+    /// Answers `503`.
+    Unavailable,
+    /// Answers `200` with this body.
+    Raw(String),
+}
+
+/// What a fake authority saw in one token request.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TokenRequest {
+    pub path: String,
+    pub form: BTreeMap<String, String>,
+}
+
+struct AuthorityState {
+    behavior: AuthorityBehavior,
+    requests: Vec<TokenRequest>,
+}
+
+/// An Entra ID token endpoint over TLS on a loopback port.
+pub struct FakeAuthority {
+    server: Server,
+    state: Arc<Mutex<AuthorityState>>,
+}
+
+impl FakeAuthority {
+    /// # Panics
+    ///
+    /// Panics when the authority cannot bind or start.
+    #[must_use]
+    pub fn start(behavior: AuthorityBehavior) -> Self {
+        let state = Arc::new(Mutex::new(AuthorityState {
+            behavior,
+            requests: Vec::new(),
+        }));
+        let handler = Arc::clone(&state);
+        let server = Server::start(move |request| {
+            let state = Arc::clone(&handler);
+            Box::pin(async move { authority(&state, request).await })
+        });
+        Self { server, state }
+    }
+
+    #[must_use]
+    pub fn url(&self) -> String {
+        self.server.url()
+    }
+
+    #[must_use]
+    pub fn root(&self) -> CertificateDer<'static> {
+        self.server.root.clone()
+    }
+
+    pub fn set_behavior(&self, behavior: AuthorityBehavior) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .behavior = behavior;
+    }
+
+    /// Every token request received, in order.
+    #[must_use]
+    pub fn requests(&self) -> Vec<TokenRequest> {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .requests
+            .clone()
+    }
+}
+
+async fn authority(
+    state: &Mutex<AuthorityState>,
+    request: Request<Incoming>,
+) -> Response<Full<Bytes>> {
+    let path = request.uri().path().to_owned();
+    let form_encoded = request
+        .headers()
+        .get(CONTENT_TYPE)
+        .map(HeaderValue::as_bytes)
+        == Some(b"application/x-www-form-urlencoded");
+    let Ok(body) = Limited::new(request.into_body(), MAX_FAKE_BODY_BYTES)
+        .collect()
+        .await
+    else {
+        return json(
+            StatusCode::BAD_REQUEST,
+            "{\"error\":\"invalid_request\"}".to_owned(),
+        );
+    };
+    let form = parse_form(&body.to_bytes());
+    let behavior = {
+        let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.requests.push(TokenRequest { path, form });
+        state.behavior.clone()
+    };
+    if !form_encoded {
+        return json(
+            StatusCode::BAD_REQUEST,
+            "{\"error\":\"invalid_request\"}".to_owned(),
+        );
+    }
+    match behavior {
+        AuthorityBehavior::Issue { token, expires_in } => json(
+            StatusCode::OK,
+            format!(
+                "{{\"token_type\":\"Bearer\",\"expires_in\":{expires_in},\"ext_expires_in\":{expires_in},\"access_token\":\"{token}\"}}"
+            ),
+        ),
+        AuthorityBehavior::Refuse => json(
+            StatusCode::BAD_REQUEST,
+            "{\"error\":\"invalid_client\"}".to_owned(),
+        ),
+        AuthorityBehavior::Unavailable => json(StatusCode::SERVICE_UNAVAILABLE, "{}".to_owned()),
+        AuthorityBehavior::Raw(body) => json(StatusCode::OK, body),
+    }
+}
+
+fn json(status: StatusCode, body: String) -> Response<Full<Bytes>> {
+    let mut response = Response::new(Full::new(Bytes::from(body)));
+    *response.status_mut() = status;
+    response
+        .headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    response
+}
+
+fn parse_form(body: &[u8]) -> BTreeMap<String, String> {
+    String::from_utf8_lossy(body)
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .map(|(name, value)| (decode(name), decode(value)))
+        .collect()
+}
+
+fn decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && let Some(byte) = value
+                .get(index + 1..index + 3)
+                .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+        {
+            decoded.push(byte);
+            index += 3;
+        } else {
+            decoded.push(if bytes[index] == b'+' {
+                b' '
+            } else {
+                bytes[index]
+            });
+            index += 1;
+        }
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+type Handler = Arc<
+    dyn Fn(Request<Incoming>) -> Pin<Box<dyn Future<Output = Response<Full<Bytes>>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// A TLS 1.3 server for `localhost` on its own thread and runtime, stopped
+/// when dropped.
+struct Server {
+    address: SocketAddr,
+    root: CertificateDer<'static>,
+    stop: Option<oneshot::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Server {
+    fn start(
+        handler: impl Fn(
+            Request<Incoming>,
+        ) -> Pin<Box<dyn Future<Output = Response<Full<Bytes>>> + Send>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        let handler: Handler = Arc::new(handler);
+        let (root, chain, key) = certificate();
+        let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("tls 1.3")
+        .with_no_client_auth()
+        .with_single_cert(chain, key)
+        .expect("server certificate");
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        std_listener.set_nonblocking(true).expect("nonblocking");
+        let address = std_listener.local_addr().expect("address");
+        let (stop, stopped) = oneshot::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .expect("runtime");
+            runtime.block_on(async move {
+                let listener = TcpListener::from_std(std_listener).expect("listener");
+                let accept = async {
+                    loop {
+                        let Ok((stream, _peer)) = listener.accept().await else {
+                            continue;
+                        };
+                        let acceptor = acceptor.clone();
+                        let handler = Arc::clone(&handler);
+                        tokio::spawn(async move {
+                            let Ok(stream) = acceptor.accept(stream).await else {
+                                return;
+                            };
+                            let service = service_fn(move |request| {
+                                let response = handler(request);
+                                async move { Ok::<_, Infallible>(response.await) }
+                            });
+                            let _closed = hyper::server::conn::http1::Builder::new()
+                                .serve_connection(TokioIo::new(stream), service)
+                                .await;
+                        });
+                    }
+                };
+                tokio::select! {
+                    () = accept => {}
+                    _stop = stopped => {}
+                }
+            });
+            runtime.shutdown_background();
+        });
+        Self {
+            address,
+            root,
+            stop: Some(stop),
+            thread: Some(thread),
+        }
+    }
+
+    fn url(&self) -> String {
+        format!("https://localhost:{}", self.address.port())
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _already_stopped = stop.send(());
+        }
+        if let Some(thread) = self.thread.take() {
+            let _joined = thread.join();
+        }
+    }
+}
+
+fn certificate() -> (
+    CertificateDer<'static>,
+    Vec<CertificateDer<'static>>,
+    PrivateKeyDer<'static>,
+) {
+    let authority_key = rcgen::KeyPair::generate().expect("key");
+    let mut params = rcgen::CertificateParams::default();
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    params.key_usages = vec![
+        rcgen::KeyUsagePurpose::KeyCertSign,
+        rcgen::KeyUsagePurpose::DigitalSignature,
+    ];
+    let authority = params.self_signed(&authority_key).expect("authority");
+    let issuer = rcgen::Issuer::new(params, authority_key);
+    let key = rcgen::KeyPair::generate().expect("key");
+    let leaf = rcgen::CertificateParams::new(vec!["localhost".to_owned()])
+        .expect("params")
+        .signed_by(&key, &issuer)
+        .expect("leaf");
+    (
+        authority.der().clone(),
+        vec![leaf.der().clone()],
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+    )
+}
