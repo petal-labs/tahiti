@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 rustix = { version = "1.1.4", default-features = false, features = ["fs", "std"] }
+serde = { version = "1.0.228", features = ["derive"] }
 sha2 = "0.10.9"
 tahiti-auth = { version = "0.1.0", path = "../tahiti-auth" }
 tahiti-driver = { version = "0.1.0", path = "../tahiti-driver" }
