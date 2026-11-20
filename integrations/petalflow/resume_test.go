@@ -312,7 +312,13 @@ func (b *barrier) Load(ctx context.Context, runID string) (Binding, error) {
 }
 
 func TestConcurrentResumesProduceOneWriter(t *testing.T) {
-	fake, bindings, store, s := newFenced(), NewMemoryBindings(16), runtime.NewMemoryRunStore(), newStall()
+	concurrentResumesProduceOneWriter(t, NewMemoryBindings(16))
+}
+
+// concurrentResumesProduceOneWriter holds for every BindingStore.
+func concurrentResumesProduceOneWriter(t *testing.T, bindings BindingStore) {
+	t.Helper()
+	fake, store, s := newFenced(), runtime.NewMemoryRunStore(), newStall()
 	g := durableGraph(t, fake, s.node(fake))
 	old := crash(t, Guard{Sandboxes: fake, Bindings: bindings}, g, s, "run-race", store)
 	creates := len(fake.creates)
