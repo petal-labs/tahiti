@@ -1,0 +1,66 @@
+{
+  "schema_version": 1,
+  "captured_at": "2026-11-20",
+  "issue": "https://github.com/petal-labs/tahiti/issues/157",
+  "decision": "docs/adr/053-cortex-mcp-transport.md",
+  "mode": "production",
+  "environment": {
+    "provider": "local",
+    "cortex": {
+      "source": "https://github.com/petal-labs/cortex",
+      "commit": "917e0cf710b5a261e34005281591f9442e312725",
+      "command": "cortex serve --transport sse",
+      "storage": "sqlite",
+      "mcp_library": "github.com/mark3labs/mcp-go v0.44.1"
+    },
+    "proxy": {
+      "image": "nginx@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10",
+      "tls": "TLS 1.3 only, a server certificate for cortex.live.test from a one-day CA made for the run",
+      "authentication": "a 32-byte random bearer credential, compared by the proxy and removed before the request reaches Cortex",
+      "buffering": "off, so the event stream passes through as it is written"
+    },
+    "credential": "read by CortexCredentialFile from a mode-600 file with a trailing newline, deleted after the run"
+  },
+  "live_test": {
+    "test": "crates/tahiti-cortex/tests/live_cortex.rs::the_broker_reaches_real_cortex_through_the_proxy",
+    "passed": true,
+    "first_write_ms": 22.7,
+    "elapsed_s": 0.09,
+    "path": [
+      "namespace broker authorization against a live lease",
+      "event stream opened through the proxy",
+      "MCP initialize at protocol 2024-11-05",
+      "notifications/initialized",
+      "one tools/call per request, answered on the stream"
+    ],
+    "results": {
+      "context_set": "version 1",
+      "context_get": "the written value at version 1",
+      "context_list": "exactly the written key",
+      "conditional_write_at_the_current_version": "version 2",
+      "stale_conditional_write": "version_conflict",
+      "other_tenant_reads_the_same_key": "exists false",
+      "wrong_credential": "cortex_rejected, retry safety Never, refused by the proxy with 401"
+    }
+  },
+  "cross_checks": {
+    "cortex_cli_tenant_a_namespace": "the value at version 2",
+    "cortex_cli_tenant_b_namespace": "Key not found",
+    "proxy_access_log": "every event stream was followed by exactly three posts: initialize, notifications/initialized, tools/call"
+  },
+  "findings": [
+    "Cortex treats an expected_version of 0 or less as no condition at all, so the broker's create-only-if-absent write silently overwrote. MemoryOperation::context_set now refuses an expected version of 0 as invalid_request, and both test fakes follow Cortex's rule.",
+    "Cortex ends its endpoint event with CRLF and every other event with LF; the event reader accepts both."
+  ],
+  "not_covered": [
+    "An AKS deployment of the proxy and Cortex, with a network policy that admits only the broker.",
+    "Cortex or the proxy failing mid-call; covered by the in-process Cortex and FAULT-CORTEX-001."
+  ],
+  "teardown": {
+    "proxy_container_removed": true,
+    "cortex_process_stopped": true,
+    "listening_ports": 0,
+    "credential_ca_and_data_deleted": true
+  },
+  "passed": true
+}

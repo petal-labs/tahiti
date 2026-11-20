@@ -51,7 +51,12 @@ impl AccessToken {
         }
     }
 
-    pub(crate) fn authorization(&self) -> Result<HeaderValue, AzureError> {
+    /// The `Authorization` header value, marked sensitive.
+    ///
+    /// # Errors
+    ///
+    /// Returns a malformed error when the token is not a header value.
+    pub fn authorization(&self) -> Result<HeaderValue, AzureError> {
         let mut value = HeaderValue::from_str(&format!("Bearer {}", self.0.as_str()))
             .map_err(|_error| AzureError::malformed())?;
         value.set_sensitive(true);

@@ -15,6 +15,7 @@
     { "id": "FAULT-AUDIT-002", "category": "external-audit-outage", "enabled": true, "timeout_ms": 30000 },
     { "id": "FAULT-KEY-002", "category": "key-vault-outage", "enabled": true, "timeout_ms": 30000 },
     { "id": "FAULT-ARTIFACT-001", "category": "artifact-store-outage", "enabled": true, "timeout_ms": 30000 },
-    { "id": "FAULT-GITHUB-001", "category": "github-outage", "enabled": true, "timeout_ms": 30000 }
+    { "id": "FAULT-GITHUB-001", "category": "github-outage", "enabled": true, "timeout_ms": 30000 },
+    { "id": "FAULT-CORTEX-001", "category": "cortex-outage", "enabled": true, "timeout_ms": 30000 }
   ]
 }
