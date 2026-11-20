@@ -269,6 +269,7 @@ struct ClusterState {
     deletes: usize,
     failing_deletes: usize,
     misrouted: bool,
+    ready_on_create: bool,
     next_uid: u64,
 }
 
@@ -282,6 +283,7 @@ impl ClusterState {
             deletes: 0,
             failing_deletes: 0,
             misrouted: false,
+            ready_on_create: false,
             next_uid: 1,
         }
     }
@@ -305,8 +307,15 @@ impl ClusterState {
     }
 
     fn runtime_class(&self, name: &str) -> (StatusCode, Value) {
-        match self.runtime.handler() {
-            Some(handler) if name == RUNTIME_CLASS => (
+        // A gVisor cluster also serves the genuine `gvisor` class that the
+        // ADR-005 local-development profile uses.
+        let handler = match (name, self.runtime) {
+            (RUNTIME_CLASS, runtime) => runtime.handler(),
+            ("gvisor", ClusterRuntime::Gvisor) => Some("runsc"),
+            _ => None,
+        };
+        match handler {
+            Some(handler) => (
                 StatusCode::OK,
                 json!({
                     "apiVersion": "node.k8s.io/v1",
@@ -341,6 +350,9 @@ impl ClusterState {
         resource["metadata"]["namespace"] = json!(NAMESPACE);
         self.next_uid += 1;
         if kind == "sandboxes" {
+            if self.ready_on_create {
+                resource["status"] = json!({"conditions": [{"type": "Ready", "status": "True"}]});
+            }
             self.submitted.push(resource.clone());
         }
         self.store(kind).insert(name, resource.clone());
@@ -475,6 +487,12 @@ impl FakeKubernetes {
     /// From now on, a read of an unknown sandbox returns another tenant's.
     pub fn misroute_reads(&self) {
         self.with_state(|state| state.misrouted = true);
+    }
+
+    /// Whether a sandbox reports `Ready` as soon as it is created, as the
+    /// controller would once its pod starts.
+    pub fn ready_on_create(&self, ready: bool) {
+        self.with_state(|state| state.ready_on_create = ready);
     }
 
     /// Mounts a host path into every stored sandbox.

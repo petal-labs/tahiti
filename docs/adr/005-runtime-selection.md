@@ -67,6 +67,23 @@ Pinned inputs are Agent Sandbox v1.0.11, Kata 4.3.1, and gVisor
 `release-20261109.0`; immutable commits, manifest checksum, and image digests are
 in `runtime/components.json`.
 
+### Capacity and performance
+
+The 2026-11-19 capacity run measured both profiles with every control enabled.
+The production profile:
+
+- started in 4,890 ms at p50, 5,007 ms at p95, and 5,013 ms at p99;
+- fit 22 sandboxes on a `Standard_D8s_v3`;
+- cost $0.0175 per sandbox-hour at list price.
+
+Density is bounded by the 100m CPU request plus Kata's 250m pod overhead.
+
+gVisor started 2.6 times faster and fit 32 or more sandboxes, but it stays a
+non-production tier. The results, their mapping to this decision, and the
+operational thresholds are in
+[`docs/capacity-performance.md`](../capacity-performance.md). The evidence is
+`runtime/evidence/azure-2026-11-19-capacity.json`.
+
 ## Consequences
 
 Production remains fail-closed when Kata is absent. gVisor can provide useful

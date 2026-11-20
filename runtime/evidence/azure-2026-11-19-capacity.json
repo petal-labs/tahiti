@@ -1,0 +1,262 @@
+{
+  "schema_version": 1,
+  "captured_at": "2026-11-20T00:16:42Z",
+  "commit": "2e4b9dab4308ef8d1dc9835297442de2153da7af",
+  "environment": {
+    "provider": "azure",
+    "region": "westus2",
+    "vm_size": "Standard_D8s_v3",
+    "node": {
+      "nodeInfo": {
+        "kernelVersion": "7.0.0-1020-azure",
+        "containerRuntimeVersion": "containerd://2.4.2",
+        "kubeletVersion": "v1.34.13",
+        "osImage": "Ubuntu 24.04.5 LTS",
+        "architecture": "amd64"
+      },
+      "capacity": {
+        "cpu": "8",
+        "ephemeral-storage": "63911928Ki",
+        "hugepages-1Gi": "0",
+        "hugepages-2Mi": "0",
+        "memory": "32856592Ki",
+        "pods": "110"
+      },
+      "allocatable": {
+        "cpu": "8",
+        "ephemeral-storage": "58901232748",
+        "hugepages-1Gi": "0",
+        "hugepages-2Mi": "0",
+        "memory": "32754192Ki",
+        "pods": "110"
+      }
+    },
+    "runtime_classes": [
+      {
+        "name": "kata-qemu",
+        "handler": "kata-qemu",
+        "overhead": {
+          "cpu": "250m",
+          "memory": "320Mi"
+        }
+      },
+      {
+        "name": "gvisor",
+        "handler": "runsc",
+        "overhead": {}
+      }
+    ],
+    "components": {
+      "schema_version": 1,
+      "agent_sandbox": {
+        "version": "v1.0.11",
+        "commit": "890de53a4dd18e35313173e6dc34d9559b1a9733",
+        "manifest_sha256": "6c749a5b667ccc533d6ee8a593ea5a5ded37bca90fff0e9ed64c69973609e236",
+        "controller_image": "registry.k8s.io/agent-sandbox/agent-sandbox-controller@sha256:73cb162407cddf73f4cd063b02bdee2dac86aa342bbc40bd99a9f023e69b31ed",
+        "sandboxd_image": "registry.k8s.io/agent-sandbox/sandboxd@sha256:c4719d5dd70a29b6c0ce9f90a2bf56c52938b0467684510b0fd78e4a3a775fe9"
+      },
+      "kata": {
+        "version": "4.3.1",
+        "commit": "03cf2ec06a5d302f23af811744f6bcea49988bfb",
+        "runtime_class": "kata-qemu"
+      },
+      "gvisor": {
+        "version": "release-20261109.0",
+        "commit": "a0e6be6fb5e03d8ebea13592f36a097c7e9a41b9",
+        "runtime_class": "gvisor"
+      }
+    }
+  },
+  "config": {
+    "schema_version": 1,
+    "namespace": "tahiti-bench",
+    "profiles": [
+      {
+        "profile": "production"
+      },
+      {
+        "profile": "local-development-gvisor",
+        "acknowledge_not_production": true
+      }
+    ],
+    "workload_image": "registry.tahiti.test/tahiti-bench-workload@sha256:2e2fe13718904a89f7827407947ca5a370463be634b709b6a6135bab46697ccb",
+    "browser_image": "registry.tahiti.test/tahiti-bench-browser@sha256:c7b348650a37807d795123042beef93dd1561a0cb972b151596ab73d4e3b4222",
+    "cold_starts": 30,
+    "warm_starts": 30,
+    "exec_samples": 200,
+    "filesystem_samples": 50,
+    "filesystem_mib": 16,
+    "browser_samples": 30,
+    "max_density": 32,
+    "timeout_seconds": 300
+  },
+  "pricing": {
+    "currency": "USD",
+    "retail_price_per_hour": 0.384,
+    "effective_start": "2017-12-15T00:00:00Z",
+    "meter": "D8s v3",
+    "source": "Azure Retail Prices API",
+    "basis": "pay-as-you-go Linux list price, excluding discounts, storage, and egress"
+  },
+  "profiles": [
+    {
+      "profile": "production",
+      "runtime_class": "kata-qemu",
+      "isolation": "vm",
+      "production": true,
+      "cold_start_ms": {
+        "samples": 30,
+        "min": 4859.050744,
+        "p50": 4890.38036,
+        "p95": 5007.345950000001,
+        "p99": 5013.123762,
+        "max": 5013.123762
+      },
+      "warm_start_ms": {
+        "samples": 30,
+        "min": 4833.29817,
+        "p50": 4896.088949,
+        "p95": 4994.24493,
+        "p99": 4998.43938,
+        "max": 4998.43938
+      },
+      "exec_ms": {
+        "samples": 200,
+        "min": 143.498683,
+        "p50": 161.798772,
+        "p95": 180.63186100000001,
+        "p99": 195.26023,
+        "max": 199.908952
+      },
+      "filesystem_ms": {
+        "samples": 50,
+        "min": 200.266055,
+        "p50": 218.63804100000002,
+        "p95": 252.971805,
+        "p99": 279.397131,
+        "max": 279.397131
+      },
+      "filesystem_mib_per_s": {
+        "samples": 50,
+        "min": 57.26615711025322,
+        "p50": 72.67895806846113,
+        "p95": 79.5296781844496,
+        "p99": 79.89371938244851,
+        "max": 79.89371938244851
+      },
+      "browser_ms": {
+        "samples": 30,
+        "min": 979.270567,
+        "p50": 1102.1660689999999,
+        "p95": 1192.1605900000002,
+        "p99": 1532.005424,
+        "max": 1532.005424
+      },
+      "idle": {
+        "cpu_millicores": 39,
+        "memory_mib": 1
+      },
+      "density": {
+        "requested": 32,
+        "ready": 22,
+        "ready_after_ms": 18131.055998,
+        "sandboxes_per_minute": 72.8032608881472,
+        "total": {
+          "cpu_millicores": 0,
+          "memory_mib": 22
+        },
+        "node_increase": {
+          "cpu_millicores": 421,
+          "memory_mib": 4690
+        },
+        "node_memory_mib_per_sandbox": 213.1818181818182,
+        "node_cpu_millicores_per_sandbox": 19.136363636363637
+      },
+      "controls_verified": 84,
+      "cost": {
+        "per_sandbox_hour": 0.017454545454545455,
+        "node_time_per_1000_cold_starts": 0.5216405717333333
+      }
+    },
+    {
+      "profile": "local-development",
+      "runtime_class": "gvisor",
+      "isolation": "user-space-kernel",
+      "production": false,
+      "cold_start_ms": {
+        "samples": 30,
+        "min": 909.2394400000001,
+        "p50": 1883.073964,
+        "p95": 1991.657316,
+        "p99": 2025.701715,
+        "max": 2025.701715
+      },
+      "warm_start_ms": {
+        "samples": 30,
+        "min": 902.018132,
+        "p50": 1877.1999500000002,
+        "p95": 1998.933069,
+        "p99": 2003.5099550000002,
+        "max": 2003.5099550000002
+      },
+      "exec_ms": {
+        "samples": 200,
+        "min": 143.206705,
+        "p50": 163.49477000000002,
+        "p95": 180.145254,
+        "p99": 191.120213,
+        "max": 205.470618
+      },
+      "filesystem_ms": {
+        "samples": 50,
+        "min": 200.63635499999998,
+        "p50": 319.434361,
+        "p95": 364.011028,
+        "p99": 390.402264,
+        "max": 390.402264
+      },
+      "filesystem_mib_per_s": {
+        "samples": 50,
+        "min": 40.98336888743043,
+        "p50": 48.48943044214993,
+        "p95": 76.2948933815582,
+        "p99": 79.74626532664034,
+        "max": 79.74626532664034
+      },
+      "browser_ms": {
+        "samples": 30,
+        "min": 1531.572758,
+        "p50": 1612.5827940000001,
+        "p95": 1725.7178959999999,
+        "p99": 1739.5141540000002,
+        "max": 1739.5141540000002
+      },
+      "idle": {
+        "cpu_millicores": 69,
+        "memory_mib": 3
+      },
+      "density": {
+        "requested": 32,
+        "ready": 32,
+        "ready_after_ms": 6493.668732,
+        "sandboxes_per_minute": 295.67261270019463,
+        "total": {
+          "cpu_millicores": 55,
+          "memory_mib": 96
+        },
+        "node_increase": {
+          "cpu_millicores": 496,
+          "memory_mib": 795
+        },
+        "node_memory_mib_per_sandbox": 24.84375,
+        "node_cpu_millicores_per_sandbox": 15.5
+      },
+      "controls_verified": 94,
+      "cost": {
+        "per_sandbox_hour": 0.012,
+        "node_time_per_1000_cold_starts": 0.20086122282666666
+      }
+    }
+  ],
+  "passed": true
+}
