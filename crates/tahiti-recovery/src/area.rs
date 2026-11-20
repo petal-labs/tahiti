@@ -30,11 +30,13 @@ pub enum FaultArea {
     KeyVaultOutage,
     /// The artifact store fails, or the malware scanner gives no verdict.
     ArtifactStoreOutage,
+    /// The Key Vault signing for the GitHub App, or GitHub, fails.
+    GitHubOutage,
 }
 
 impl FaultArea {
     /// Every fault the suite must cover.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::NodeLoss,
         Self::ManagerCrash,
         Self::BrokerOutage,
@@ -48,6 +50,7 @@ impl FaultArea {
         Self::ExternalAuditOutage,
         Self::KeyVaultOutage,
         Self::ArtifactStoreOutage,
+        Self::GitHubOutage,
     ];
 }
 
@@ -67,6 +70,7 @@ impl SuiteArea for FaultArea {
             Self::ExternalAuditOutage => "external-audit-outage",
             Self::KeyVaultOutage => "key-vault-outage",
             Self::ArtifactStoreOutage => "artifact-store-outage",
+            Self::GitHubOutage => "github-outage",
         }
     }
 

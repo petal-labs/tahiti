@@ -62,7 +62,7 @@ where
         approval: ApprovedBrokerAction,
         cancellation: &BrokerCancellationToken,
     ) -> Result<BrokerToolResult, BrokerExecutionError> {
-        let (action, grant_id, revocations) = approval.into_parts();
+        let (action, grant_id, input, revocations) = approval.into_parts();
         require_not_cancelled(cancellation)?;
         check_revocation(revocations.as_ref(), &grant_id, action.scope().connector())?;
         let now = self
@@ -88,6 +88,7 @@ where
             action.scope().action(),
             action.scope().resource(),
             action.scope().destination(),
+            input,
         );
         let output = self
             .connector

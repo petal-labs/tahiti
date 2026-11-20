@@ -27,9 +27,14 @@ const APPROVAL_STATE_VERSION: u8 = 1;
 const MAX_COMMIT_ATTEMPTS: usize = 8;
 const DIGEST_DOMAIN: &[u8] = b"tahiti-approval-input-v1\0";
 
+/// The exact input an approval binds: normalized arguments and a body,
+/// held in zeroizing memory, and their versioned digest. The connector
+/// receives exactly this input, so what executes is what was approved.
 #[derive(Clone, Eq, PartialEq)]
 pub struct ApprovalInput {
     digest: String,
+    arguments: BTreeMap<String, Zeroizing<String>>,
+    body: Zeroizing<Vec<u8>>,
 }
 
 impl ApprovalInput {
@@ -52,12 +57,26 @@ impl ApprovalInput {
         let arguments = normalize_arguments(arguments)?;
         Ok(Self {
             digest: hash_input(&arguments, body),
+            arguments,
+            body: Zeroizing::new(body.to_vec()),
         })
     }
 
     #[must_use]
     pub fn digest(&self) -> &str {
         &self.digest
+    }
+
+    pub(crate) fn argument(&self, name: &str) -> Option<&str> {
+        self.arguments.get(name).map(|value| value.as_str())
+    }
+
+    pub(crate) fn argument_names(&self) -> impl Iterator<Item = &str> {
+        self.arguments.keys().map(String::as_str)
+    }
+
+    pub(crate) fn body(&self) -> &[u8] {
+        &self.body
     }
 }
 
@@ -187,6 +206,7 @@ impl fmt::Debug for ApprovalGrant {
 pub struct ApprovedBrokerAction {
     grant_id: String,
     action: AuthorizedBrokerAction,
+    input: ApprovalInput,
     revocations: Arc<dyn RevocationChecker>,
 }
 
@@ -196,8 +216,15 @@ impl ApprovedBrokerAction {
         &self.grant_id
     }
 
-    pub(crate) fn into_parts(self) -> (AuthorizedBrokerAction, String, Arc<dyn RevocationChecker>) {
-        (self.action, self.grant_id, self.revocations)
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        AuthorizedBrokerAction,
+        String,
+        ApprovalInput,
+        Arc<dyn RevocationChecker>,
+    ) {
+        (self.action, self.grant_id, self.input, self.revocations)
     }
 }
 
@@ -331,6 +358,7 @@ impl<S: ApprovalStateStore, C: Clock> ApprovalLedger<S, C> {
                 return Ok(ApprovedBrokerAction {
                     grant_id: grant_id.to_owned(),
                     action,
+                    input: input.clone(),
                     revocations: self.revocations.clone(),
                 });
             }

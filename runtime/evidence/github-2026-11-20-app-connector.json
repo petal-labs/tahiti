@@ -1,0 +1,70 @@
+{
+  "schema_version": 1,
+  "captured_at": "2026-11-20",
+  "issue": "https://github.com/petal-labs/tahiti/issues/156",
+  "decision": "docs/adr/052-github-app-connector.md",
+  "mode": "production",
+  "environment": {
+    "provider": "github and azure",
+    "region": "westus2",
+    "github_app": {
+      "app_id": 5852931,
+      "installation_id": 184133605,
+      "owner": "petal-labs",
+      "repository": "relay-test",
+      "catalog_permissions": {
+        "issues": "write"
+      }
+    },
+    "key_vault": {
+      "sku": "standard",
+      "rbac_authorization": true,
+      "key": "RSA, imported from the App's private key, key_ops [sign], exportable false"
+    },
+    "identity": "the operator's Entra user token for https://vault.azure.net, read from a mode-600 file and deleted after the run"
+  },
+  "live_test": {
+    "test": "crates/tahiti-github/tests/live_github.rs::an_approved_issue_is_created_on_github",
+    "passed": true,
+    "elapsed_s": 1.88,
+    "path": [
+      "broker authorization",
+      "approval grant and consumption",
+      "Key Vault RS256 signature over the App JWT",
+      "installation token narrowed to relay-test and issues:write",
+      "issues.create with the approved input"
+    ]
+  },
+  "created_issue": {
+    "url": "https://github.com/petal-labs/relay-test/issues/1",
+    "number": 1,
+    "author": "app/tahiti-app",
+    "title": "Tahiti broker live run 20261120T192222Z",
+    "labels": [
+      "tahiti-live"
+    ],
+    "body_matches_the_approved_input": true,
+    "title_matches_the_approved_input": true
+  },
+  "findings": [
+    "The installation token GitHub granted passed the narrowing check: no permission beyond issues:write, other than the implicit metadata:read.",
+    "The first attempt was refused by the catalog before anything was sent: the operator-written credential reference had 31 hex characters instead of 32."
+  ],
+  "not_covered": [
+    "The AKS workload identity exchange for the vault scope (verified against the in-process Entra endpoint).",
+    "GitHub refusing or failing an issue request; covered by the in-process GitHub and FAULT-GITHUB-001."
+  ],
+  "teardown": {
+    "vault_purged": true,
+    "resource_group_exists": false,
+    "tagged_resources": 0,
+    "deleted_vaults": 0,
+    "role_assignments": 0,
+    "token_and_catalog_files_deleted": true,
+    "left_for_the_operator": [
+      "issue #1 in petal-labs/relay-test",
+      "the App's downloaded private key file, to delete, and the key, to revoke in the App settings"
+    ]
+  },
+  "passed": true
+}

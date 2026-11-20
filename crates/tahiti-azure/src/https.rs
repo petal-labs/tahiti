@@ -1,4 +1,4 @@
-use std::{pin::pin, sync::Arc, time::Duration};
+use std::{net::SocketAddr, pin::pin, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use http::{Request, response::Parts};
@@ -46,20 +46,34 @@ pub(crate) async fn exchange(
     limit: usize,
     timeout: Duration,
 ) -> Result<(Parts, Bytes), AzureError> {
-    tokio::time::timeout(timeout, send(origin, tls, request, limit))
+    exchange_at(origin, None, tls, request, limit, timeout).await
+}
+
+async fn exchange_at(
+    origin: &Origin,
+    address: Option<SocketAddr>,
+    tls: &Arc<rustls::ClientConfig>,
+    request: Request<Full<Bytes>>,
+    limit: usize,
+    timeout: Duration,
+) -> Result<(Parts, Bytes), AzureError> {
+    tokio::time::timeout(timeout, send(origin, address, tls, request, limit))
         .await
         .map_err(|_elapsed| AzureError::of(AzureErrorKind::Timeout))?
 }
 
 async fn send(
     origin: &Origin,
+    address: Option<SocketAddr>,
     tls: &Arc<rustls::ClientConfig>,
     request: Request<Full<Bytes>>,
     limit: usize,
 ) -> Result<(Parts, Bytes), AzureError> {
-    let stream = TcpStream::connect((origin.host.as_str(), origin.port))
-        .await
-        .map_err(|_error| AzureError::unavailable())?;
+    let stream = match address {
+        Some(address) => TcpStream::connect(address).await,
+        None => TcpStream::connect((origin.host.as_str(), origin.port)).await,
+    }
+    .map_err(|_error| AzureError::unavailable())?;
     let stream = TlsConnector::from(Arc::clone(tls))
         .connect(origin.server_name.clone(), stream)
         .await
@@ -67,11 +81,13 @@ async fn send(
     let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
         .await
         .map_err(|_error| AzureError::unavailable())?;
+    // From here the request may reach the service, so a failure leaves its
+    // outcome unknown.
     let mut response = pin!(async move {
         let response = sender
             .send_request(request)
             .await
-            .map_err(|_error| AzureError::unavailable())?;
+            .map_err(|_error| AzureError::of(AzureErrorKind::Interrupted))?;
         let (parts, body) = response.into_parts();
         let body = read_bounded(body, limit).await?;
         Ok::<_, AzureError>((parts, body))
@@ -95,6 +111,80 @@ async fn read_bounded(body: hyper::body::Incoming, limit: usize) -> Result<Bytes
         Err(error) if error.is::<http_body_util::LengthLimitError>() => {
             Err(AzureError::of(AzureErrorKind::TooLarge))
         }
-        Err(_error) => Err(AzureError::unavailable()),
+        Err(_error) => Err(AzureError::of(AzureErrorKind::Interrupted)),
+    }
+}
+
+/// A TLS 1.3 HTTPS client for one origin, trusting only the given roots.
+/// Each call uses its own connection, with a bounded response and a
+/// deadline.
+#[derive(Clone)]
+pub struct HttpsClient {
+    origin: Origin,
+    address: Option<SocketAddr>,
+    tls: Arc<rustls::ClientConfig>,
+}
+
+impl HttpsClient {
+    /// # Errors
+    ///
+    /// Returns a configuration error for a non-HTTPS origin, one with a
+    /// path, query, or credentials, or no usable root.
+    pub fn new(url: &str, roots: &[CertificateDer<'static>]) -> Result<Self, AzureError> {
+        Ok(Self {
+            origin: Origin::parse(url)?,
+            address: None,
+            tls: tls_config(roots)?,
+        })
+    }
+
+    /// Connects to `address` instead of resolving the origin's host. The
+    /// server certificate is still verified for the host, so this pins
+    /// where a connection goes and never weakens whom it trusts.
+    #[must_use]
+    pub const fn with_address(mut self, address: SocketAddr) -> Self {
+        self.address = Some(address);
+        self
+    }
+
+    /// The `Host` header value.
+    #[must_use]
+    pub fn authority(&self) -> &str {
+        &self.origin.authority
+    }
+
+    /// Sends one request and returns its head and a body of at most
+    /// `limit` bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Unavailable` when nothing was sent (no connection or TLS),
+    /// `Interrupted` or `Timeout` when the request may have been sent, and
+    /// `TooLarge` for a larger body.
+    pub async fn send(
+        &self,
+        request: Request<Full<Bytes>>,
+        limit: usize,
+        timeout: Duration,
+    ) -> Result<(Parts, Bytes), AzureError> {
+        exchange_at(
+            &self.origin,
+            self.address,
+            &self.tls,
+            request,
+            limit,
+            timeout,
+        )
+        .await
+    }
+}
+
+impl std::fmt::Debug for HttpsClient {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("HttpsClient")
+            .field("authority", &self.origin.authority)
+            .field("address", &self.address)
+            .finish_non_exhaustive()
     }
 }

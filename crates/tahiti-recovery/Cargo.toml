@@ -17,6 +17,7 @@ tahiti-broker = { version = "0.1.0", path = "../tahiti-broker" }
 tahiti-credentials = { version = "0.1.0", path = "../tahiti-credentials" }
 tahiti-driver = { version = "0.1.0", path = "../tahiti-driver" }
 tahiti-driver-k8s = { version = "0.1.0", path = "../tahiti-driver-k8s" }
+tahiti-github = { version = "0.1.0", path = "../tahiti-github", features = ["testing"] }
 tahiti-manager = { version = "0.1.0", path = "../tahiti-manager" }
 tahiti-memory = { version = "0.1.0", path = "../tahiti-memory" }
 tahiti-protocol = { version = "0.1.0", path = "../tahiti-protocol" }

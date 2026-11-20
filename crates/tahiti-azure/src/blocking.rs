@@ -7,10 +7,13 @@ use crate::AzureError;
 /// A one-thread runtime that runs Azure calls for a synchronous trait. It is
 /// safe to call from any thread, a runtime worker included, and to drop
 /// inside another runtime.
-pub(crate) struct BlockingRuntime(Option<Runtime>);
+pub struct BlockingRuntime(Option<Runtime>);
 
 impl BlockingRuntime {
-    pub(crate) fn new(thread_name: &str) -> Result<Self, AzureError> {
+    /// # Errors
+    ///
+    /// Returns a configuration error when the runtime cannot start.
+    pub fn new(thread_name: &str) -> Result<Self, AzureError> {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .thread_name(thread_name)
@@ -20,7 +23,12 @@ impl BlockingRuntime {
             .map_err(|_error| AzureError::configuration())
     }
 
-    pub(crate) fn run<T: Send + 'static>(
+    /// Runs `work` on the runtime and waits for it.
+    ///
+    /// # Errors
+    ///
+    /// Returns `work`'s error, or `Unavailable` when the runtime has stopped.
+    pub fn run<T: Send + 'static>(
         &self,
         work: impl Future<Output = Result<T, AzureError>> + Send + 'static,
     ) -> Result<T, AzureError> {
