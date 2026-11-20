@@ -98,7 +98,7 @@ tenant. The red-team probe `RT-NET-001` fails on tenant-blind rules.
 | `ApprovedCredential::new(tenant, reference, connector, display_name)` | The reference is `conn_` plus 32 lowercase hex characters. The display name is up to 128 bytes. The catalog holds metadata only, never a secret. |
 | `BrokerRule::new(identity, action)` | Binds one tenant/workspace/run to one exact credential, connector, action, resource, and destination. Up to `MAX_BROKER_RULES` (256). |
 | `ApprovalGrant::for_action` | Bound to the exact action and input. Up to `MAX_APPROVAL_USES` (16) uses, and up to `MAX_APPROVAL_GRANTS` (1,024) grants. Input up to `MAX_APPROVAL_ARGUMENTS` (32) and `MAX_APPROVAL_BODY_BYTES` (64 KiB). |
-| `OAuthTokenResolver` | Supplied by the deployment. Tokens live at most `MAX_OAUTH_TOKEN_LIFETIME_MS` (5 minutes), and stay inside broker execution (ADR-025). |
+| `OAuthTokenResolver` | Tokens live at most `MAX_OAUTH_TOKEN_LIFETIME_MS` (5 minutes), and stay inside broker execution (ADR-025). In production, `GitHubAppTokenResolver` (see [GitHub](#github)). |
 | Revocation | Up to `MAX_REVOKED_CONNECTORS` (64) and `MAX_REVOKED_GRANTS` (1,024). Durable before audit (ADR-027). |
 | `ResponseProjection` | Only the named response fields reach the guest. |
 | `ApprovalStateStore`, `RevocationStateStore` | In production, `BlobApprovalStateStore` and `BlobRevocationStateStore` (see [Durable state stores](#durable-state-stores)). Snapshots up to `MAX_APPROVAL_STATE_BYTES` (1 MiB) and `MAX_REVOCATION_STATE_BYTES` (128 KiB). |
@@ -122,6 +122,22 @@ settled. Use a container separate from the state stores': those blobs are
 replaced on every change, which an immutability policy would refuse. Grant
 the writing workload identities `Storage Blob Data Contributor` on the audit
 container only, and auditors `Storage Blob Data Reader`.
+
+## GitHub
+
+The broker resolves GitHub App installation tokens through Key Vault and
+creates issues with the approved input (ADR-052).
+
+| Setting | Bounds |
+| --- | --- |
+| `GitHubCatalog::from_json` | At most `MAX_GITHUB_CATALOG_BYTES` (1 MiB): `{"version": 1, "api": "https://api.github.com", "vault": "https://<name>.vault.azure.net", "credentials": [...]}`. Each of up to `MAX_GITHUB_CREDENTIALS` (1,000) credentials is `{"reference": "conn_<32 hex>", "app_id", "installation_id", "key", "key_version", "owner", "repositories": [...], "permissions": {...}}`. It names 1 to `MAX_TOKEN_REPOSITORIES` (100) repositories, and permissions from `contents`, `issues`, `metadata`, `pull_requests` at `read` or `write`. |
+| `GitHubAppTokenResolver::new(catalog, vault, api)` | `vault` is a `KeyVaultClient` for the catalog's vault, and `api` an `HttpsClient` for its API origin. Tokens last at most 5 minutes less 30 s. |
+| `GitHubConnector::new(api)` | Serves `issues.create` for actions authorized at the API origin. A `title` of 1 to `MAX_TITLE_BYTES` (256) bytes; up to `MAX_LABELS` (10) comma-separated `labels` of up to `MAX_LABEL_BYTES` (50) bytes; a UTF-8 body. Each request has a deadline of `GITHUB_TIMEOUT` (30 s), or `with_timeout`. |
+
+Import the App's private key into Key Vault as an RSA key that allows only
+`sign`. Grant the broker's identity `Key Vault Crypto User` on that key.
+Install the App on each repository named in the catalog, with at least the
+catalog's permissions.
 
 ## Artifacts
 

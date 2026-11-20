@@ -2,6 +2,7 @@
 
 - Status: Accepted
 - Date: 2026-11-17
+- Amended: 2026-11-20 (the connector receives the approved input, ADR-052, issue #156)
 
 ## Context
 
@@ -89,6 +90,14 @@ dispatch. Reproduce with:
 ```sh
 cargo test -p tahiti-broker --all-targets --all-features
 ```
+
+## Amendment: the approved input reaches the connector
+
+The approval first bound the input only as a digest, so no connector could
+act on it. `ApprovalInput` now also keeps the normalized arguments and
+body, in zeroizing memory. `consume` attaches the input it verified to the
+`ApprovedBrokerAction`, and `ConnectorInvocation` exposes exactly that
+input. What executes is what the approver saw, byte for byte.
 
 ## Consequences
 

@@ -10,6 +10,7 @@ mod area;
 mod artifacts;
 mod audit;
 mod broker;
+mod github;
 mod lease;
 mod node;
 mod restart;
@@ -40,5 +41,6 @@ pub fn catalog() -> Vec<Probe<FaultArea>> {
         broker::audit_outage_scenario(),
         workspace::key_vault_outage_scenario(),
         artifacts::scenario(),
+        github::scenario(),
     ]
 }
