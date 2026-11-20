@@ -7,9 +7,13 @@
 //!   broker's compare-and-swap stores (ADR-026, ADR-027) in one blob each,
 //!   shared by every broker that names it.
 //!
+//! - [`BlobAuditLog`] and [`BlobAuditSink`]: append-only, hash-chained
+//!   audit in append blobs under an immutability policy (ADR-049).
+//!
 //! Every failure is a sanitized [`AzureError`]; no error, `Debug` output,
 //! or log carries a token or stored state.
 
+mod audit;
 mod blob;
 mod endpoint;
 mod error;
@@ -19,8 +23,13 @@ mod snapshot;
 pub mod testing;
 mod token;
 
+pub use audit::{
+    AUDIT_RECORD_VERSION, BlobAuditLog, BlobAuditSink, ChainError, MAX_AUDIT_RECORD_BYTES,
+    MAX_SEGMENT_RECORDS, SegmentSummary, verify_segment,
+};
 pub use blob::{
-    BLOB_API_VERSION, BLOB_TIMEOUT, BlobContainer, ETag, Precondition, PutOutcome, StoredBlob,
+    AppendOutcome, BLOB_API_VERSION, BLOB_TIMEOUT, BlobContainer, ETag, MAX_APPEND_BLOCK_BYTES,
+    Precondition, PutOutcome, StoredBlob,
 };
 pub use endpoint::BlobName;
 pub use error::{AzureError, AzureErrorKind};

@@ -23,7 +23,7 @@ use std::{
 use bytes::Bytes;
 use http::{
     HeaderValue, Method, Request, Response, StatusCode,
-    header::{AUTHORIZATION, CONTENT_TYPE, ETAG, IF_MATCH, IF_NONE_MATCH},
+    header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, ETAG, IF_MATCH, IF_NONE_MATCH},
 };
 use http_body_util::{BodyExt as _, Full, Limited};
 use hyper::{body::Incoming, service::service_fn};
@@ -89,12 +89,21 @@ pub enum BlobFault {
     /// Once: before the next write is applied, another writer replaces the
     /// blob with these bytes, so the write's precondition no longer holds.
     RaceNextWrite(Vec<u8>),
+    /// Once: the next append lands, but its reply is lost (`503`).
+    LoseAppendReply,
+    /// Once: another writer appends these bytes before the next append.
+    RaceNextAppend(Vec<u8>),
 }
 
 #[derive(Default)]
 struct BlobState {
     containers: BTreeSet<String>,
     blobs: BTreeMap<String, (Bytes, u64)>,
+    /// Committed blocks of each append blob.
+    appends: BTreeMap<String, u64>,
+    /// A time-based immutability policy with protected appends: blobs can
+    /// be created and appended to, never overwritten or deleted.
+    immutable: bool,
     fault: BlobFault,
 }
 
@@ -181,6 +190,25 @@ impl FakeBlobService {
         );
     }
 
+    /// Applies a time-based immutability policy that allows appends.
+    pub fn set_immutable(&self, immutable: bool) {
+        self.shared.state().immutable = immutable;
+    }
+
+    /// The names of the blobs in `container` under `prefix`, in order.
+    #[must_use]
+    pub fn names(&self, container: &str, prefix: &str) -> Vec<String> {
+        let start = format!("{container}/{prefix}");
+        let strip = format!("{container}/");
+        self.shared
+            .state()
+            .blobs
+            .keys()
+            .filter(|key| key.starts_with(&start))
+            .filter_map(|key| key.strip_prefix(&strip).map(str::to_owned))
+            .collect()
+    }
+
     /// Reads a blob directly.
     #[must_use]
     pub fn get_raw(&self, container: &str, name: &str) -> Option<Vec<u8>> {
@@ -239,13 +267,22 @@ async fn blob(shared: &Shared, request: Request<Incoming>) -> Response<Full<Byte
     let Some((container, _name)) = path.split_once('/') else {
         return refuse(StatusCode::BAD_REQUEST, "InvalidUri");
     };
+    // Azure refuses a write that does not state its length, even an empty
+    // one.
+    if request.method() == Method::PUT && request.headers().get(CONTENT_LENGTH).is_none() {
+        return refuse(StatusCode::LENGTH_REQUIRED, "MissingContentLengthHeader");
+    }
     let known = shared.state().containers.contains(container);
     if !known || fault == BlobFault::ContainerMissing {
         return refuse(StatusCode::NOT_FOUND, "ContainerNotFound");
     }
     match *request.method() {
         Method::GET => read(shared, &path, &fault),
+        Method::PUT if request.uri().query() == Some("comp=appendblock") => {
+            append(shared, &path, request).await
+        }
         Method::PUT => write(shared, &path, request).await,
+        Method::DELETE => delete(shared, &path),
         _ => refuse(StatusCode::METHOD_NOT_ALLOWED, "UnsupportedHttpVerb"),
     }
 }
@@ -265,13 +302,97 @@ fn read(shared: &Shared, path: &str, fault: &BlobFault) -> Response<Full<Bytes>>
     response
 }
 
+fn delete(shared: &Shared, path: &str) -> Response<Full<Bytes>> {
+    let mut state = shared.state();
+    if state.immutable {
+        return refuse(StatusCode::CONFLICT, "BlobImmutableDueToPolicy");
+    }
+    state.appends.remove(path);
+    if state.blobs.remove(path).is_none() {
+        return refuse(StatusCode::NOT_FOUND, "BlobNotFound");
+    }
+    let mut response = Response::new(Full::new(Bytes::new()));
+    *response.status_mut() = StatusCode::ACCEPTED;
+    response
+}
+
+async fn append(shared: &Shared, path: &str, request: Request<Incoming>) -> Response<Full<Bytes>> {
+    let Some(position) = request
+        .headers()
+        .get("x-ms-blob-condition-appendpos")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|text| text.parse::<u64>().ok())
+    else {
+        return refuse(StatusCode::BAD_REQUEST, "UnconditionalAppendRefusedByFake");
+    };
+    let Ok(body) = Limited::new(request.into_body(), MAX_FAKE_BODY_BYTES)
+        .collect()
+        .await
+    else {
+        return refuse(StatusCode::PAYLOAD_TOO_LARGE, "RequestBodyTooLarge");
+    };
+    let body = body.to_bytes();
+    let mut state = shared.state();
+    if !state.appends.contains_key(path) {
+        return refuse(StatusCode::NOT_FOUND, "BlobNotFound");
+    }
+    let lose_reply = match std::mem::take(&mut state.fault) {
+        BlobFault::RaceNextAppend(other) => {
+            push_block(shared, &mut state, path, &other);
+            false
+        }
+        BlobFault::LoseAppendReply => true,
+        other => {
+            state.fault = other;
+            false
+        }
+    };
+    let end = state
+        .blobs
+        .get(path)
+        .map_or(0, |(bytes, _etag)| bytes.len() as u64);
+    if end != position {
+        return refuse(
+            StatusCode::PRECONDITION_FAILED,
+            "AppendPositionConditionNotMet",
+        );
+    }
+    let blocks = push_block(shared, &mut state, path, &body);
+    if lose_reply {
+        return refuse(StatusCode::SERVICE_UNAVAILABLE, "ServerBusy");
+    }
+    let mut response = Response::new(Full::new(Bytes::new()));
+    *response.status_mut() = StatusCode::CREATED;
+    let headers = response.headers_mut();
+    headers.insert("x-ms-blob-append-offset", HeaderValue::from(position));
+    headers.insert("x-ms-blob-committed-block-count", HeaderValue::from(blocks));
+    response
+}
+
+/// Appends one block and returns the committed block count.
+fn push_block(shared: &Shared, state: &mut BlobState, path: &str, block: &[u8]) -> u64 {
+    let etag = shared.next_etag.fetch_add(1, Ordering::SeqCst);
+    let mut content = state
+        .blobs
+        .get(path)
+        .map_or_else(Vec::new, |(bytes, _etag)| bytes.to_vec());
+    content.extend_from_slice(block);
+    state
+        .blobs
+        .insert(path.to_owned(), (Bytes::from(content), etag));
+    let blocks = state.appends.get(path).copied().unwrap_or(0) + 1;
+    state.appends.insert(path.to_owned(), blocks);
+    shared.writes.fetch_add(1, Ordering::SeqCst);
+    blocks
+}
+
 async fn write(shared: &Shared, path: &str, request: Request<Incoming>) -> Response<Full<Bytes>> {
-    if request
+    let blob_type = request
         .headers()
         .get("x-ms-blob-type")
-        .map(HeaderValue::as_bytes)
-        != Some(b"BlockBlob")
-    {
+        .map(HeaderValue::as_bytes);
+    let append_blob = blob_type == Some(b"AppendBlob");
+    if blob_type != Some(b"BlockBlob") && !append_blob {
         return refuse(StatusCode::BAD_REQUEST, "MissingRequiredHeader");
     }
     let absent = request
@@ -298,6 +419,9 @@ async fn write(shared: &Shared, path: &str, request: Request<Incoming>) -> Respo
             .insert(path.to_owned(), (Bytes::from(other), etag));
     }
     let current = state.blobs.get(path).map(|(_bytes, etag)| *etag);
+    if current.is_some() && state.immutable {
+        return refuse(StatusCode::CONFLICT, "BlobImmutableDueToPolicy");
+    }
     match (current, absent, matches) {
         (Some(_current), true, _) => return refuse(StatusCode::CONFLICT, "BlobAlreadyExists"),
         (Some(current), false, Some(matches)) if etag_value(current) == matches => {}
@@ -306,6 +430,11 @@ async fn write(shared: &Shared, path: &str, request: Request<Incoming>) -> Respo
     }
     let etag = shared.next_etag.fetch_add(1, Ordering::SeqCst);
     state.blobs.insert(path.to_owned(), (body, etag));
+    if append_blob {
+        state.appends.insert(path.to_owned(), 0);
+    } else {
+        state.appends.remove(path);
+    }
     shared.writes.fetch_add(1, Ordering::SeqCst);
     let mut response = Response::new(Full::new(Bytes::new()));
     *response.status_mut() = StatusCode::CREATED;
