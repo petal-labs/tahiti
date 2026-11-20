@@ -384,5 +384,9 @@ fn the_config_schema_is_closed_and_every_workload_is_bounded() {
             .code(),
         BenchErrorCode::InvalidConfig
     );
-    assert!(BenchConfig::from_json(include_bytes!("../../../runtime/benchmark.json")).is_ok());
+    // Read at run time, so the workspace still compiles where only crates/
+    // is copied, as the unsafe-code gate does.
+    let checked_in =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime/benchmark.json");
+    assert!(BenchConfig::load(&checked_in).is_ok());
 }
