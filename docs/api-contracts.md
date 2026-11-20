@@ -33,7 +33,8 @@ ADR-003).
 
 The `tahiti` service implements this protocol (ADR-047). The Rust client is
 tested against it in `crates/tahiti/tests/service.rs`, and both clients also
-replay the golden exchanges. Deploying the service is still open (blocker B1).
+replay the golden exchanges. Both clients also pass every operation against
+a deployed service (`runtime/evidence/azure-2026-11-20-control-plane-service.json`).
 
 ## Compatibility rules
 

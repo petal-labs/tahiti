@@ -58,13 +58,13 @@ plan. Their enforced parts live in the repository ADRs listed here.
 | [ADR-038](adr/038-protocol-clients.md) | Versioned Go and Rust protocol clients | Phase 7 gate ([#50](https://github.com/petal-labs/tahiti/issues/50)), `scripts/verify-phase7-gate.sh`; `Protocol interoperability` job | None |
 | [ADR-039](adr/039-petalflow-lifecycle-nodes.md) | Deterministic PetalFlow sandbox lifecycle nodes | Phase 7 gate ([#50](https://github.com/petal-labs/tahiti/issues/50)), `scripts/verify-phase7-gate.sh` | B4 |
 | [ADR-040](adr/040-governed-computer-tools.md) | Governed PetalFlow exec and file tools | Phase 7 gate ([#50](https://github.com/petal-labs/tahiti/issues/50)), `scripts/verify-phase7-gate.sh` | None |
-| [ADR-041](adr/041-lease-fenced-durable-resume.md) | Lease-fenced durable resume | Phase 7 gate ([#50](https://github.com/petal-labs/tahiti/issues/50)), `scripts/verify-phase7-gate.sh` | B1, B2 |
+| [ADR-041](adr/041-lease-fenced-durable-resume.md) | Lease-fenced durable resume | Phase 7 gate ([#50](https://github.com/petal-labs/tahiti/issues/50)), `scripts/verify-phase7-gate.sh` | B2 |
 | [ADR-042](adr/042-cortex-namespace-broker.md) | Cortex namespace authorization through a memory broker | Phase 7 gate ([#50](https://github.com/petal-labs/tahiti/issues/50)), `scripts/verify-phase7-gate.sh` | B2 |
 | [ADR-043](adr/043-telemetry-schema.md) | Tahiti telemetry schema v1 and PetalFlow trace mapping | Phase 7 gate ([#50](https://github.com/petal-labs/tahiti/issues/50)), `scripts/verify-phase7-gate.sh`; `tests/telemetry_contract.sh` | B2 |
 | [ADR-044](adr/044-image-supply-chain-admission.md) | Image supply-chain admission and evidence | Supply-chain admission ([#51](https://github.com/petal-labs/tahiti/issues/51)); `tests/supply_chain_contract.sh`; `Supply-chain evidence` job | B2, B4 |
 | [ADR-045](adr/045-cross-tenant-red-team.md) | Automated cross-tenant red-team suite | Cross-tenant red team ([#53](https://github.com/petal-labs/tahiti/issues/53)); `Run cross-tenant red-team suite` step | None |
 | [ADR-046](adr/046-failure-and-disaster-recovery.md) | Failure and disaster-recovery fault suite | Failure and recovery ([#54](https://github.com/petal-labs/tahiti/issues/54)); `Run failure and recovery suite` step | None |
-| [ADR-047](adr/047-control-plane-service.md) | Control-plane service | Control-plane service ([#142](https://github.com/petal-labs/tahiti/issues/142)); `cargo test -p tahiti`; `tests/control_plane_contract.sh` | B1, B3, R1 |
+| [ADR-047](adr/047-control-plane-service.md) | Control-plane service | Control-plane service ([#142](https://github.com/petal-labs/tahiti/issues/142)); `cargo test -p tahiti`; `tests/control_plane_contract.sh` | B3, B8, R1 |
 
 ## Release gates
 
@@ -76,6 +76,7 @@ plan. Their enforced parts live in the repository ADRs listed here.
 | Cross-tenant red team (TH-08.3) | Closed: #53 | `docs/security/red-team.md`; CI suite step |
 | Failure and disaster recovery (TH-08.4) | Closed: #54 | `docs/recovery.md`; CI suite step |
 | Capacity and performance (TH-08.5) | Closed: #55 | `docs/capacity-performance.md`; `runtime/evidence/azure-2026-11-19-capacity.json` |
+| Control-plane service (TH-08.7) | Closed: #142 | ADR-047; `tests/control_plane_contract.sh`; `runtime/evidence/azure-2026-11-20-control-plane-service.json` |
 | Release documentation and fresh-cluster validation (TH-08.6) | #56 | This document set; `runtime/evidence/azure-2026-11-20-fresh-install.json` |
 | Phase 8 release gate and security sign-off | Open: #57 | Requires every row above, plus [`release-blockers.md`](release-blockers.md) resolved or accepted |
 

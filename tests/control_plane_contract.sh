@@ -83,6 +83,22 @@ assert_contains scripts/verify-default-install.sh 'pass control_plane_rbac'
 assert_contains crates/tahiti-client/tests/live_service.rs 'fn every_operation_against_the_deployed_service'
 assert_contains protocol/go/client/live_test.go 'func TestEveryOperationAgainstTheDeployedService'
 
+# A cluster built from the guide served both clients through the service.
+readonly EVIDENCE=runtime/evidence/azure-2026-11-20-control-plane-service.json
+command -v jq >/dev/null || fail 'jq is not on PATH'
+jq -e '.passed == true and ([.steps[] | select(.outcome != "passed")] | length == 0)' \
+  "${ROOT_DIR}/${EVIDENCE}" >/dev/null || fail 'the deployed service validation did not pass'
+for step in install_service default_install default_install_negative rust_client go_client reconciliation \
+  kata_qualification red_team recovery; do
+  jq -e --arg step "${step}" '[.steps[].step] | index($step) != null' "${ROOT_DIR}/${EVIDENCE}" >/dev/null ||
+    fail "the deployed service validation did not run ${step}"
+done
+jq -e '.default_install.checks | index("control_plane_rbac") != null' "${ROOT_DIR}/${EVIDENCE}" >/dev/null ||
+  fail 'the deployed service RBAC was not checked'
+if grep -Fq '| B1 |' "${ROOT_DIR}/docs/release-blockers.md"; then
+  fail 'B1 is still open in the register'
+fi
+
 assert_contains docs/recovery.md 'reconcile.interval_ms'
 assert_contains docs/configuration.md '## Service'
 assert_contains docs/release-checklist.md 'adr/047-control-plane-service.md'

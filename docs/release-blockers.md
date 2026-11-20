@@ -12,7 +12,6 @@ the same change.
 
 | ID | Blocker | Impact | Tracking | Owner | Status |
 | --- | --- | --- | --- | --- | --- |
-| B1 | The control-plane service is not deployed | The `tahiti` binary serves protocol 1.7 over mutual TLS (ADR-047), and the Rust client passes against it. Not yet: deployment manifests and RBAC, installation in `install.md`, the default-install check, and the Go client against the deployed service. | [#142](https://github.com/petal-labs/tahiti/issues/142) | Project maintainer | Open |
 | B2 | Production adapters are missing | The volume backend and keys, browser profile keys, artifact store and scanner, OAuth token resolver and connectors, approval and revocation stores, Cortex transport, telemetry exporter, attestation source, durable audit sinks, and PetalFlow binding store have only memory or test implementations. | [#143](https://github.com/petal-labs/tahiti/issues/143) | Project maintainer | Open |
 | B3 | Guest helper not delivered into a Kata sandbox | Phase 2 exec and file conformance, and live egress through the guest forwarder, are proven only outside Kata. | [#79](https://github.com/petal-labs/tahiti/issues/79) | Project maintainer | Open |
 | B4 | Release artifacts not admissible or published | Release images carry no signed attestations for admission, and the Go client module is unpublished. | [#144](https://github.com/petal-labs/tahiti/issues/144) | Project maintainer | Open |
@@ -31,6 +30,9 @@ These items closed with published evidence:
 - Cross-tenant red team: #53.
 - Failure and disaster recovery: #54.
 - Capacity and performance: #55.
+- The control-plane service (B1): #142. The `tahiti` service serves protocol
+  1.7 on a cluster built from `install.md`, and both clients pass against it
+  (`runtime/evidence/azure-2026-11-20-control-plane-service.json`).
 
 The release documentation and fresh-cluster validation (#56) close with this
 register.

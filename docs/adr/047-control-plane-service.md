@@ -134,6 +134,10 @@ audits, how the data plane reaches a guest, and when it reconciles.
   helper.
 - The egress proxy is not wired into the service: its guest forwarder
   depends on the same delivery (B3).
-- Still open for B1: the deployment manifests, RBAC, the installation in
-  `docs/install.md`, the default-install check, and the Go client against
-  the deployed service.
+- The deployment is one `Recreate` replica on a system node under the
+  restricted Pod Security Standard. Its account may only create, read, and
+  delete Sandboxes, read or create the isolation policy, and read the
+  `kata-qemu` RuntimeClass. `verify-default-install.sh` proves that by
+  impersonation. A cluster built from `install.md` passed this, and both
+  clients passed every operation against it
+  (`runtime/evidence/azure-2026-11-20-control-plane-service.json`).

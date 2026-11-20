@@ -1,9 +1,11 @@
 # Installing Tahiti
 
 This guide builds a Tahiti sandbox cluster and verifies it from scratch.
-Every component, version, and digest is pinned. The steps were validated on a
-fresh Azure cluster; that record is
-`runtime/evidence/azure-2026-11-20-fresh-install.json`.
+Every component, version, and digest is pinned. The steps were validated on
+fresh Azure clusters. The substrate's record is
+`runtime/evidence/azure-2026-11-20-fresh-install.json`, and the record for the
+control-plane service is
+`runtime/evidence/azure-2026-11-20-control-plane-service.json`.
 
 **What this installs.**
 
