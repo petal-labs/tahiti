@@ -1738,6 +1738,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "tahiti-cortex"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
+ "rustls-pki-types",
+ "serde_json",
+ "tahiti-auth",
+ "tahiti-azure",
+ "tahiti-broker",
+ "tahiti-manager",
+ "tahiti-memory",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
 name = "tahiti-credentials"
 version = "0.1.0"
 dependencies = [
@@ -1897,6 +1916,7 @@ dependencies = [
  "tahiti-auth",
  "tahiti-azure",
  "tahiti-broker",
+ "tahiti-cortex",
  "tahiti-credentials",
  "tahiti-driver",
  "tahiti-driver-k8s",
