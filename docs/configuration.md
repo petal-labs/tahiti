@@ -40,12 +40,18 @@ document.
 | `state.path` | The `FileStateStore` file |
 | `audit.control`, `audit.lifecycle`, `audit.exec`, `audit.runtime` | Four distinct append-only, owner-only JSONL files |
 | `kubernetes.namespace` | The sandbox namespace, a DNS label. The runtime is always the production Kata profile; no field selects another. |
+| `workspace_volumes` | Required in production (ADR-057). Five absolute paths: `disk_catalog` (the `DiskCatalog`, whose `namespace` must equal `kubernetes.namespace`), `key_catalog` (the `KeyCatalog`), `record_key` (the `RecordKey` file), `roots` (a PEM bundle trusted for Key Vault and Entra), and `audit` (a fifth append-only JSONL stream for volume decisions). Keys resolve through AKS workload identity. Without the section, sandboxes get an ephemeral workspace, which production refuses. |
 
 Every path is absolute, with no `.` or `..` component, and no two paths name
 the same file. At startup the service proves its TLS material, its identity
 policy, every audit file, the Kata `RuntimeClass` and namespace isolation,
 and its lease state, in that order. It refuses to start on the first
 failure.
+
+With workspace volumes, each sandbox mounts its workspace's claim at
+`/workspace`, attached to its lease before it is created and released only
+after reconciliation reaps it. A workspace runs one sandbox at a time; a
+second create there is refused as `lease_conflict` (ADR-057).
 
 | Limit | Value |
 | --- | --- |

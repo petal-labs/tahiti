@@ -162,8 +162,14 @@ kubectl create namespace tahiti-sandboxes
 
 The service runs as one replica on a system node, never on a sandbox node.
 It runs non-root, read-only, with every capability dropped. Its account can
-only create, read, and delete Sandboxes and read or create the isolation
-policy in `tahiti-sandboxes`, and read the `kata-qemu` RuntimeClass.
+only:
+- create, read, and delete Sandboxes, and read or create the isolation
+  policy, in `tahiti-sandboxes`;
+- read, create, and update workspace claims, create and delete their
+  checksum jobs, and list pods, in `tahiti-sandboxes` (ADR-056, ADR-057). It
+  can never delete a claim;
+- read the `kata-qemu` RuntimeClass, and read storage classes and
+  persistent volumes.
 
 1. **Build its image** on a build host from the repository root, and import
    it on the system node, as for the probe image below. Deploy it by its
@@ -201,21 +207,52 @@ policy in `tahiti-sandboxes`, and read the `kata-qemu` RuntimeClass.
    kubectl -n tahiti-system create configmap tahiti-config --from-file=config.json=<config.json>
    ```
 
-5. **Create its state directory** on the system node that holds its lease
+5. **Set up its workspace volumes** (ADR-056, ADR-057). Production refuses
+   to start without them. Each sandbox mounts its workspace's encrypted
+   claim at `/workspace`. In Azure:
+   - a Key Vault with purge protection, holding an RSA key per workspace key;
+   - a Disk Encryption Set per key, whose identity has `Key Vault Crypto
+     Service Encryption User` on the vault, and on which the cluster's
+     identity has `Reader`;
+   - a user-assigned managed identity with `Key Vault Reader` on the vault,
+     federated with `system:serviceaccount:tahiti-system:tahiti` through the
+     cluster's OIDC issuer.
+
+   In the cluster, a storage class per key on `disk.csi.azure.com`, naming
+   its Disk Encryption Set in `diskEncryptionSetID`, with `reclaimPolicy:
+   Retain` and `volumeBindingMode: WaitForFirstConsumer`. Then write the disk
+   catalog (namespace `tahiti-sandboxes`) and the key catalog, as
+   [`configuration.md`](configuration.md#workspace-volumes) and
+   [`configuration.md`](configuration.md#key-vault-keys) describe, and load
+   them with the roots trusted for Key Vault and Entra, and a fresh record
+   key:
+
+   ```sh
+   kubectl -n tahiti-system create configmap tahiti-volumes --from-file=disk-catalog.json=<disk catalog> --from-file=key-catalog.json=<key catalog> --from-file=roots.pem=<public roots>
+   head -c 48 /dev/urandom > record.key
+   kubectl -n tahiti-system create secret generic tahiti-volume-key --from-file=record.key=record.key
+   shred -u record.key
+   ```
+
+   The sandbox namespace must admit the checksum job's `DAC_READ_SEARCH`
+   capability, so it cannot enforce the `baseline` or `restricted` Pod
+   Security Standard.
+
+6. **Create its state directory** on the system node that holds its lease
    state and audit:
 
    ```sh
    sudo install -d -o 65532 -g 65532 -m 0700 /var/lib/tahiti
    ```
 
-6. **Install it**:
+7. **Install it**, with the managed identity's client ID:
 
    ```sh
-   ./deploy/service/install-service.sh "$(kubectl config current-context)" <image@sha256:...> <system-node>
+   ./deploy/service/install-service.sh "$(kubectl config current-context)" <image@sha256:...> <system-node> <client-id>
    ```
 
-The script refuses a tag, a sandbox node, or missing TLS material or
-configuration. The service itself refuses to start until it has proven its
+The script refuses a tag, a sandbox node, a malformed client ID, or missing
+TLS material, configuration, or workspace volume files. The service itself refuses to start until it has proven its
 TLS material, its identity bindings, its audit files, the Kata RuntimeClass
 and namespace isolation, and its lease state. Its logs name the first
 failure; they never name a path, identity, or secret.

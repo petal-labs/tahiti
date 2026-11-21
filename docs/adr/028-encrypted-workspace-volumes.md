@@ -3,6 +3,7 @@
 - Status: Accepted
 - Date: 2026-11-17
 - Amended: 2026-11-21 (an Azure Disk CSI backend, ADR-056, issue #160)
+- Amended: 2026-11-21 (the control plane's audited release, ADR-057, issue #169)
 
 ## Context
 
