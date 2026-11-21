@@ -1,0 +1,8 @@
+# Workspace probe for the live workspace mount validation (ADR-057): it
+# writes a fixed tree into /workspace once, then prints its digest and the
+# kernel it runs on. Build from the repository root:
+#   docker build -f deploy/images/workspace-probe/Containerfile -t <registry>/tahiti-workspace-probe .
+FROM docker.io/library/busybox@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
+COPY deploy/images/workspace-probe/probe.sh /probe.sh
+USER 65532:65532
+ENTRYPOINT ["/bin/sh", "/probe.sh"]
