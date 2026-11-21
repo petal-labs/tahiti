@@ -6,10 +6,20 @@ kind: ServiceAccount
 metadata:
   name: tahiti
   namespace: tahiti-system
+  annotations:
+    # The managed identity, federated with this account, that reads the
+    # workspace volume keys in Key Vault (ADR-050, ADR-057).
+    azure.workload.identity/client-id: TAHITI_WORKLOAD_IDENTITY_CLIENT_ID
 ---
-# Exactly what the driver calls, in the sandbox namespace only: create, read,
-# and UID-bound delete of Sandboxes, and create or verify the isolation
-# policy. No pods, exec, secrets, or list and watch.
+# Exactly what the driver and the workspace volumes call, in the sandbox
+# namespace only:
+# - create, read, and UID-bound delete of Sandboxes, and create or verify
+#   the isolation policy;
+# - read, create, and update workspace claims, which are never deleted
+#   (ADR-056);
+# - create and delete the read-only checksum jobs, and list pods to read a
+#   job's digest.
+# No pod creation, exec, secrets, watch, or patch.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -22,6 +32,15 @@ rules:
   - apiGroups: ["networking.k8s.io"]
     resources: ["networkpolicies"]
     verbs: ["create", "get"]
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims"]
+    verbs: ["get", "create", "update"]
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["create", "delete"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["list"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -56,6 +75,33 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
   name: tahiti-runtime-class
+subjects:
+  - kind: ServiceAccount
+    name: tahiti
+    namespace: tahiti-system
+---
+# The workspace volumes verify each claim's storage class and bound volume
+# (ADR-056).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: tahiti-workspace-volumes
+rules:
+  - apiGroups: ["storage.k8s.io"]
+    resources: ["storageclasses"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["persistentvolumes"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: tahiti-workspace-volumes
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: tahiti-workspace-volumes
 subjects:
   - kind: ServiceAccount
     name: tahiti
@@ -110,6 +156,7 @@ spec:
     metadata:
       labels:
         app.kubernetes.io/name: tahiti
+        azure.workload.identity/use: "true"
     spec:
       serviceAccountName: tahiti
       # The driver calls the Kubernetes API with this account's token.
@@ -165,6 +212,12 @@ spec:
               readOnly: true
             - name: state
               mountPath: /var/lib/tahiti
+            - name: workspace-volumes
+              mountPath: /etc/tahiti-volumes
+              readOnly: true
+            - name: workspace-volume-key
+              mountPath: /etc/tahiti-volume-key
+              readOnly: true
       volumes:
         - name: config
           configMap:
@@ -176,3 +229,12 @@ spec:
         - name: state
           persistentVolumeClaim:
             claimName: tahiti-state
+        # The disk and key catalogs, and the roots trusted for Key Vault and
+        # Entra (ADR-057).
+        - name: workspace-volumes
+          configMap:
+            name: tahiti-volumes
+        - name: workspace-volume-key
+          secret:
+            secretName: tahiti-volume-key
+            defaultMode: 0440
