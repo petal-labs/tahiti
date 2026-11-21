@@ -242,4 +242,11 @@ authenticates nothing.
 | Setting | Notes |
 | --- | --- |
 | Reference key | One per deployment, shared by PetalFlow and the Rust brokers. Rotating it breaks correlation, by design (ADR-043). |
-| `TelemetrySink` | Supplied by the deployment. Audit is written before telemetry. |
+| `TelemetrySink` | `OtlpLogExporter`, or another sink. Audit is written before telemetry. |
+| `OtlpConfig::new(endpoint, service_name)` | The collector's OTLP/HTTP origin, such as `https://otel-collector.observability:4318`: HTTPS, with no path, query, or credentials; records go to `/v1/logs`. `service_name` is 1 to 64 bytes of lowercase letters, digits, and `_ . -`. `with_bearer(tokens)` sends a bearer token. `with_queue_capacity` is 1 to `MAX_OTLP_QUEUE` (65,536), default 2,048; `with_batch_records` 1 to `MAX_OTLP_BATCH` (512); `with_flush_interval` up to 60 s, default 1 s; `with_timeout` per attempt, default `OTLP_TIMEOUT` (10 s). |
+| `OtlpLogExporter::start(config, roots)` | The only trusted roots (TLS 1.3). `emit` only queues; `stats()` counts `exported`, `failed`, `rejected`, and `queue_full`; `shutdown(timeout)` drains the queue (ADR-054). |
+
+Configure the collector's OTLP/HTTP receiver with TLS 1.3 and, for a shared
+collector, bearer authentication. Alert on a rising `failed` or `queue_full`:
+they are telemetry the exporter could not deliver. The audit still holds
+every decision.

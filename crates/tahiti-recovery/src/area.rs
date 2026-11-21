@@ -34,11 +34,13 @@ pub enum FaultArea {
     GitHubOutage,
     /// Cortex, or the authenticating proxy in front of it, fails.
     CortexOutage,
+    /// The OpenTelemetry collector fails, refuses the exporter, or stalls.
+    TelemetryOutage,
 }
 
 impl FaultArea {
     /// Every fault the suite must cover.
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::NodeLoss,
         Self::ManagerCrash,
         Self::BrokerOutage,
@@ -54,6 +56,7 @@ impl FaultArea {
         Self::ArtifactStoreOutage,
         Self::GitHubOutage,
         Self::CortexOutage,
+        Self::TelemetryOutage,
     ];
 }
 
@@ -75,6 +78,7 @@ impl SuiteArea for FaultArea {
             Self::ArtifactStoreOutage => "artifact-store-outage",
             Self::GitHubOutage => "github-outage",
             Self::CortexOutage => "cortex-outage",
+            Self::TelemetryOutage => "telemetry-outage",
         }
     }
 

@@ -1897,6 +1897,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "tahiti-otlp"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
+ "rustls-pki-types",
+ "serde_json",
+ "tahiti-azure",
+ "tahiti-telemetry",
+ "tokio",
+]
+
+[[package]]
 name = "tahiti-protocol"
 version = "0.1.0"
 dependencies = [
@@ -1923,8 +1938,10 @@ dependencies = [
  "tahiti-github",
  "tahiti-manager",
  "tahiti-memory",
+ "tahiti-otlp",
  "tahiti-protocol",
  "tahiti-red-team",
+ "tahiti-telemetry",
  "tahiti-threat-harness",
  "tahiti-workspace",
  "tokio",

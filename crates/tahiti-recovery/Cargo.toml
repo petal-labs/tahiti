@@ -21,8 +21,10 @@ tahiti-driver-k8s = { version = "0.1.0", path = "../tahiti-driver-k8s" }
 tahiti-github = { version = "0.1.0", path = "../tahiti-github", features = ["testing"] }
 tahiti-manager = { version = "0.1.0", path = "../tahiti-manager" }
 tahiti-memory = { version = "0.1.0", path = "../tahiti-memory" }
+tahiti-otlp = { version = "0.1.0", path = "../tahiti-otlp", features = ["testing"] }
 tahiti-protocol = { version = "0.1.0", path = "../tahiti-protocol" }
 tahiti-red-team = { version = "0.1.0", path = "../tahiti-red-team" }
+tahiti-telemetry = { version = "0.1.0", path = "../tahiti-telemetry" }
 tahiti-threat-harness = { version = "0.1.0", path = "../tahiti-threat-harness" }
 tahiti-workspace = { version = "0.1.0", path = "../tahiti-workspace" }
 sha2 = "0.10.9"

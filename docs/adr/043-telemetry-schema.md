@@ -2,6 +2,7 @@
 
 - Status: Accepted
 - Date: 2026-11-18
+- Amended: 2026-11-20 (Rust events are exported over OTLP, ADR-054, issue #157)
 
 ## Context
 
@@ -212,8 +213,9 @@ cargo test -p tahiti-broker -p tahiti-memory -p tahiti-browser -p tahiti-artifac
 - **Key management.** Operators provision one reference key per deployment,
   to both the PetalFlow worker and the Rust brokers. Rotating it breaks
   correlation across the rotation, by design.
-- **Not wired yet.** The Rust events are produced but not yet exported over
-  OTLP. A deployment supplies the `TelemetrySink`.
+- **Export.** ADR-054 adds `OtlpLogExporter`, a `TelemetrySink` that exports
+  the Rust events as OTLP/HTTP log records without ever blocking the audited
+  operation.
 - **No trace context.** No `traceparent` crosses the protocol. Rust events
   join PetalFlow traces through references, not span parents.
 - **Adding events.** New events or attributes need a schema change on both
