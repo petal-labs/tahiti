@@ -9,7 +9,8 @@ mod model;
 mod snapshot;
 
 pub use audit::{
-    MemoryVolumeAuditSink, VolumeAuditDecision, VolumeAuditError, VolumeAuditEvent, VolumeAuditSink,
+    FileVolumeAuditSink, MemoryVolumeAuditSink, VolumeAuditDecision, VolumeAuditError,
+    VolumeAuditEvent, VolumeAuditSink,
 };
 pub use backend::{
     MemoryWorkspaceVolumeBackend, VolumeBackendError, VolumeBackendErrorCode,

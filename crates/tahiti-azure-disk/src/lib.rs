@@ -17,7 +17,7 @@ mod record;
 #[cfg(feature = "testing")]
 pub mod testing;
 
-pub use backend::AzureDiskVolumeBackend;
+pub use backend::{AzureDiskVolumeBackend, workspace_claim};
 pub use config::{
     AZURE_DISK_DRIVER, AzureDiskConfig, DEFAULT_CHECKSUM_TIMEOUT, DEFAULT_READER_IMAGE,
     DISK_API_TIMEOUT, DiskCatalog, MAX_CHECKSUM_TIMEOUT, MAX_DISK_CATALOG_BYTES, MAX_DISK_CLASSES,

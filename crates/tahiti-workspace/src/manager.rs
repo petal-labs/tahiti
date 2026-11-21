@@ -164,6 +164,57 @@ where
             .map_err(map_detach_backend)
     }
 
+    /// Releases `compute_id`'s hold on the tenant and workspace's volume,
+    /// for the control plane once that compute is gone, such as after
+    /// reconciliation reaps its sandbox (ADR-057).
+    ///
+    /// No caller credential is needed: the control plane is the only
+    /// caller, and releasing never reads or exposes the volume. The release
+    /// is audited before the detach. A volume that does not exist, has no
+    /// holder, or is held by another compute is left unchanged, so a
+    /// retried release is a no-op.
+    ///
+    /// # Errors
+    ///
+    /// Invalid identifiers, cancellation, and clock, audit, or backend
+    /// uncertainty fail closed with the compute still holding the volume.
+    pub fn release(
+        &self,
+        tenant: &str,
+        workspace: &str,
+        compute_id: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<(), WorkspaceVolumeError> {
+        validate_compute_id(compute_id)?;
+        let scope = WorkspaceScope::from_parts(tenant, workspace)
+            .map_err(|()| WorkspaceVolumeError::invalid_request())?;
+        let target = WorkspaceVolumeTarget::new(&scope);
+        require_not_cancelled(cancellation)?;
+        let now = self
+            .clock
+            .now_unix_ms()
+            .map_err(|_error| clock_unavailable())?;
+        let holder = match self.backend.holder(target.volume_id()) {
+            Ok(holder) => holder,
+            Err(error) if error.code() == VolumeBackendErrorCode::NotFound => return Ok(()),
+            Err(error) => return Err(map_detach_backend(error)),
+        };
+        if holder.as_deref() != Some(compute_id) {
+            return Ok(());
+        }
+        self.record(
+            VolumeAuditDecision::DetachAuthorized,
+            &scope,
+            &target,
+            Some(compute_id),
+            now,
+        )?;
+        require_not_cancelled(cancellation)?;
+        self.backend
+            .detach(target.volume_id(), compute_id)
+            .map_err(map_detach_backend)
+    }
+
     fn authorized_scope(
         &self,
         authorization: &AuthorizationContext,
