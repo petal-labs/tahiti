@@ -20,6 +20,7 @@ mod restart;
 mod support;
 mod telemetry;
 mod workspace;
+mod workspace_mount;
 
 pub use area::FaultArea;
 pub use broker::OAUTH_TOKEN;
@@ -50,5 +51,6 @@ pub fn catalog() -> Vec<Probe<FaultArea>> {
         telemetry::scenario(),
         registry::scenario(),
         azure_disk::scenario(),
+        workspace_mount::scenario(),
     ]
 }
