@@ -1,0 +1,85 @@
+{
+  "schema_version": 1,
+  "captured_at": "2026-11-21",
+  "issue": "https://github.com/petal-labs/tahiti/issues/169",
+  "decision": "docs/adr/057-sandbox-workspace-mounts.md",
+  "mode": "production",
+  "environment": {
+    "provider": "azure",
+    "region": "westus2",
+    "lifetime": "a resource group created for the run and deleted after it",
+    "aks": {
+      "kubernetes": "v1.36.5",
+      "network_plugin": "kubenet",
+      "system_pool": "1 x Standard_D2s_v5",
+      "sandbox_pool": "2 x Standard_D4s_v5 (amd64, nested virtualization), tainted tahiti.dev/sandbox=true:NoSchedule and labelled katacontainers.io/kata-runtime-host=true",
+      "host_kernel": "6.8.0-1073-azure",
+      "oidc_issuer": true,
+      "workload_identity": true
+    },
+    "kata": "kata-deploy chart 4.3.1, checksum-verified as deploy/cluster/install-addons.sh pins it, on the sandbox nodes only; RuntimeClass kata-qemu",
+    "agent_sandbox": "scripts/install-agent-sandbox.sh",
+    "network_baseline": "deploy/node/install-sandbox-deny.sh on each sandbox node, which reported 'Baseline loaded and verified' before the node was labelled tahiti.dev/network-baseline=v1",
+    "key_vault": "RBAC, soft delete, purge protection, 7-day retention; an RSA 3072 key",
+    "disk_encryption_set": "EncryptionAtRestWithCustomerKey, holding the catalog's key version",
+    "service": {
+      "image": "built by ACR from deploy/images/tahiti/Containerfile at this branch, linux/amd64",
+      "installed_by": "deploy/service/install-service.sh with the workload identity client ID",
+      "configuration": "deploy/service/config.example.json with workspace_volumes, one identity for tenant-live/workspace-live",
+      "identity": "the tahiti service account, federated with a managed identity that has Key Vault Reader",
+      "restarts": 0
+    },
+    "probe_image": "deploy/images/workspace-probe, built by ACR, digest-pinned in the sandbox spec",
+    "client": "crates/tahiti-client over mutual TLS through a port-forward, with a one-day PKI made for the run"
+  },
+  "default_install": {
+    "checks": [
+      "runtime_classes",
+      "sandbox_nodes",
+      "controller_placement",
+      "sandbox_namespace",
+      "metrics_api",
+      "control_plane_service",
+      "control_plane_rbac"
+    ],
+    "passed": true,
+    "deviation": "run with its 'a RuntimeClass selects runc' check skipped: AKS's addon manager reconciles a runc RuntimeClass, so it cannot be removed. Every other check, the service account's exact bindings and impersonation checks included, passed unchanged."
+  },
+  "live_test": {
+    "test": "crates/tahiti-client/tests/live_workspace.rs::a_workspace_survives_replacement_on_another_kata_node",
+    "passed": true,
+    "elapsed_s": 49.05,
+    "results": {
+      "first_sandbox": "ready in 14.0 s on aks-sandbox-33122234-vmss000000, RuntimeClass kata-qemu, guest kernel 6.18.56; the probe found the tree an earlier run wrote",
+      "second_sandbox_in_the_workspace": "lease_conflict while the first held the volume",
+      "replacement": "admitted on its second attempt, after reconciliation reaped the first sandbox and released the volume; ready in 34.0 s on aks-sandbox-33122234-vmss000001 with the first node cordoned, RuntimeClass kata-qemu",
+      "digest": "92ccb6d44ee9f516477a3935758f9a4a6fbfb0b753213e24e2fa8589623a729c",
+      "digests_identical_across_sandboxes": true
+    },
+    "earlier_run": "the probe wrote the tree in a sandbox of the previous service image on aks-sandbox-33122234-vmss000000 and reported the same digest, so the workspace also survived a service rollout"
+  },
+  "cross_checks": {
+    "azure_disk": "EncryptionAtRestWithCustomerKey through des-live, whose active key is the catalog's key version",
+    "claim": "ReadWriteOncePod, no holder after the final release, attach count 4",
+    "volume_audit": "82 events: 39 claim_authorized, 39 attach_authorized (recorded before each attempt, retries included), 4 detach_authorized; no key reference",
+    "sandboxes_left": 0
+  },
+  "findings": [
+    "A create refused because the workspace volume was held marked its lease failed, so the refused sandbox ID stayed reserved until that lease expired and a retry with a new key kept getting lease_conflict. The service now releases the claim on a refusal; a service test reproduces it and fails without the fix.",
+    "AKS reconciles a runc RuntimeClass, which the production install check forbids. The driver always pins kata-qemu; refusing a runc sandbox at admission belongs to #174.",
+    "az acr build walks the whole context before applying .dockerignore, so a context with a 57 GB target directory stalls; the images were built from a copy of the context without target, .git, and .advisory-db."
+  ],
+  "not_covered": [
+    "The guest helper's view of /workspace: no guest helper runs in a Kata sandbox yet (B3, #79).",
+    "Volume API outages; covered by the in-process clusters and FAULT-STORAGE-003."
+  ],
+  "teardown": {
+    "aks_deleted": true,
+    "resource_group_deleted": true,
+    "node_resource_group_deleted": true,
+    "key_vault": "soft-deleted under purge protection; it purges itself when the 7-day retention ends",
+    "listening_ports": 0,
+    "pki_record_key_kubeconfig_and_context_deleted": true
+  },
+  "passed": true
+}
