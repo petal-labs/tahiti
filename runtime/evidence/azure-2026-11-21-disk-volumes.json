@@ -1,0 +1,90 @@
+{
+  "schema_version": 1,
+  "captured_at": "2026-11-21",
+  "issue": "https://github.com/petal-labs/tahiti/issues/160",
+  "decision": "docs/adr/056-azure-disk-workspace-volumes.md",
+  "mode": "production",
+  "environment": {
+    "provider": "azure",
+    "region": "westus2",
+    "lifetime": "a resource group created for the run and deleted after it",
+    "aks": {
+      "kubernetes": "v1.36.5",
+      "nodes": "2 x Standard_D2ps_v5 (arm64), Ubuntu",
+      "oidc_issuer": true,
+      "workload_identity": true,
+      "azure_disk_csi": "mcr.microsoft.com/oss/v2/kubernetes-csi/azuredisk-csi:v1.34.7-7"
+    },
+    "key_vault": {
+      "rbac_authorization": true,
+      "soft_delete": true,
+      "purge_protection": true,
+      "retention_days": 7,
+      "key": "RSA 3072, pinned version in both catalogs"
+    },
+    "disk_encryption_set": {
+      "encryption_type": "EncryptionAtRestWithCustomerKey",
+      "identity": "system-assigned, Key Vault Crypto Service Encryption User on the vault",
+      "cluster_access": "the AKS cluster identity has Reader on the Disk Encryption Set"
+    },
+    "storage_class": {
+      "provisioner": "disk.csi.azure.com",
+      "parameters": "skuName StandardSSD_LRS and the Disk Encryption Set's diskEncryptionSetID",
+      "reclaim_policy": "Retain",
+      "binding": "WaitForFirstConsumer"
+    },
+    "control_plane_identity": {
+      "service_account": "tahiti-workspaces/tahiti-volumes, federated with a user-assigned managed identity that has Key Vault Reader on the vault",
+      "kubernetes_access": "exactly ADR-056's RBAC, plus a test-only role to create, read, and delete the writer pod and to patch one claim",
+      "record_key": "48 random bytes in a Secret mounted into the runner, deleted with the cluster"
+    },
+    "runner": {
+      "image": "docker.io/library/debian@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc",
+      "binary": "crates/tahiti-azure-disk/tests/live_aks.rs built for linux/arm64 in rust:1.100.0-slim-bookworm",
+      "roots": "the macOS system bundle, mounted from a ConfigMap"
+    },
+    "reader_image": "docker.io/library/busybox@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec"
+  },
+  "live_test": {
+    "test": "crates/tahiti-azure-disk/tests/live_aks.rs::a_workspace_disk_round_trips_on_aks",
+    "passed": true,
+    "elapsed_s": 77.5,
+    "results": {
+      "claim_and_attach": "through workload identity, Key Vault, and the in-cluster service account, in 1.2 s",
+      "write": "a writer pod provisioned the disk, attached it, and wrote the fixture tree in 66.5 s",
+      "bound_volume": "disk.csi.azure.com, carrying diskEncryptionSetID in its CSI attributes",
+      "record_verifies_encrypted": true,
+      "checksum": "the detached checksum job read the real disk in 3.9 s and reported c55442219b9f20b799c9e44821c5e308adadb6eafe000cc6eae287ae67126f8f",
+      "checksum_matches_written_tree": true,
+      "restore": "attached to replacement compute in 5.1 s",
+      "relabelled_claim": "Integrity"
+    }
+  },
+  "cross_checks": {
+    "azure_disk": "EncryptionAtRestWithCustomerKey with the Disk Encryption Set, which holds exactly the catalog's key version",
+    "second_pod": "Pending: 0/2 nodes are available: 2 node(s) unavailable due to PersistentVolumeClaim with ReadWriteOncePod access mode already in-use by another pod",
+    "claims": "both ReadWriteOncePod on tahiti-ws-live, with no holder after the run",
+    "volume": "Retain, bound to the workspace claim",
+    "checksum_jobs_left": 0,
+    "workload_identity": "the webhook injected AZURE_AUTHORITY_HOST, AZURE_CLIENT_ID, AZURE_FEDERATED_TOKEN_FILE, and AZURE_TENANT_ID"
+  },
+  "findings": [
+    "Azure reports the Disk Encryption Set's resource group in upper case on the disk, so resource IDs must be compared case-insensitively, as the backend does.",
+    "The Azure Disk CSI driver carries the storage class's diskEncryptionSetID into the bound volume's CSI attributes, which the record check requires.",
+    "This is the first live run of WorkloadIdentity: earlier evidence clusters had no AKS OIDC issuer. runtime/evidence/oci-2026-11-21-acr-attestation-source.json wrongly said it had a live run, and is corrected."
+  ],
+  "not_covered": [
+    "Mounting the claim into a sandbox pod: the Kubernetes driver still mounts an emptyDir at /workspace.",
+    "Key rotation and disk re-encryption, which ADR-028 leaves to a separately audited operation.",
+    "API outages and unreadable disks; covered by the in-process cluster and FAULT-STORAGE-002."
+  ],
+  "teardown": {
+    "aks_deleted": true,
+    "resource_group_deleted": true,
+    "node_resource_group_deleted": true,
+    "key_vault": "soft-deleted under purge protection; it purges itself when the 7-day retention ends",
+    "listening_ports": 0,
+    "kubeconfig_record_key_and_binary_deleted": true
+  },
+  "passed": true
+}

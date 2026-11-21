@@ -33,6 +33,8 @@ zeroize = "1.9.1"
 tahiti-auth = { version = "0.1.0", path = "../tahiti-auth" }
 tahiti-driver = { version = "0.1.0", path = "../tahiti-driver" }
 tahiti-manager = { version = "0.1.0", path = "../tahiti-manager" }
+rustls-pki-types = { version = "1.16.0", features = ["std"] }
+tokio = { version = "1.48.0", features = ["rt"] }
 
 [[test]]
 name = "azure_disk_backend"
@@ -40,6 +42,10 @@ required-features = ["testing"]
 
 [[test]]
 name = "reader_script"
+required-features = ["testing"]
+
+[[test]]
+name = "live_aks"
 required-features = ["testing"]
 
 [lints]
