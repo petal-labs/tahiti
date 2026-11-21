@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use tahiti_auth::{AuthorizationContext, IdentityBinding};
 use tahiti_driver::{
     CancellationToken, DriverErrorCode, LeasedSandboxDriver, ReconcileDriver, ReconcileTarget,
-    SandboxDriver, SandboxTarget,
+    SandboxDriver, SandboxTarget, WorkspaceMount,
 };
 use tahiti_manager::{
     FakeClock, LeaseManager, LeaseRequest, LeaseTarget, MemoryLifecycleAuditSink, MemoryStateStore,
@@ -540,6 +540,15 @@ impl FakeApi {
         let mut state = self.state.lock().expect("fake lock");
         state.resources.get_mut(name).expect("resource")["spec"]["podTemplate"]["spec"]["nodeSelector"] =
             selector;
+    }
+
+    fn resource(&self, name: &str) -> Value {
+        self.state.lock().expect("fake lock").resources[name].clone()
+    }
+
+    fn edit_pod(&self, name: &str, edit: &dyn Fn(&mut Value)) {
+        let mut state = self.state.lock().expect("fake lock");
+        edit(&mut state.resources.get_mut(name).expect("resource")["spec"]["podTemplate"]["spec"]);
     }
 
     fn set_uid(&self, name: &str, uid: &str) {
@@ -1177,4 +1186,191 @@ async fn preflight_proves_the_runtime_and_isolation_before_a_service_starts() {
         .preflight()
         .await
         .expect_err("a weakened isolation policy refuses to start");
+}
+
+fn mount(claim: &str) -> WorkspaceMount {
+    WorkspaceMount::new(claim).expect("mount")
+}
+
+#[tokio::test]
+async fn a_leased_sandbox_mounts_exactly_its_attached_workspace_claim() {
+    let api = Arc::new(FakeApi::default());
+    let driver = driver_for(api.clone());
+    let cancellation = CancellationToken::new();
+    let workload = spec("registry.test/workload@sha256:111");
+    driver
+        .create_leased_with_workspace(
+            &authorization(),
+            &workload,
+            "lease-1",
+            &mount("tahiti-ws-0123456789abcdef0123456789abcdef"),
+            &cancellation,
+        )
+        .await
+        .expect("create with workspace");
+    let name = api.only_name();
+    let resource = api.resource(&name);
+    let pod = &resource["spec"]["podTemplate"]["spec"];
+    assert_eq!(
+        pod["volumes"],
+        json!([
+            {"name": "workspace", "persistentVolumeClaim": {"claimName": "tahiti-ws-0123456789abcdef0123456789abcdef"}},
+            {"name": "tmp", "emptyDir": {"sizeLimit": "256Mi"}},
+        ])
+    );
+    assert_eq!(
+        pod["containers"][0]["volumeMounts"][0],
+        json!({"name": "workspace", "mountPath": "/workspace"})
+    );
+    assert_eq!(
+        pod["securityContext"]["fsGroupChangePolicy"],
+        "OnRootMismatch"
+    );
+    assert_eq!(
+        resource["metadata"]["labels"]["tahiti.dev/workspace-claim"],
+        "tahiti-ws-0123456789abcdef0123456789abcdef"
+    );
+
+    // A retry finds the same claim; a different claim, or none, conflicts.
+    driver
+        .create_leased_with_workspace(
+            &authorization(),
+            &workload,
+            "lease-1",
+            &mount("tahiti-ws-0123456789abcdef0123456789abcdef"),
+            &cancellation,
+        )
+        .await
+        .expect("idempotent retry");
+    let other = driver
+        .create_leased_with_workspace(
+            &authorization(),
+            &workload,
+            "lease-1",
+            &mount("tahiti-ws-ffffffffffffffffffffffffffffffff"),
+            &cancellation,
+        )
+        .await
+        .expect_err("another claim");
+    assert_eq!(other.code(), DriverErrorCode::Conflict);
+    let none = driver
+        .create_leased(&authorization(), &workload, "lease-1", &cancellation)
+        .await
+        .expect_err("no claim");
+    assert_eq!(none.code(), DriverErrorCode::Conflict);
+}
+
+type PodEdit = Box<dyn Fn(&mut Value)>;
+
+#[tokio::test]
+async fn a_sandbox_with_extra_swapped_or_missing_volumes_is_never_reported() {
+    let claim = "tahiti-ws-0123456789abcdef0123456789abcdef";
+    let tampers: [(&str, PodEdit); 6] = [
+        (
+            "an injected secret",
+            Box::new(|pod: &mut Value| {
+                pod["volumes"]
+                    .as_array_mut()
+                    .expect("volumes")
+                    .push(json!({"name": "token", "secret": {"secretName": "control-plane"}}));
+            }),
+        ),
+        (
+            "a swapped claim",
+            Box::new(|pod: &mut Value| {
+                pod["volumes"][0]["persistentVolumeClaim"]["claimName"] =
+                    json!("tahiti-ws-ffffffffffffffffffffffffffffffff");
+            }),
+        ),
+        (
+            "a read-only claim",
+            Box::new(|pod: &mut Value| {
+                pod["volumes"][0]["persistentVolumeClaim"]["readOnly"] = json!(true);
+            }),
+        ),
+        (
+            "an ephemeral workspace under a claim label",
+            Box::new(|pod: &mut Value| {
+                pod["volumes"][0] = json!({"name": "workspace", "emptyDir": {}});
+            }),
+        ),
+        (
+            "a missing workspace",
+            Box::new(|pod: &mut Value| {
+                pod["volumes"].as_array_mut().expect("volumes").remove(0);
+            }),
+        ),
+        (
+            "a projected volume as tmp",
+            Box::new(|pod: &mut Value| {
+                pod["volumes"][1] = json!({"name": "tmp", "projected": {"sources": []}});
+            }),
+        ),
+    ];
+    for (case, tamper) in tampers {
+        let api = Arc::new(FakeApi::default());
+        let driver = driver_for(api.clone());
+        let cancellation = CancellationToken::new();
+        driver
+            .create_leased_with_workspace(
+                &authorization(),
+                &spec("registry.test/workload@sha256:111"),
+                "lease-1",
+                &mount(claim),
+                &cancellation,
+            )
+            .await
+            .expect("create");
+        let name = api.only_name();
+        api.mark_ready(&name);
+        api.edit_pod(&name, &*tamper);
+        let error = driver
+            .status(&authorization(), &target(), &cancellation)
+            .await
+            .expect_err(case);
+        assert_eq!(error.code(), DriverErrorCode::Internal, "{case}");
+    }
+
+    // An ephemeral sandbox labelled with a claim is refused too.
+    let api = Arc::new(FakeApi::default());
+    let driver = driver_for(api.clone());
+    let cancellation = CancellationToken::new();
+    driver
+        .create(
+            &authorization(),
+            &spec("registry.test/workload@sha256:111"),
+            &cancellation,
+        )
+        .await
+        .expect("create");
+    let name = api.only_name();
+    api.set_label(&name, "tahiti.dev/workspace-claim", claim);
+    assert_eq!(
+        driver
+            .status(&authorization(), &target(), &cancellation)
+            .await
+            .expect_err("labelled ephemeral sandbox")
+            .code(),
+        DriverErrorCode::Internal
+    );
+}
+
+#[test]
+fn workspace_mounts_name_only_dns_labels() {
+    for claim in [
+        "",
+        "Tahiti-Ws",
+        "-tahiti",
+        "tahiti-",
+        "tahiti_ws",
+        "a.b",
+        &"a".repeat(64),
+    ] {
+        assert!(WorkspaceMount::new(claim).is_err(), "{claim:?}");
+    }
+    assert_eq!(mount("tahiti-ws-1").claim(), "tahiti-ws-1");
+    assert_eq!(
+        format!("{:?}", mount("tahiti-ws-1")),
+        "WorkspaceMount { redacted: true }"
+    );
 }

@@ -25,8 +25,12 @@ done
 grep -A1 'self.admit(spec, cancellation).await?;' "${ROOT_DIR}/${CRATE}/src/driver.rs" |
   grep -Fq 'self.inner.create(authorization, spec, cancellation).await' ||
   fail 'create is not admitted before the driver acts'
-[[ "$(grep -c 'self.admit(spec, cancellation).await?;' "${ROOT_DIR}/${CRATE}/src/driver.rs")" == 2 ]] ||
-  fail 'both create paths must be admitted'
+# Every create path, leased and with a workspace mount included, admits
+# first: one admission per create method.
+creates="$(grep -cE '^    fn create(_leased(_with_workspace)?)?<' "${ROOT_DIR}/${CRATE}/src/driver.rs")"
+admissions="$(grep -c 'self.admit(spec, cancellation).await?;' "${ROOT_DIR}/${CRATE}/src/driver.rs")"
+[[ "${creates}" -ge 3 && "${admissions}" == "${creates}" ]] ||
+  fail 'every create path must be admitted'
 # Signatures are verified strictly, and the trust policy is versioned.
 assert_contains "${CRATE}/src/attestation.rs" 'key.verify_strict(&signed'
 assert_contains "${CRATE}/src/policy.rs" 'pub const TRUST_POLICY_VERSION: u16 = 1;'
