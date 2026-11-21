@@ -11,6 +11,7 @@ use tahiti_azure_disk::{
     AzureDiskConfig, AzureDiskVolumeBackend, DEFAULT_READER_IMAGE, DiskCatalog, DiskErrorKind,
     MAX_DISK_CLASSES, READER_SCRIPT, RecordKey,
     testing::{ClusterFault, FakeCluster, ReaderBehavior, Resource, Tamper},
+    workspace_claim,
 };
 use tahiti_driver::CancellationToken;
 use tahiti_manager::FakeClock;
@@ -441,6 +442,56 @@ fn a_lost_disk_is_abandoned_and_only_its_holder_detaches() {
         .backend
         .detach(target.volume_id(), "compute-a")
         .expect("the holder detaches");
+}
+
+#[test]
+fn the_holder_is_read_from_the_claim_and_a_forged_one_is_refused() {
+    let fixture = Fixture::new();
+    let target = fixture.claim("workspace-a");
+    assert_eq!(
+        fixture.backend.holder(target.volume_id()).expect("holder"),
+        None
+    );
+    fixture
+        .backend
+        .attach(target.volume_id(), "lease-a")
+        .expect("attach");
+    assert_eq!(
+        fixture
+            .backend
+            .holder(target.volume_id())
+            .expect("holder")
+            .as_deref(),
+        Some("lease-a")
+    );
+    fixture.cluster.tamper(
+        target.volume_id(),
+        Tamper::Annotation("tahiti.dev/attached-compute", "lease-b".to_owned()),
+    );
+    assert_eq!(
+        fixture
+            .backend
+            .holder(target.volume_id())
+            .expect_err("forged")
+            .code(),
+        VolumeBackendErrorCode::Conflict
+    );
+    assert_eq!(
+        fixture
+            .backend
+            .holder(&format!("vol_{}", "f".repeat(32)))
+            .expect_err("unknown")
+            .code(),
+        VolumeBackendErrorCode::NotFound
+    );
+    assert_eq!(
+        workspace_claim(target.volume_id()),
+        Some(format!(
+            "tahiti-ws-{}",
+            target.volume_id().trim_start_matches("vol_")
+        ))
+    );
+    assert_eq!(workspace_claim("not-a-volume"), None);
 }
 
 #[test]

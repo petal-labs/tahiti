@@ -5,6 +5,7 @@ use tahiti_auth::AuthorizationContext;
 use tahiti_driver::{
     CancellationToken, DriverError, DriverFuture, LeasedSandboxDriver, ReconcileDriver,
     ReconcileFuture, ReconcileObservation, ReconcileTarget, SandboxDriver, SandboxTarget,
+    WorkspaceMount,
 };
 use tahiti_protocol::{SandboxSpec, SandboxState, SandboxStatus, negotiate};
 
@@ -191,7 +192,7 @@ impl KubernetesSandboxDriver {
         if !owns(&resource, authorization) {
             return Err(DriverError::not_found());
         }
-        if !spec_matches(&resource, spec, self.profile) {
+        if !spec_matches(&resource, spec, None, self.profile) {
             return Err(DriverError::internal());
         }
         Ok(status(version, &spec.sandbox_id, map_state(&resource)))
@@ -210,7 +211,7 @@ impl KubernetesSandboxDriver {
         if !is_hardened(&resource, self.profile) {
             return Err(DriverError::internal());
         }
-        if !spec_matches(&resource, spec, self.profile) {
+        if !spec_matches(&resource, spec, None, self.profile) {
             return Err(DriverError::conflict());
         }
         Ok(resource)
@@ -221,6 +222,7 @@ impl KubernetesSandboxDriver {
         authorization: &AuthorizationContext,
         spec: &SandboxSpec,
         lease_id: &str,
+        workspace: Option<&WorkspaceMount>,
         cancellation: &CancellationToken,
     ) -> Result<SandboxStatus, DriverError> {
         check_cancelled(cancellation)?;
@@ -233,7 +235,8 @@ impl KubernetesSandboxDriver {
             lease_id,
             &spec.sandbox_id,
         )?;
-        let manifest = render_leased_sandbox(authorization, spec, lease_id, self.profile)?;
+        let manifest =
+            render_leased_sandbox(authorization, spec, lease_id, workspace, self.profile)?;
         self.verify_runtime(&reconciliation_name(&target)).await?;
         self.ensure_isolation().await?;
         check_cancelled(cancellation)?;
@@ -251,7 +254,9 @@ impl KubernetesSandboxDriver {
         if !owns_reconciliation(&resource, &target) {
             return Err(DriverError::not_found());
         }
-        if !spec_matches(&resource, spec, self.profile) {
+        // A retry must find the same workspace mounted, or none if it asked
+        // for none.
+        if !spec_matches(&resource, spec, workspace, self.profile) {
             return Err(DriverError::conflict());
         }
         Ok(status(version, &spec.sandbox_id, map_state(&resource)))
@@ -377,7 +382,21 @@ impl LeasedSandboxDriver for KubernetesSandboxDriver {
         cancellation: &'a CancellationToken,
     ) -> DriverFuture<'a> {
         Box::pin(async move {
-            self.create_leased_inner(authorization, spec, lease_id, cancellation)
+            self.create_leased_inner(authorization, spec, lease_id, None, cancellation)
+                .await
+        })
+    }
+
+    fn create_leased_with_workspace<'a>(
+        &'a self,
+        authorization: &'a AuthorizationContext,
+        spec: &'a SandboxSpec,
+        lease_id: &'a str,
+        workspace: &'a WorkspaceMount,
+        cancellation: &'a CancellationToken,
+    ) -> DriverFuture<'a> {
+        Box::pin(async move {
+            self.create_leased_inner(authorization, spec, lease_id, Some(workspace), cancellation)
                 .await
         })
     }

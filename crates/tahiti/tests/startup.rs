@@ -6,8 +6,21 @@ mod support;
 use std::{path::Path, process::Command, sync::Arc};
 
 use serde_json::{Value, json};
-use support::{MARKER, Pki, TempDir, TestBackend, WORKLOAD_A, WORKLOAD_B};
-use tahiti::{NoGuestHelper, ServiceConfig, StartupError, prepare};
+use support::{MARKER, Pki, TempDir, TestBackend, TestVolumes, WORKLOAD_A, WORKLOAD_B};
+use tahiti::{NoGuestHelper, ServiceConfig, StartupError, WorkspaceVolumes, prepare};
+
+/// `document` with a workspace volumes section whose files live in `dir`.
+fn with_volumes(document: &Value, dir: &TempDir) -> Value {
+    let mut changed = document.clone();
+    changed["workspace_volumes"] = json!({
+        "disk_catalog": dir.join("disk-catalog.json"),
+        "key_catalog": dir.join("key-catalog.json"),
+        "record_key": dir.join("record.key"),
+        "roots": dir.join("roots.pem"),
+        "audit": dir.join("volume.jsonl"),
+    });
+    changed
+}
 
 /// A complete configuration whose files live in `dir`.
 fn document(dir: &TempDir, pki: &Pki) -> Value {
@@ -171,6 +184,7 @@ async fn the_service_starts_only_once_every_security_dependency_is_proven() {
             parse(&document).expect("config"),
             backend,
             Arc::new(NoGuestHelper),
+            None,
         )
         .await
     };
@@ -297,4 +311,98 @@ fn the_shipped_example_configuration_is_valid() {
     let config = ServiceConfig::load(&path).expect("the example the install guide starts from");
     assert_eq!(config.namespace(), "tahiti-sandboxes");
     assert_eq!(config.lease_duration_ms(), 900_000);
+}
+
+#[test]
+fn a_workspace_volumes_section_is_closed_and_complete() {
+    let dir = TempDir::new("volume-config");
+    let pki = Pki::new();
+    let valid = document(&dir, &pki);
+    parse(&with_volumes(&valid, &dir)).expect("a complete section");
+    let invalid = [
+        (
+            "relative volume catalog",
+            set(
+                &with_volumes(&valid, &dir),
+                "/workspace_volumes/disk_catalog",
+                json!("catalog.json"),
+            ),
+        ),
+        (
+            "volume audit shared with control",
+            set(
+                &with_volumes(&valid, &dir),
+                "/workspace_volumes/audit",
+                valid["audit"]["control"].clone(),
+            ),
+        ),
+        ("unknown volume field", {
+            let mut unknown = with_volumes(&valid, &dir);
+            unknown["workspace_volumes"]["extra"] = json!(true);
+            unknown
+        }),
+        (
+            "incomplete volumes",
+            remove(
+                &with_volumes(&valid, &dir),
+                "/workspace_volumes",
+                "record_key",
+            ),
+        ),
+    ];
+    for (name, document) in invalid {
+        assert!(parse(&document).is_err(), "{name} must be refused");
+    }
+}
+
+#[tokio::test]
+async fn workspace_volumes_start_only_when_configured_and_audited() {
+    let dir = TempDir::new("volume-startup");
+    let pki = Pki::new();
+    let valid = document(&dir, &pki);
+    let unwritable = dir.join("no-such-directory").join("volume.jsonl");
+    let healthy = || Arc::new(TestBackend::default());
+
+    // Workspace volumes are given exactly when the configuration names them,
+    // and their audit stream must be writable like the others.
+    let start_with = |document: Value, volumes: Option<Arc<dyn WorkspaceVolumes>>| async move {
+        prepare(
+            parse(&document).expect("config"),
+            healthy(),
+            Arc::new(NoGuestHelper),
+            volumes,
+        )
+        .await
+    };
+    let volumes = || Some(TestVolumes::new().volumes);
+    let configured = with_volumes(&valid, &dir);
+    start_with(configured.clone(), volumes())
+        .await
+        .expect("a service with workspace volumes");
+    for (name, document, volumes, expected) in [
+        (
+            "volumes without configuration",
+            valid.clone(),
+            volumes(),
+            StartupError::Configuration,
+        ),
+        (
+            "configuration without volumes",
+            configured.clone(),
+            None,
+            StartupError::Configuration,
+        ),
+        (
+            "unwritable volume audit",
+            set(&configured, "/workspace_volumes/audit", json!(unwritable)),
+            volumes(),
+            StartupError::Audit,
+        ),
+    ] {
+        let error = start_with(document, volumes)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{name} must not start"));
+        assert_eq!(error, expected, "{name}");
+    }
 }

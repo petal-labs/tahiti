@@ -23,5 +23,12 @@
     "exec": "/var/lib/tahiti/exec.jsonl",
     "runtime": "/var/lib/tahiti/runtime.jsonl"
   },
-  "kubernetes": { "namespace": "tahiti-sandboxes" }
+  "kubernetes": { "namespace": "tahiti-sandboxes" },
+  "workspace_volumes": {
+    "disk_catalog": "/etc/tahiti-volumes/disk-catalog.json",
+    "key_catalog": "/etc/tahiti-volumes/key-catalog.json",
+    "record_key": "/etc/tahiti-volume-key/record.key",
+    "roots": "/etc/tahiti-volumes/roots.pem",
+    "audit": "/var/lib/tahiti/volume.jsonl"
+  }
 }

@@ -2,6 +2,7 @@
 
 - Status: Accepted
 - Date: 2026-11-21
+- Amended: 2026-11-21 (sandboxes mount the claim, ADR-057, issue #169)
 
 ## Context
 
@@ -243,9 +244,8 @@ live_aks --ignored --nocapture
 
 ## Consequences
 
-- **Not wired into sandboxes yet.** The Kubernetes driver still mounts an
-  `emptyDir` at `/workspace`. Mounting the claim into the sandbox pod is a
-  separate step.
+- **Sandboxes mount the claim.** ADR-057 attaches each workspace's claim to
+  its sandbox's lease and mounts it at `/workspace`.
 - **The control plane needs Kubernetes access.** In the catalog's namespace
   it needs `get`, `create`, and `update` on persistent volume claims,
   `create` and `delete` on jobs, and `list` on pods. Cluster-wide, it needs

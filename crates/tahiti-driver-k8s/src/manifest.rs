@@ -3,7 +3,7 @@ use std::fmt::Write;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tahiti_auth::AuthorizationContext;
-use tahiti_driver::{DriverError, ReconcileTarget};
+use tahiti_driver::{DriverError, ReconcileTarget, WorkspaceMount};
 use tahiti_protocol::{Lease, ProtocolVersion, SandboxSpec, Validate};
 
 use crate::RuntimeProfile;
@@ -15,6 +15,10 @@ pub(crate) const SANDBOX_LABEL: &str = "tahiti.dev/sandbox";
 pub(crate) const OWNER_LABEL: &str = "tahiti.dev/owner";
 pub(crate) const SPEC_LABEL: &str = "tahiti.dev/spec";
 pub(crate) const LEASE_LABEL: &str = "tahiti.dev/lease";
+/// The workspace claim a sandbox mounts, when it mounts one (ADR-057).
+pub(crate) const WORKSPACE_CLAIM_LABEL: &str = "tahiti.dev/workspace-claim";
+const WORKSPACE_VOLUME: &str = "workspace";
+const TMP_VOLUME: &str = "tmp";
 /// The runtime profile and `RuntimeClass` a sandbox was created for.
 pub(crate) const RUNTIME_PROFILE_LABEL: &str = "tahiti.dev/runtime-profile";
 pub(crate) const RUNTIME_CLASS_LABEL: &str = "tahiti.dev/runtime-class";
@@ -79,13 +83,14 @@ pub(crate) fn render_sandbox_for(
     spec: &SandboxSpec,
     profile: RuntimeProfile,
 ) -> Result<Value, DriverError> {
-    render_sandbox_with_lease(authorization, spec, None, profile)
+    render_sandbox_with_lease(authorization, spec, None, None, profile)
 }
 
 pub(crate) fn render_leased_sandbox(
     authorization: &AuthorizationContext,
     spec: &SandboxSpec,
     lease_id: &str,
+    workspace: Option<&WorkspaceMount>,
     profile: RuntimeProfile,
 ) -> Result<Value, DriverError> {
     Lease {
@@ -96,18 +101,29 @@ pub(crate) fn render_leased_sandbox(
     }
     .validate()
     .map_err(|_error| DriverError::invalid_request())?;
-    render_sandbox_with_lease(authorization, spec, Some(lease_id), profile)
+    render_sandbox_with_lease(authorization, spec, Some(lease_id), workspace, profile)
 }
 
 fn render_sandbox_with_lease(
     authorization: &AuthorizationContext,
     spec: &SandboxSpec,
     lease_id: Option<&str>,
+    workspace: Option<&WorkspaceMount>,
     profile: RuntimeProfile,
 ) -> Result<Value, DriverError> {
     spec.validate()
         .map_err(|_error| DriverError::invalid_request())?;
-    let labels = labels(authorization, spec, lease_id, profile);
+    let mut labels = labels(authorization, spec, lease_id, profile);
+    // A persistent workspace keeps its ownership between mounts, so the
+    // kubelet re-owns it only when its root does not already match, and a
+    // detached checksum (ADR-030) is not changed by the next mount.
+    let workspace_volume = match workspace {
+        Some(mount) => {
+            labels[WORKSPACE_CLAIM_LABEL] = Value::String(mount.claim().to_owned());
+            json!({"name": WORKSPACE_VOLUME, "persistentVolumeClaim": {"claimName": mount.claim()}})
+        }
+        None => json!({"name": WORKSPACE_VOLUME, "emptyDir": {"sizeLimit": "1Gi"}}),
+    };
     Ok(json!({
         "apiVersion": "agents.x-k8s.io/v1beta1",
         "kind": "Sandbox",
@@ -141,6 +157,7 @@ fn render_sandbox_with_lease(
                         "runAsUser": 65532,
                         "runAsGroup": 65532,
                         "fsGroup": 65532,
+                        "fsGroupChangePolicy": "OnRootMismatch",
                         "seccompProfile": {"type": "RuntimeDefault"}
                     },
                     "containers": [{
@@ -163,8 +180,8 @@ fn render_sandbox_with_lease(
                         ]
                     }],
                     "volumes": [
-                        {"name": "workspace", "emptyDir": {"sizeLimit": "1Gi"}},
-                        {"name": "tmp", "emptyDir": {"sizeLimit": "256Mi"}}
+                        workspace_volume,
+                        {"name": TMP_VOLUME, "emptyDir": {"sizeLimit": "256Mi"}}
                     ]
                 }
             }
@@ -220,8 +237,15 @@ pub(crate) fn owns_reconciliation(resource: &Value, target: &ReconcileTarget) ->
         && labels[LEASE_LABEL].as_str() == Some(&label_value(target.lease_id()))
 }
 
-pub(crate) fn spec_matches(resource: &Value, spec: &SandboxSpec, profile: RuntimeProfile) -> bool {
-    resource["metadata"]["labels"][SPEC_LABEL].as_str() == Some(&spec_hash(spec))
+pub(crate) fn spec_matches(
+    resource: &Value,
+    spec: &SandboxSpec,
+    workspace: Option<&WorkspaceMount>,
+    profile: RuntimeProfile,
+) -> bool {
+    resource["metadata"]["labels"][WORKSPACE_CLAIM_LABEL].as_str()
+        == workspace.map(WorkspaceMount::claim)
+        && resource["metadata"]["labels"][SPEC_LABEL].as_str() == Some(&spec_hash(spec))
         && resource["spec"]["podTemplate"]["spec"]["containers"][0]["image"].as_str()
             == Some(&spec.image)
         && is_hardened(resource, profile)
@@ -248,6 +272,7 @@ pub(crate) fn is_hardened(resource: &Value, profile: RuntimeProfile) -> bool {
         && container["securityContext"]["allowPrivilegeEscalation"] == false
         && container["securityContext"]["readOnlyRootFilesystem"] == true
         && no_host_paths(pod)
+        && only_sandbox_volumes(pod, labels[WORKSPACE_CLAIM_LABEL].as_str())
 }
 
 fn no_host_paths(pod: &Value) -> bool {
@@ -256,6 +281,39 @@ fn no_host_paths(pod: &Value) -> bool {
             .iter()
             .all(|volume| volume.get("hostPath").is_none())
     })
+}
+
+/// True only for exactly the sandbox's two volumes: an ephemeral `tmp`, and
+/// a `workspace` that is either ephemeral or, when the sandbox is labelled
+/// with a claim, exactly that claim, writable. Nothing else, such as a
+/// secret, a projected token, or a second claim, may be mounted.
+fn only_sandbox_volumes(pod: &Value, claim: Option<&str>) -> bool {
+    let Some([workspace, tmp]) = pod["volumes"].as_array().map(Vec::as_slice) else {
+        return false;
+    };
+    let ephemeral = |volume: &Value| {
+        volume.as_object().is_some_and(|fields| {
+            fields.len() == 2 && fields.contains_key("name") && fields.contains_key("emptyDir")
+        })
+    };
+    let workspace_ok = match claim {
+        Some(claim) => {
+            workspace
+                .as_object()
+                .is_some_and(|fields| fields.len() == 2)
+                && workspace["persistentVolumeClaim"]
+                    .as_object()
+                    .is_some_and(|source| {
+                        source.len() == 1
+                            && source.get("claimName").and_then(Value::as_str) == Some(claim)
+                    })
+        }
+        None => ephemeral(workspace),
+    };
+    workspace["name"] == WORKSPACE_VOLUME
+        && workspace_ok
+        && tmp["name"] == TMP_VOLUME
+        && ephemeral(tmp)
 }
 
 fn labels(

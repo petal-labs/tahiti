@@ -73,10 +73,33 @@ if grep -Eq 'tolerations:|hostNetwork: true|hostPID: true|privileged: true|hostP
   fail 'the service can run on a sandbox node or with host access'
 fi
 rbac_rules="$(grep -E '^\s+(resources|verbs|resourceNames):' "${ROOT_DIR}/${MANIFEST}")"
-if grep -Eq '"\*"|secrets|pods|nodes|exec|list|watch|update|patch|escalate|bind|impersonate' <<<"${rbac_rules}"; then
-  fail 'the service account has more than the driver needs'
+if grep -Eq '"\*"|secrets|nodes|exec|watch|patch|escalate|bind|impersonate' <<<"${rbac_rules}"; then
+  fail 'the service account has more than the driver and workspace volumes need'
 fi
+# Every RBAC rule, as resource and verbs, is exactly what the driver and the
+# workspace volumes call (ADR-047, ADR-056, ADR-057): nothing more.
+granted_rules="$(awk '
+  /^ +- apiGroups:/ { resources = "" }
+  /^ +resources: \[/ { resources = $0; sub(/^ +resources: /, "", resources) }
+  /^ +verbs: / && resources != "" { verbs = $0; sub(/^ +verbs: /, "", verbs); print resources " " verbs; resources = "" }
+' "${ROOT_DIR}/${MANIFEST}" | sort)"
+expected_rules="$(sort <<'RULES'
+["jobs"] ["create", "delete"]
+["networkpolicies"] ["create", "get"]
+["persistentvolumeclaims"] ["get", "create", "update"]
+["persistentvolumes"] ["get"]
+["pods"] ["list"]
+["runtimeclasses"] ["get"]
+["sandboxes"] ["create", "get", "delete"]
+["storageclasses"] ["get"]
+RULES
+)"
+[[ "${granted_rules}" == "${expected_rules}" ]] ||
+  fail "the service account's rules are not exactly the expected ones: ${granted_rules}"
 assert_contains "${MANIFEST}" 'resourceNames: ["kata-qemu"]'
+assert_contains "${MANIFEST}" 'azure.workload.identity/client-id: TAHITI_WORKLOAD_IDENTITY_CLIENT_ID'
+assert_contains deploy/service/install-service.sh 'TAHITI_WORKLOAD_IDENTITY_CLIENT_ID'
+assert_contains deploy/service/config.example.json '"workspace_volumes"'
 # shellcheck disable=SC2016 # the pattern is the script's own text
 assert_contains deploy/service/install-service.sh '@sha256:[0-9a-f]{64}$ ]]'
 assert_contains scripts/verify-default-install.sh 'pass control_plane_rbac'

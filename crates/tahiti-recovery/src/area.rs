@@ -42,11 +42,14 @@ pub enum FaultArea {
     /// The Kubernetes API behind the Azure Disk volume backend fails, or the
     /// checksum reader cannot read the disk.
     AzureDiskOutage,
+    /// The workspace volume API fails while sandboxes that mount it start,
+    /// end, and are reconciled.
+    WorkspaceMountOutage,
 }
 
 impl FaultArea {
     /// Every fault the suite must cover.
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 19] = [
         Self::NodeLoss,
         Self::ManagerCrash,
         Self::BrokerOutage,
@@ -65,6 +68,7 @@ impl FaultArea {
         Self::TelemetryOutage,
         Self::RegistryOutage,
         Self::AzureDiskOutage,
+        Self::WorkspaceMountOutage,
     ];
 }
 
@@ -89,6 +93,7 @@ impl SuiteArea for FaultArea {
             Self::TelemetryOutage => "telemetry-outage",
             Self::RegistryOutage => "registry-outage",
             Self::AzureDiskOutage => "azure-disk-outage",
+            Self::WorkspaceMountOutage => "workspace-mount-outage",
         }
     }
 

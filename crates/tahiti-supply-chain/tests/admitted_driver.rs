@@ -15,7 +15,7 @@ use support::*;
 use tahiti_auth::{AuthorizationContext, IdentityBinding};
 use tahiti_driver::{
     CancellationToken, DriverErrorCode, DriverFuture, FakeSandboxDriver, LeasedSandboxDriver,
-    SandboxDriver, SandboxTarget,
+    SandboxDriver, SandboxTarget, WorkspaceMount,
 };
 use tahiti_protocol::{ProtocolVersion, SandboxSpec, SandboxState};
 use tahiti_supply_chain::{
@@ -101,10 +101,12 @@ impl AttestationSource for Registry {
     }
 }
 
-/// Counts leased creates, standing in for the Kubernetes driver.
+/// Counts leased creates, standing in for the Kubernetes driver, and
+/// records the workspace claims it was asked to mount.
 #[derive(Default)]
 struct Leased {
     creates: AtomicUsize,
+    mounts: Mutex<Vec<String>>,
 }
 
 impl LeasedSandboxDriver for Leased {
@@ -123,6 +125,21 @@ impl LeasedSandboxDriver for Leased {
                 state: SandboxState::Pending,
             })
         })
+    }
+
+    fn create_leased_with_workspace<'a>(
+        &'a self,
+        authorization: &'a AuthorizationContext,
+        spec: &'a SandboxSpec,
+        lease_id: &'a str,
+        workspace: &'a WorkspaceMount,
+        cancellation: &'a CancellationToken,
+    ) -> DriverFuture<'a> {
+        self.mounts
+            .lock()
+            .expect("mounts")
+            .push(workspace.claim().to_owned());
+        self.create_leased(authorization, spec, lease_id, cancellation)
     }
 }
 
@@ -261,4 +278,45 @@ fn revocation_never_blocks_status_or_cleanup() {
     let stopped = block_on(driver.destroy(&authorization(), &target(), &cancellation))
         .expect("a revoked image's sandbox can always be destroyed");
     assert_eq!(stopped.state, SandboxState::Stopped);
+}
+
+#[test]
+fn a_workspace_mount_is_admitted_before_the_driver_sees_it() {
+    let fixture = fixture();
+    let cancellation = CancellationToken::new();
+    let mount = WorkspaceMount::new("tahiti-ws-0123456789abcdef0123456789abcdef").expect("mount");
+    let rejected = AdmittedSandboxDriver::new(
+        Leased::default(),
+        fixture.admission.clone(),
+        Arc::new(Registry::new(Vec::new())),
+    );
+    let error = block_on(rejected.create_leased_with_workspace(
+        &authorization(),
+        &spec(&image()),
+        "lease-1",
+        &mount,
+        &cancellation,
+    ))
+    .expect_err("unsigned");
+    assert_eq!(error.code(), DriverErrorCode::ImageRejected);
+    assert!(rejected.inner().mounts.lock().expect("mounts").is_empty());
+    assert_eq!(rejected.inner().creates.load(Ordering::SeqCst), 0);
+
+    let admitted = AdmittedSandboxDriver::new(
+        Leased::default(),
+        fixture.admission.clone(),
+        Arc::new(Registry::new(attestations(DIGEST))),
+    );
+    block_on(admitted.create_leased_with_workspace(
+        &authorization(),
+        &spec(&image()),
+        "lease-1",
+        &mount,
+        &cancellation,
+    ))
+    .expect("admitted with its workspace");
+    assert_eq!(
+        *admitted.inner().mounts.lock().expect("mounts"),
+        ["tahiti-ws-0123456789abcdef0123456789abcdef"]
+    );
 }

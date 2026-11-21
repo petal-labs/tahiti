@@ -145,8 +145,8 @@ for node in ${service_nodes}; do
 done
 pass control_plane_service
 
-# Its API entitlements are exactly the driver's: nothing else is bound, and
-# impersonation proves what it can and cannot do.
+# Its API entitlements are exactly the driver's and the workspace volumes':
+# nothing else is bound, and impersonation proves what it can and cannot do.
 granted="$(
   {
     kubectl get rolebindings -A -o json
@@ -155,20 +155,24 @@ granted="$(
       | select(any(.subjects[]?; .kind == "ServiceAccount" and .name == "tahiti" and .namespace == $ns))
       | "\(.kind)/\(.metadata.namespace // "")/\(.metadata.name)"] | sort'
 )"
-[[ "${granted}" == '["ClusterRoleBinding//tahiti-runtime-class","RoleBinding/tahiti-sandboxes/tahiti-sandboxes"]' ]] ||
+[[ "${granted}" == '["ClusterRoleBinding//tahiti-runtime-class","ClusterRoleBinding//tahiti-workspace-volumes","RoleBinding/tahiti-sandboxes/tahiti-sandboxes"]' ]] ||
   fail "the tahiti service account has unexpected bindings: ${granted}"
 can() {
   kubectl auth can-i --as "${ACCOUNT}" "$@" >/dev/null 2>&1
 }
 for needed in "create sandboxes.agents.x-k8s.io -n ${NAMESPACE}" "delete sandboxes.agents.x-k8s.io -n ${NAMESPACE}" \
-  "get networkpolicies -n ${NAMESPACE}" "get runtimeclasses.node.k8s.io/kata-qemu"; do
+  "get networkpolicies -n ${NAMESPACE}" "get runtimeclasses.node.k8s.io/kata-qemu" \
+  "update persistentvolumeclaims -n ${NAMESPACE}" "create jobs.batch -n ${NAMESPACE}" \
+  "list pods -n ${NAMESPACE}" "get storageclasses.storage.k8s.io" "get persistentvolumes"; do
   # shellcheck disable=SC2086 # each entry is a verb, a resource, and flags
   can ${needed} || fail "the tahiti service account cannot ${needed}"
 done
 for denied in "get secrets -n ${NAMESPACE}" "get secrets -n ${SERVICE_NS}" "create pods -n ${NAMESPACE}" \
   "create pods/exec -n ${NAMESPACE}" "list sandboxes.agents.x-k8s.io -n ${NAMESPACE}" \
   "create sandboxes.agents.x-k8s.io -n default" "delete networkpolicies -n ${NAMESPACE}" \
-  "get runtimeclasses.node.k8s.io/gvisor" "list nodes" "create rolebindings -n ${NAMESPACE}"; do
+  "get runtimeclasses.node.k8s.io/gvisor" "list nodes" "create rolebindings -n ${NAMESPACE}" \
+  "delete persistentvolumeclaims -n ${NAMESPACE}" "patch persistentvolumeclaims -n ${NAMESPACE}" \
+  "watch pods -n ${NAMESPACE}" "create persistentvolumeclaims -n default" "delete persistentvolumes"; do
   # shellcheck disable=SC2086 # each entry is a verb, a resource, and flags
   if can ${denied}; then
     fail "the tahiti service account can ${denied}"

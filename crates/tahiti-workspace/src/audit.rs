@@ -1,11 +1,17 @@
 use std::{
     error::Error,
     fmt,
+    fs::OpenOptions,
+    io::Write as _,
+    path::{Path, PathBuf},
     sync::{
         Mutex,
         atomic::{AtomicBool, Ordering},
     },
 };
+
+/// The largest volume audit event a file sink appends.
+const MAX_EVENT_BYTES: usize = 4_096;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -153,6 +159,60 @@ impl VolumeAuditSink for MemoryVolumeAuditSink {
 impl fmt::Debug for MemoryVolumeAuditSink {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("MemoryVolumeAuditSink { redacted: true }")
+    }
+}
+
+/// Appends each event as one JSON line to a mode-600 file and syncs it
+/// before the volume operation goes ahead, as the service's other audit
+/// streams do.
+pub struct FileVolumeAuditSink {
+    path: PathBuf,
+    write_lock: Mutex<()>,
+}
+
+impl FileVolumeAuditSink {
+    #[must_use]
+    pub fn new(path: impl AsRef<Path>) -> Self {
+        Self {
+            path: path.as_ref().to_owned(),
+            write_lock: Mutex::new(()),
+        }
+    }
+}
+
+impl VolumeAuditSink for FileVolumeAuditSink {
+    fn record(&self, event: &VolumeAuditEvent) -> Result<(), VolumeAuditError> {
+        let mut encoded = serde_json::to_vec(event).map_err(|_error| VolumeAuditError)?;
+        if encoded.len() > MAX_EVENT_BYTES {
+            return Err(VolumeAuditError);
+        }
+        encoded.push(b'\n');
+        let _guard = self.write_lock.lock().map_err(|_error| VolumeAuditError)?;
+        let mut options = OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&self.path)
+            .map_err(|_error| VolumeAuditError)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(|_error| VolumeAuditError)?;
+        }
+        file.write_all(&encoded)
+            .map_err(|_error| VolumeAuditError)?;
+        file.sync_all().map_err(|_error| VolumeAuditError)
+    }
+}
+
+impl fmt::Debug for FileVolumeAuditSink {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("FileVolumeAuditSink { path: redacted }")
     }
 }
 

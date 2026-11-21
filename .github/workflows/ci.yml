@@ -85,6 +85,8 @@ jobs:
         run: ./tests/oci_source_contract.sh
       - name: Verify Azure Disk volume backend contract
         run: ./tests/azure_disk_backend_contract.sh
+      - name: Verify sandbox workspace mount contract
+        run: ./tests/workspace_mount_contract.sh
 
   format:
     name: Format

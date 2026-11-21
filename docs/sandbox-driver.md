@@ -43,8 +43,10 @@ fixed to `kata-qemu`; there is no configuration path or automatic fallback to
 another runtime.
 
 The template disables service-account token mounting, host namespaces,
-privilege escalation, and Linux capabilities. It uses only bounded `emptyDir`
-volumes, applies tenant/workspace/run ownership labels to both Sandbox and Pod,
+privilege escalation, and Linux capabilities. Its volumes are exactly a
+bounded `emptyDir` at `/tmp` and a `/workspace` that is either a bounded
+`emptyDir` or the one workspace claim the control plane attached to the
+lease (ADR-057). It applies tenant/workspace/run ownership labels to both Sandbox and Pod,
 and rejects observations whose isolation fields have drifted. Destroy first
 checks those ownership labels and then deletes one deterministic resource name,
 never a caller-supplied selector.

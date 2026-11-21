@@ -477,6 +477,26 @@ impl WorkspaceVolumeBackend for AzureDiskVolumeBackend {
         let (volume_id, compute_id) = (volume_id.to_owned(), compute_id.to_owned());
         self.run(|shared| async move { shared.detach(&volume_id, &compute_id).await })
     }
+
+    fn holder(&self, volume_id: &str) -> Result<Option<String>, VolumeBackendError> {
+        let volume_id = volume_id.to_owned();
+        self.run(|shared| async move {
+            let claim = shared.claim(&volume_id).await?;
+            match record::holder(&claim, &volume_id, &shared.config.record_key) {
+                Holder::Nobody => Ok(None),
+                Holder::Compute(compute) => Ok(Some(compute)),
+                Holder::Unverifiable => Err(conflict()),
+            }
+        })
+    }
+}
+
+/// The persistent volume claim a workspace volume lives in, `tahiti-ws-<32
+/// hex>`, which a sandbox mounts (ADR-057). `None` for anything but a
+/// workspace volume ID.
+#[must_use]
+pub fn workspace_claim(volume_id: &str) -> Option<String> {
+    claim_name(volume_id)
 }
 
 impl fmt::Debug for AzureDiskVolumeBackend {

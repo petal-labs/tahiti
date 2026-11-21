@@ -2,6 +2,7 @@
 
 - Status: Accepted
 - Date: 2026-11-19
+- Amended: 2026-11-21 (workspace volumes and their RBAC, ADR-057, issue #169)
 
 ## Context
 

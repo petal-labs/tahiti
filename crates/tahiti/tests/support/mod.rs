@@ -17,20 +17,25 @@ use bytes::Bytes;
 use http_body_util::{BodyExt as _, Full};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tahiti::{
-    DeliveryError, DeliveryFuture, GuestDelivery, IdentityPolicy, MemoryControlAuditSink,
-    NoGuestHelper, PreflightFuture, SandboxBackend, Service, ServiceParts, TlsPaths,
+    DeliveryError, DeliveryFuture, GuestDelivery, IdentityPolicy, ManagedVolumes,
+    MemoryControlAuditSink, NoGuestHelper, PreflightFuture, SandboxBackend, Service, ServiceParts,
+    TlsPaths, WorkspaceVolumes,
 };
 use tahiti_auth::{AuthorizationContext, IdentityBinding};
 use tahiti_client::{Client, ClientIdentity};
 use tahiti_driver::{
-    CancellationToken, DriverError, DriverFuture, LeasedSandboxDriver, ReconcileDriver,
-    ReconcileFuture, ReconcileObservation, ReconcileTarget,
+    CancellationToken, DriverError, DriverFuture, DriverResult, LeasedSandboxDriver,
+    ReconcileDriver, ReconcileFuture, ReconcileObservation, ReconcileTarget, WorkspaceMount,
 };
 use tahiti_guest_channel::{ExecConfig, GuestBundle, GuestServer, MemoryExecAuditSink};
 use tahiti_manager::{
     LeaseManager, LeaseTarget, MemoryLifecycleAuditSink, MemoryStateStore, SystemClock,
 };
 use tahiti_protocol::{ProtocolVersion, SandboxSpec, SandboxState, SandboxStatus};
+use tahiti_workspace::{
+    KeyReference, MemoryVolumeAuditSink, MemoryWorkspaceKeyProvider, MemoryWorkspaceVolumeBackend,
+    VolumeAuditSink, WorkspaceVolumeBackend as _, WorkspaceVolumeManager,
+};
 use tokio::{net::TcpListener, sync::watch};
 
 pub const WORKLOAD_A: &str = "spiffe://tahiti.test/workload/a";
@@ -167,6 +172,12 @@ impl Pki {
 #[derive(Default)]
 pub struct TestBackend {
     running: Mutex<HashMap<String, String>>,
+    /// The workspace claim each lease's sandbox mounts, or `None` for an
+    /// ephemeral workspace.
+    mounts: Mutex<HashMap<String, Option<String>>>,
+    /// While set, each create waits for a permit before it lands.
+    gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    waiting: AtomicUsize,
     creates: AtomicUsize,
     reaps: AtomicUsize,
     fail_creates: AtomicBool,
@@ -175,6 +186,74 @@ pub struct TestBackend {
 }
 
 impl TestBackend {
+    /// The claim the lease's sandbox mounts at `/workspace`, or `None` for
+    /// an ephemeral workspace or no sandbox.
+    pub fn mounted(&self, lease_id: &str) -> Option<String> {
+        self.mounts
+            .lock()
+            .expect("mounts")
+            .get(lease_id)
+            .cloned()
+            .flatten()
+    }
+
+    /// Holds every later create until the returned gate is notified.
+    pub fn hold_creates(&self) -> Arc<tokio::sync::Notify> {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        *self.gate.lock().expect("gate") = Some(Arc::clone(&gate));
+        gate
+    }
+
+    /// How many creates are waiting at the gate.
+    pub fn waiting(&self) -> usize {
+        self.waiting.load(Ordering::SeqCst)
+    }
+
+    async fn pass_gate(&self) {
+        let gate = self.gate.lock().expect("gate").clone();
+        if let Some(gate) = gate {
+            self.waiting.fetch_add(1, Ordering::SeqCst);
+            gate.notified().await;
+            self.waiting.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Whether the lease's sandbox was created.
+    pub fn created(&self, lease_id: &str) -> bool {
+        self.mounts.lock().expect("mounts").contains_key(lease_id)
+    }
+
+    fn start(
+        &self,
+        spec: &SandboxSpec,
+        lease_id: &str,
+        mount: Option<&WorkspaceMount>,
+    ) -> DriverResult {
+        self.creates.fetch_add(1, Ordering::SeqCst);
+        if self.fail_creates.load(Ordering::SeqCst) {
+            return Err(DriverError::internal());
+        }
+        self.running
+            .lock()
+            .expect("running")
+            .entry(lease_id.to_owned())
+            .or_insert_with(|| format!("uid-{lease_id}"));
+        self.mounts.lock().expect("mounts").insert(
+            lease_id.to_owned(),
+            mount.map(|mount| mount.claim().to_owned()),
+        );
+        let state = if self.pending.load(Ordering::SeqCst) {
+            SandboxState::Pending
+        } else {
+            SandboxState::Ready
+        };
+        Ok(SandboxStatus {
+            version: ProtocolVersion::current(),
+            sandbox_id: spec.sandbox_id.clone(),
+            state,
+        })
+    }
+
     pub fn creates(&self) -> usize {
         self.creates.load(Ordering::SeqCst)
     }
@@ -208,26 +287,20 @@ impl LeasedSandboxDriver for TestBackend {
         lease_id: &'a str,
         _cancellation: &'a CancellationToken,
     ) -> DriverFuture<'a> {
+        Box::pin(async move { self.start(spec, lease_id, None) })
+    }
+
+    fn create_leased_with_workspace<'a>(
+        &'a self,
+        _authorization: &'a AuthorizationContext,
+        spec: &'a SandboxSpec,
+        lease_id: &'a str,
+        workspace: &'a WorkspaceMount,
+        _cancellation: &'a CancellationToken,
+    ) -> DriverFuture<'a> {
         Box::pin(async move {
-            self.creates.fetch_add(1, Ordering::SeqCst);
-            if self.fail_creates.load(Ordering::SeqCst) {
-                return Err(DriverError::internal());
-            }
-            self.running
-                .lock()
-                .expect("running")
-                .entry(lease_id.to_owned())
-                .or_insert_with(|| format!("uid-{lease_id}"));
-            let state = if self.pending.load(Ordering::SeqCst) {
-                SandboxState::Pending
-            } else {
-                SandboxState::Ready
-            };
-            Ok(SandboxStatus {
-                version: ProtocolVersion::current(),
-                sandbox_id: spec.sandbox_id.clone(),
-                state,
-            })
+            self.pass_gate().await;
+            self.start(spec, lease_id, Some(workspace))
         })
     }
 }
@@ -334,6 +407,7 @@ pub struct Options {
     pub lease_duration_ms: u64,
     pub reconcile_interval: Option<Duration>,
     pub guests: Guests,
+    pub volumes: Option<Arc<dyn WorkspaceVolumes>>,
 }
 
 pub enum Guests {
@@ -348,6 +422,7 @@ impl Default for Options {
             lease_duration_ms: 600_000,
             reconcile_interval: None,
             guests: Guests::InProcess,
+            volumes: None,
         }
     }
 }
@@ -409,6 +484,7 @@ impl TestService {
                 lifecycle_audit: Arc::clone(&lifecycle_audit) as _,
                 exec_audit: Arc::clone(&exec_audit) as _,
                 lease_duration_ms: options.lease_duration_ms,
+                volumes: options.volumes,
             })
             .expect("service"),
         );
@@ -592,4 +668,53 @@ pub async fn eventually(limit: Duration, mut condition: impl FnMut() -> bool) ->
 pub fn assert_no_marker(path: &Path) {
     let text = std::fs::read_to_string(path).unwrap_or_default();
     assert!(!text.contains(MARKER), "a file leaked planted input");
+}
+
+/// The claim name the test volumes report: `tahiti-ws-<hex>`.
+pub fn test_claim(volume_id: &str) -> Option<String> {
+    volume_id
+        .strip_prefix("vol_")
+        .map(|hex| format!("tahiti-ws-{hex}"))
+}
+
+/// Workspace volumes over the memory backend, keyed for both fixture
+/// workspaces, with the backend and audit returned for inspection.
+pub struct TestVolumes {
+    pub volumes: Arc<dyn WorkspaceVolumes>,
+    pub backend: MemoryWorkspaceVolumeBackend,
+    pub audit: Arc<MemoryVolumeAuditSink>,
+}
+
+impl TestVolumes {
+    pub fn new() -> Self {
+        let backend = MemoryWorkspaceVolumeBackend::new();
+        let audit = Arc::new(MemoryVolumeAuditSink::new());
+        let keys = MemoryWorkspaceKeyProvider::try_new([
+            (
+                ("tenant-a", "workspace-a"),
+                KeyReference::new("keyref_service_a_0123456789abcdef").expect("key"),
+            ),
+            (
+                ("tenant-b", "workspace-b"),
+                KeyReference::new("keyref_service_b_0123456789abcdef").expect("key"),
+            ),
+        ])
+        .expect("keys");
+        let manager = WorkspaceVolumeManager::new(
+            backend.clone(),
+            keys,
+            SystemClock,
+            Arc::clone(&audit) as Arc<dyn VolumeAuditSink>,
+        );
+        Self {
+            volumes: Arc::new(ManagedVolumes::new(manager, test_claim)),
+            backend,
+            audit,
+        }
+    }
+
+    /// The compute holding `tenant`/`workspace`'s volume.
+    pub fn holder(&self, volume_id: &str) -> Option<String> {
+        self.backend.holder(volume_id).ok().flatten()
+    }
 }

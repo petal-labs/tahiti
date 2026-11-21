@@ -4,9 +4,10 @@ use tahiti_auth::{AuthorizationContext, IdentityBinding};
 use tahiti_driver::CancellationToken;
 use tahiti_manager::FakeClock;
 use tahiti_workspace::{
-    KeyReference, MemoryVolumeAuditSink, MemoryWorkspaceKeyProvider, MemoryWorkspaceVolumeBackend,
-    VolumeAuditDecision, VolumeBackendError, VolumeBackendErrorCode, VolumeErrorCode,
-    VolumeRetrySafety, WorkspaceVolumeBackend, WorkspaceVolumeManager, WorkspaceVolumeRecord,
+    FileVolumeAuditSink, KeyReference, MemoryVolumeAuditSink, MemoryWorkspaceKeyProvider,
+    MemoryWorkspaceVolumeBackend, VolumeAuditDecision, VolumeBackendError, VolumeBackendErrorCode,
+    VolumeErrorCode, VolumeRetrySafety, WorkspaceVolumeBackend, WorkspaceVolumeManager,
+    WorkspaceVolumeRecord,
 };
 
 const NOW_MS: u64 = 100_000;
@@ -376,4 +377,155 @@ fn volume_inputs_and_observable_surfaces_are_bounded_and_redacted() {
         "WorkspaceVolumeTarget { redacted: true }"
     );
     assert!(!format!("{error:?} {error}").contains(&"x".repeat(32)));
+}
+
+#[test]
+fn the_control_plane_releases_only_the_compute_it_names() {
+    let backend = MemoryWorkspaceVolumeBackend::new();
+    let audit = Arc::new(MemoryVolumeAuditSink::new());
+    let manager = WorkspaceVolumeManager::new(
+        backend.clone(),
+        keys(),
+        FakeClock::new(NOW_MS),
+        audit.clone(),
+    );
+    let authorization = owner("workspace-a");
+    let cancellation = CancellationToken::new();
+    let target = manager.claim(&authorization, &cancellation).expect("claim");
+    manager
+        .attach(&authorization, &target, "lease-a", &cancellation)
+        .expect("attach");
+    let releases = || {
+        audit
+            .events()
+            .expect("audit")
+            .iter()
+            .filter(|event| event.decision() == VolumeAuditDecision::DetachAuthorized)
+            .count()
+    };
+
+    // Another compute's release changes nothing.
+    manager
+        .release("tenant-a", "workspace-a", "lease-b", &cancellation)
+        .expect("not held by lease-b");
+    assert_eq!(
+        backend
+            .holder(target.volume_id())
+            .expect("holder")
+            .as_deref(),
+        Some("lease-a")
+    );
+    assert_eq!(releases(), 0);
+
+    // Uncertainty leaves the hold in place.
+    backend.fail();
+    let error = manager
+        .release("tenant-a", "workspace-a", "lease-a", &cancellation)
+        .expect_err("backend outage");
+    assert_eq!(error.code(), VolumeErrorCode::BackendUnavailable);
+    backend.recover();
+    audit.fail();
+    let error = manager
+        .release("tenant-a", "workspace-a", "lease-a", &cancellation)
+        .expect_err("audit outage");
+    assert_eq!(error.code(), VolumeErrorCode::AuditUnavailable);
+    audit.recover();
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    assert_eq!(
+        manager
+            .release("tenant-a", "workspace-a", "lease-a", &cancelled)
+            .expect_err("cancelled")
+            .code(),
+        VolumeErrorCode::Cancelled
+    );
+    assert_eq!(
+        backend
+            .holder(target.volume_id())
+            .expect("holder")
+            .as_deref(),
+        Some("lease-a")
+    );
+
+    // The holder's release is audited, then detaches; a retry is a no-op.
+    manager
+        .release("tenant-a", "workspace-a", "lease-a", &cancellation)
+        .expect("release");
+    assert_eq!(backend.holder(target.volume_id()).expect("holder"), None);
+    assert_eq!(releases(), 1);
+    let event = audit
+        .events()
+        .expect("audit")
+        .into_iter()
+        .find(|event| event.decision() == VolumeAuditDecision::DetachAuthorized)
+        .expect("release event");
+    assert_eq!(event.compute_id(), Some("lease-a"));
+    assert_eq!(event.volume_id(), target.volume_id());
+    manager
+        .release("tenant-a", "workspace-a", "lease-a", &cancellation)
+        .expect("retried release");
+    assert_eq!(releases(), 1);
+    manager
+        .attach(&authorization, &target, "lease-b", &cancellation)
+        .expect("the next compute attaches");
+
+    // A workspace without a volume has nothing to release.
+    manager
+        .release("tenant-a", "workspace-b", "lease-a", &cancellation)
+        .expect("no volume");
+    for (tenant, workspace, compute) in [
+        ("tenant-a", "workspace-a", "bad compute"),
+        ("", "workspace-a", "lease-a"),
+        ("tenant-a", "", "lease-a"),
+    ] {
+        assert_eq!(
+            manager
+                .release(tenant, workspace, compute, &cancellation)
+                .expect_err("invalid")
+                .code(),
+            VolumeErrorCode::InvalidRequest
+        );
+    }
+}
+
+#[test]
+fn a_file_volume_audit_sink_appends_private_json_lines() {
+    let directory =
+        std::env::temp_dir().join(format!("tahiti-volume-audit-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).expect("directory");
+    let path = directory.join("volume.jsonl");
+    let _stale = std::fs::remove_file(&path);
+    let backend = MemoryWorkspaceVolumeBackend::new();
+    let manager = WorkspaceVolumeManager::new(
+        backend,
+        keys(),
+        FakeClock::new(NOW_MS),
+        Arc::new(FileVolumeAuditSink::new(&path)),
+    );
+    let authorization = owner("workspace-a");
+    let cancellation = CancellationToken::new();
+    let target = manager.claim(&authorization, &cancellation).expect("claim");
+    manager
+        .attach(&authorization, &target, "lease-a", &cancellation)
+        .expect("attach");
+    let written = std::fs::read_to_string(&path).expect("audit file");
+    let lines: Vec<serde_json::Value> = written
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("json line"))
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[1]["decision"], "attach_authorized");
+    assert_eq!(lines[1]["compute_id"], "lease-a");
+    assert!(!written.contains("keyref_"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path)
+            .expect("metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    assert!(format!("{:?}", FileVolumeAuditSink::new(&path)).contains("redacted"));
+    std::fs::remove_dir_all(&directory).expect("cleanup");
 }

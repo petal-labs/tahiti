@@ -189,6 +189,18 @@ pub trait WorkspaceVolumeBackend: Send + Sync {
     ///
     /// Returns a conflict for a different live attachment.
     fn detach(&self, volume_id: &str, compute_id: &str) -> Result<(), VolumeBackendError>;
+
+    /// Returns the compute that holds the volume, or `None`. Reads metadata
+    /// only. A backend that cannot answer is unavailable, so nothing is
+    /// released on a guess.
+    ///
+    /// # Errors
+    ///
+    /// Returns not found for an unknown volume, a conflict for a holder
+    /// that cannot be verified, and unavailable otherwise.
+    fn holder(&self, _volume_id: &str) -> Result<Option<String>, VolumeBackendError> {
+        Err(VolumeBackendError::unavailable())
+    }
 }
 
 #[derive(Clone, Default)]
@@ -430,6 +442,17 @@ impl WorkspaceVolumeBackend for MemoryWorkspaceVolumeBackend {
         volume.attached_compute = Some(compute_id.to_owned());
         self.attach_calls.fetch_add(1, Ordering::AcqRel);
         Ok(())
+    }
+
+    fn holder(&self, volume_id: &str) -> Result<Option<String>, VolumeBackendError> {
+        self.available()?;
+        self.state
+            .lock()
+            .map_err(|_error| VolumeBackendError::unavailable())?
+            .volumes
+            .get(volume_id)
+            .map(|volume| volume.attached_compute.clone())
+            .ok_or_else(VolumeBackendError::not_found)
     }
 
     fn detach(&self, volume_id: &str, compute_id: &str) -> Result<(), VolumeBackendError> {

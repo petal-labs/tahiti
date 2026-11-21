@@ -17,6 +17,7 @@ mod identity;
 mod server;
 mod service;
 mod startup;
+mod volumes;
 
 pub use audit::{
     CONTROL_AUDIT_VERSION, ControlAuditError, ControlAuditEvent, ControlAuditSink,
@@ -25,7 +26,7 @@ pub use audit::{
 pub use config::{
     AuditPaths, CONFIG_VERSION, ConfigError, MAX_CONFIG_BYTES, MAX_IDENTITIES,
     MAX_RECONCILE_INTERVAL_MS, MIN_LEASE_DURATION_MS, MIN_RECONCILE_INTERVAL_MS, ServiceConfig,
-    TlsPaths,
+    TlsPaths, WorkspaceVolumePaths,
 };
 pub use error::{ServiceError, ServiceErrorKind};
 pub use guest::{DeliveryError, DeliveryFuture, GuestDelivery, NoGuestHelper};
@@ -38,3 +39,4 @@ pub use service::{
     MAX_ACTIVE_EXECS, MAX_REAPS_PER_PASS, PreflightFuture, SandboxBackend, Service, ServiceParts,
 };
 pub use startup::{Prepared, StartupError, prepare};
+pub use volumes::{ManagedVolumes, VolumeFuture, VolumeMountError, WorkspaceVolumes};

@@ -2,7 +2,8 @@ use std::{fmt, future::Future, pin::Pin, sync::Arc};
 
 use tahiti_auth::AuthorizationContext;
 use tahiti_driver::{
-    CancellationToken, DriverError, DriverFuture, LeasedSandboxDriver, SandboxDriver, SandboxTarget,
+    CancellationToken, DriverError, DriverFuture, LeasedSandboxDriver, SandboxDriver,
+    SandboxTarget, WorkspaceMount,
 };
 use tahiti_manager::Clock;
 use tahiti_protocol::SandboxSpec;
@@ -143,6 +144,28 @@ impl<D: LeasedSandboxDriver, C: Clock> LeasedSandboxDriver for AdmittedSandboxDr
             self.admit(spec, cancellation).await?;
             self.inner
                 .create_leased(authorization, spec, lease_id, cancellation)
+                .await
+        })
+    }
+
+    fn create_leased_with_workspace<'a>(
+        &'a self,
+        authorization: &'a AuthorizationContext,
+        spec: &'a SandboxSpec,
+        lease_id: &'a str,
+        workspace: &'a WorkspaceMount,
+        cancellation: &'a CancellationToken,
+    ) -> DriverFuture<'a> {
+        Box::pin(async move {
+            self.admit(spec, cancellation).await?;
+            self.inner
+                .create_leased_with_workspace(
+                    authorization,
+                    spec,
+                    lease_id,
+                    workspace,
+                    cancellation,
+                )
                 .await
         })
     }
