@@ -56,7 +56,7 @@
     "A pull token reused across creates means an outage of only the token endpoints never reaches admission while the token is valid. FAULT-REGISTRY-001 therefore refuses the pull token at the registry, which forgets it."
   ],
   "not_covered": [
-    "AKS workload identity as the Entra token source; WorkloadIdentity is covered by tahiti-azure's tests and its live run.",
+    "AKS workload identity as the Entra token source. WorkloadIdentity is covered against an in-process Entra endpoint, and on AKS by runtime/evidence/azure-2026-11-21-disk-volumes.json.",
     "An ABAC-enabled registry, where the identity needs Container Registry Repository Reader.",
     "Registry failures and tampering; covered by the in-process registry and FAULT-REGISTRY-001."
   ],
