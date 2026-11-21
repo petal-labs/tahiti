@@ -1665,6 +1665,7 @@ dependencies = [
  "http-body-util",
  "k8s-openapi",
  "kube",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "sha2",
