@@ -21,6 +21,12 @@ use tahiti_protocol::{
 };
 
 const OUTSIDE_SECRET: &[u8] = b"OUTSIDE-SECRET";
+/// The fewest write attempts that race the symlink swapper.
+const MIN_RACE_ATTEMPTS: u32 = 64;
+/// The shortest race, so a fast runner still overlaps many swaps.
+const MIN_RACE_TIME: Duration = Duration::from_secs(2);
+/// The longest race, so a stalled runner fails instead of hanging.
+const MAX_RACE_TIME: Duration = Duration::from_mins(2);
 
 fn session(fixture: &Fixture) -> FileSession<'_, MemoryStateStore, SystemClock> {
     FileSession {
@@ -489,9 +495,14 @@ async fn toctou_swaps_cannot_redirect_writes_outside_the_workspace() {
         })
     };
 
-    let deadline = Instant::now() + Duration::from_secs(2);
+    // Race until enough attempts have run however slow the runner is, and
+    // for at least the minimum time however fast it is. A runner too slow
+    // even for the cap still stops the swapper and checks the outside tree.
+    let started = Instant::now();
     let mut attempts = 0_u32;
-    while Instant::now() < deadline {
+    while (attempts < MIN_RACE_ATTEMPTS || started.elapsed() < MIN_RACE_TIME)
+        && started.elapsed() < MAX_RACE_TIME
+    {
         attempts += 1;
         let _ = write(
             &fixture,
@@ -507,12 +518,13 @@ async fn toctou_swaps_cannot_redirect_writes_outside_the_workspace() {
     stop.store(true, Ordering::Relaxed);
     swapper.join().expect("swapper");
 
-    assert!(
-        attempts > 20,
-        "too few attempts to exercise the race: {attempts}"
-    );
+    // Nothing escaped, however the race resolved.
     assert_eq!(tree(&outside.path), ["secret.txt"]);
     assert_eq!(std::fs::read(&secret).expect("outside"), OUTSIDE_SECRET);
+    assert!(
+        attempts >= MIN_RACE_ATTEMPTS,
+        "only {attempts} attempts ran within {MAX_RACE_TIME:?}"
+    );
 }
 
 #[tokio::test]
