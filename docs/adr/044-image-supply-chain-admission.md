@@ -2,6 +2,7 @@
 
 - Status: Accepted
 - Date: 2026-11-19
+- Amended: 2026-11-21 (an OCI registry attestation source, ADR-055, issue #157)
 
 ## Context
 
@@ -183,8 +184,10 @@ PATH=<tool dir>/bin:$PATH ./scripts/supply-chain-evidence.sh <evidence dir>
 - **The base image's unfixed critical.** The probe image's Debian base has a
   critical finding with no fix yet. CI admits it under `--ignore-unfixed`,
   but admission rejects it unless the operator waives it with an expiry.
+- **Attestation source.** ADR-055 adds `OciAttestationSource`, which reads
+  DSSE attestations from an image's OCI referrers in Azure Container
+  Registry.
 - **Not wired yet.**
-  - No OCI registry `AttestationSource` exists yet. Deployments supply one.
   - CI signs provenance for its evidence, not attestations for
     deployable images. Signing release images for admission is a release
     process step.
