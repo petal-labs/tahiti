@@ -14,6 +14,7 @@ mod cortex;
 mod github;
 mod lease;
 mod node;
+mod registry;
 mod restart;
 mod support;
 mod telemetry;
@@ -46,5 +47,6 @@ pub fn catalog() -> Vec<Probe<FaultArea>> {
         github::scenario(),
         cortex::scenario(),
         telemetry::scenario(),
+        registry::scenario(),
     ]
 }

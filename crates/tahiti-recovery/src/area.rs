@@ -36,11 +36,14 @@ pub enum FaultArea {
     CortexOutage,
     /// The OpenTelemetry collector fails, refuses the exporter, or stalls.
     TelemetryOutage,
+    /// The container registry holding image attestations fails, refuses
+    /// the admission identity, stalls, or serves tampered content.
+    RegistryOutage,
 }
 
 impl FaultArea {
     /// Every fault the suite must cover.
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::NodeLoss,
         Self::ManagerCrash,
         Self::BrokerOutage,
@@ -57,6 +60,7 @@ impl FaultArea {
         Self::GitHubOutage,
         Self::CortexOutage,
         Self::TelemetryOutage,
+        Self::RegistryOutage,
     ];
 }
 
@@ -79,6 +83,7 @@ impl SuiteArea for FaultArea {
             Self::GitHubOutage => "github-outage",
             Self::CortexOutage => "cortex-outage",
             Self::TelemetryOutage => "telemetry-outage",
+            Self::RegistryOutage => "registry-outage",
         }
     }
 
