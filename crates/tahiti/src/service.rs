@@ -273,13 +273,53 @@ impl<S: StateStore + 'static, C: Clock + Clone + 'static> Service<S, C> {
                 .transition(authorization, target, SandboxState::Failed);
             return Ok(SandboxState::Failed);
         }
-        self.manager
-            .transition(authorization, target, status.state)
-            .map_err(|error| lease_error(&error))?;
+        if let Err(error) = self.manager.transition(authorization, target, status.state) {
+            // The lease ended while the sandbox was being created, so
+            // reconciliation may already have found nothing to reap and
+            // released the workspace volume. Reap what was just created and
+            // release again, so no sandbox outlives its lease or runs on a
+            // volume it no longer holds.
+            if is_ended(&error) {
+                self.abandon(authorization, spec, target, &cancellation)
+                    .await;
+            }
+            return Err(lease_error(&error));
+        }
         if status.state == SandboxState::Ready {
             self.deliver(authorization, target).await;
         }
         Ok(status.state)
+    }
+
+    /// Reaps the sandbox an ended lease's create left behind, and releases
+    /// the lease's workspace volume, as reconciliation would. It is best
+    /// effort: if it fails, the sandbox is left for an operator, and its
+    /// claim still admits only one pod, so no second sandbox shares the
+    /// disk.
+    async fn abandon(
+        &self,
+        authorization: &AuthorizationContext,
+        spec: &SandboxSpec,
+        target: &LeaseTarget,
+        cancellation: &CancellationToken,
+    ) {
+        let Ok(reconcile) = ReconcileTarget::new(
+            spec.version,
+            authorization.tenant(),
+            authorization.workspace(),
+            authorization.run(),
+            target.lease_id(),
+            target.sandbox_id(),
+        ) else {
+            return;
+        };
+        let backend = Backend {
+            driver: self.backend.as_ref(),
+            volumes: self.volumes.as_deref(),
+        };
+        if let Ok(Some(observation)) = backend.observe(&reconcile, cancellation).await {
+            let _reaped = backend.reap(&reconcile, &observation, cancellation).await;
+        }
     }
 
     /// Issues guest credentials for the lease and hands them to the runtime.

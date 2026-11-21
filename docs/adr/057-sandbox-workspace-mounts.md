@@ -85,6 +85,13 @@ The service runs the release inside the manager's cleanup step:
   claim, because it admits only one pod, so the next sandbox or checksum
   job waits for it.
 
+A lease can end while its create is still in flight. Reconciliation may then
+find no sandbox yet and release the volume before the create lands. So when
+the lease has ended by the time the create returns, the service reaps the
+sandbox it just created and releases again, through the same cleanup path.
+No sandbox outlives its lease or keeps running on a volume it no longer
+holds.
+
 ### Production requires persistent volumes
 
 The service configuration gains a `workspace_volumes` section, naming:
@@ -132,6 +139,8 @@ claim.
   - a second sandbox in one workspace is a `lease_conflict` that creates
     nothing;
   - the volume is released only after reaping;
+  - a lease that ends while its create is in flight leaves no sandbox and
+    no held volume;
   - a failed release is retried until it lands;
   - volume and volume audit outages start nothing;
   - without volumes, the workspace stays ephemeral.
@@ -171,6 +180,14 @@ After recovery:
 - **Pod security.** The sandbox namespace must admit the checksum job's
   `DAC_READ_SEARCH` capability (ADR-056), so it cannot enforce the
   `baseline` or `restricted` Pod Security Standard.
+- **Residual risk: no admission policy yet.** The service account can create
+  Sandboxes, and now the checksum Jobs, in the sandbox namespace. Neither is
+  restricted at admission to Tahiti's hardened templates: the driver and
+  the backend render them, and the driver re-verifies Sandboxes on every
+  read. A compromised control plane could already run pods there through
+  Sandboxes, so Jobs add no new power. An admission policy admitting only
+  the hardened sandbox template and the exact reader Job, with Pod Security
+  on the namespace, is a follow-up.
 - **The guest still sees nothing (B3).** No guest helper runs in a Kata
   sandbox yet (#79). The claim reaches the sandbox pod, and through Kata its
   VM, but the guest helper's view of `/workspace` is validated only once B3

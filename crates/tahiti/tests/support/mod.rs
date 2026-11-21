@@ -175,6 +175,9 @@ pub struct TestBackend {
     /// The workspace claim each lease's sandbox mounts, or `None` for an
     /// ephemeral workspace.
     mounts: Mutex<HashMap<String, Option<String>>>,
+    /// While set, each create waits for a permit before it lands.
+    gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    waiting: AtomicUsize,
     creates: AtomicUsize,
     reaps: AtomicUsize,
     fail_creates: AtomicBool,
@@ -192,6 +195,27 @@ impl TestBackend {
             .get(lease_id)
             .cloned()
             .flatten()
+    }
+
+    /// Holds every later create until the returned gate is notified.
+    pub fn hold_creates(&self) -> Arc<tokio::sync::Notify> {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        *self.gate.lock().expect("gate") = Some(Arc::clone(&gate));
+        gate
+    }
+
+    /// How many creates are waiting at the gate.
+    pub fn waiting(&self) -> usize {
+        self.waiting.load(Ordering::SeqCst)
+    }
+
+    async fn pass_gate(&self) {
+        let gate = self.gate.lock().expect("gate").clone();
+        if let Some(gate) = gate {
+            self.waiting.fetch_add(1, Ordering::SeqCst);
+            gate.notified().await;
+            self.waiting.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 
     /// Whether the lease's sandbox was created.
@@ -274,7 +298,10 @@ impl LeasedSandboxDriver for TestBackend {
         workspace: &'a WorkspaceMount,
         _cancellation: &'a CancellationToken,
     ) -> DriverFuture<'a> {
-        Box::pin(async move { self.start(spec, lease_id, Some(workspace)) })
+        Box::pin(async move {
+            self.pass_gate().await;
+            self.start(spec, lease_id, Some(workspace))
+        })
     }
 }
 

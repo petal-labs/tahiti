@@ -195,3 +195,50 @@ async fn without_volumes_a_sandbox_keeps_an_ephemeral_workspace() {
     assert!(service.backend.created(&claim.lease_id));
     assert_eq!(service.backend.mounted(&claim.lease_id), None);
 }
+
+#[tokio::test]
+async fn a_lease_that_ends_during_its_create_never_keeps_a_sandbox_or_its_volume() {
+    let volumes = TestVolumes::new();
+    let service = std::sync::Arc::new(started(&volumes).await);
+    let gate = service.backend.hold_creates();
+    let creating = {
+        let service = std::sync::Arc::clone(&service);
+        tokio::spawn(async move {
+            service
+                .client(WORKLOAD_A)
+                .create_sandbox(&key("first"), &spec("sbx-1", &[]))
+                .await
+        })
+    };
+    assert!(
+        support::eventually(std::time::Duration::from_secs(5), || service
+            .backend
+            .waiting()
+            == 1)
+        .await,
+        "the create is in flight with its volume attached"
+    );
+    let volume = volume_of(&volumes, VolumeAuditDecision::AttachAuthorized);
+
+    // The lease ends, and reconciliation finds no sandbox yet: it releases
+    // the volume.
+    service
+        .client(WORKLOAD_A)
+        .release_sandbox(&key("first"), "sbx-1")
+        .await
+        .expect("release");
+    service.service.reconcile().await.expect("reconcile");
+    assert_eq!(volumes.holder(&volume), None);
+
+    // The create then lands on an ended lease: its sandbox is reaped.
+    gate.notify_one();
+    let error = creating.await.expect("task").expect_err("the lease ended");
+    assert_eq!(server_code(&error).1, ErrorCode::StaleLease);
+    assert_eq!(
+        service.backend.running(),
+        0,
+        "no sandbox outlives its lease"
+    );
+    assert_eq!(service.backend.reaps(), 1);
+    assert_eq!(volumes.holder(&volume), None);
+}
