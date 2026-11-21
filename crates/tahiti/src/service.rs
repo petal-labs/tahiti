@@ -40,6 +40,7 @@ use crate::{
     audit::{ControlAuditEvent, ControlAuditSink, ControlOperation},
     guest::GuestDelivery,
     identity::IdentityPolicy,
+    volumes::{VolumeMountError, WorkspaceVolumes},
 };
 
 /// The most commands running at once across every sandbox. A further exec
@@ -75,6 +76,9 @@ pub struct ServiceParts<S, C> {
     pub exec_audit: Arc<dyn ExecAuditSink>,
     /// How long every granted or renewed lease lasts.
     pub lease_duration_ms: u64,
+    /// Each workspace's persistent volume, mounted into its sandbox. Without
+    /// it, sandboxes get an ephemeral workspace.
+    pub volumes: Option<Arc<dyn WorkspaceVolumes>>,
 }
 
 #[derive(Clone)]
@@ -95,6 +99,7 @@ pub struct Service<S, C> {
     lifecycle_audit: Arc<dyn LifecycleAuditSink>,
     exec_audit: Arc<dyn ExecAuditSink>,
     lease_duration_ms: u64,
+    volumes: Option<Arc<dyn WorkspaceVolumes>>,
     issuer: GuestCredentialIssuer<C>,
     guest_client: GuestChannelClient<C>,
     /// Delivered guest endpoints, by lease ID. The guest authority lives only
@@ -131,6 +136,7 @@ impl<S: StateStore + 'static, C: Clock + Clone + 'static> Service<S, C> {
             lifecycle_audit: parts.lifecycle_audit,
             exec_audit: parts.exec_audit,
             lease_duration_ms: parts.lease_duration_ms,
+            volumes: parts.volumes,
             issuer,
             endpoints: Mutex::new(HashMap::new()),
             execs: Arc::new(Semaphore::new(MAX_ACTIVE_EXECS)),
@@ -217,10 +223,44 @@ impl<S: StateStore + 'static, C: Clock + Clone + 'static> Service<S, C> {
         target: &LeaseTarget,
     ) -> Result<SandboxState, ServiceError> {
         let cancellation = CancellationToken::new();
-        let created = self
-            .backend
-            .create_leased(authorization, spec, target.lease_id(), &cancellation)
-            .await;
+        let created = match &self.volumes {
+            Some(volumes) => {
+                // The workspace volume is attached to this lease before any
+                // sandbox exists, so a sandbox never starts on a volume
+                // another lease holds.
+                let mount = match volumes
+                    .attach(authorization, target.lease_id(), &cancellation)
+                    .await
+                {
+                    Ok(mount) => mount,
+                    Err(error) => {
+                        let _failed =
+                            self.manager
+                                .transition(authorization, target, SandboxState::Failed);
+                        return Err(match error {
+                            VolumeMountError::Conflict => {
+                                ServiceError::new(ServiceErrorKind::LeaseConflict)
+                            }
+                            VolumeMountError::Unavailable => ServiceError::internal(),
+                        });
+                    }
+                };
+                self.backend
+                    .create_leased_with_workspace(
+                        authorization,
+                        spec,
+                        target.lease_id(),
+                        &mount,
+                        &cancellation,
+                    )
+                    .await
+            }
+            None => {
+                self.backend
+                    .create_leased(authorization, spec, target.lease_id(), &cancellation)
+                    .await
+            }
+        };
         let Ok(status) = created else {
             let _failed = self
                 .manager
@@ -523,7 +563,10 @@ impl<S: StateStore + 'static, C: Clock + Clone + 'static> Service<S, C> {
             .expire()
             .map_err(|_error| ServiceError::internal())?;
         let cancellation = CancellationToken::new();
-        let backend = Backend(self.backend.as_ref());
+        let backend = Backend {
+            driver: self.backend.as_ref(),
+            volumes: self.volumes.as_deref(),
+        };
         let audit = Lifecycle(self.lifecycle_audit.as_ref());
         let mut reaped = 0;
         let mut outcome = Ok(());
@@ -678,8 +721,37 @@ fn guest_error(error: &GuestChannelError) -> ServiceError {
 }
 
 /// Lends the backend to the manager's reconciliation, which takes a sized
-/// driver.
-struct Backend<'a>(&'a dyn SandboxBackend);
+/// driver, and releases an ended lease's workspace volume once its sandbox
+/// is gone (ADR-057).
+///
+/// The release is part of the manager's cleanup step: if it fails, the step
+/// fails and the manager retries it from its durable state, so no release
+/// is lost to an outage or a restart.
+struct Backend<'a> {
+    driver: &'a dyn SandboxBackend,
+    volumes: Option<&'a dyn WorkspaceVolumes>,
+}
+
+impl Backend<'_> {
+    async fn release(
+        &self,
+        target: &ReconcileTarget,
+        cancellation: &CancellationToken,
+    ) -> Result<(), DriverError> {
+        match self.volumes {
+            Some(volumes) => volumes
+                .release(
+                    target.tenant(),
+                    target.workspace(),
+                    target.lease_id(),
+                    cancellation,
+                )
+                .await
+                .map_err(|_error| DriverError::internal()),
+            None => Ok(()),
+        }
+    }
+}
 
 impl ReconcileDriver for Backend<'_> {
     fn observe<'a>(
@@ -687,7 +759,14 @@ impl ReconcileDriver for Backend<'_> {
         target: &'a ReconcileTarget,
         cancellation: &'a CancellationToken,
     ) -> ReconcileFuture<'a, Option<ReconcileObservation>> {
-        self.0.observe(target, cancellation)
+        Box::pin(async move {
+            let observation = self.driver.observe(target, cancellation).await?;
+            // Nothing to reap, so the cleanup ends here: release now.
+            if observation.is_none() {
+                self.release(target, cancellation).await?;
+            }
+            Ok(observation)
+        })
     }
 
     fn reap<'a>(
@@ -696,7 +775,10 @@ impl ReconcileDriver for Backend<'_> {
         observation: &'a ReconcileObservation,
         cancellation: &'a CancellationToken,
     ) -> ReconcileFuture<'a, ()> {
-        self.0.reap(target, observation, cancellation)
+        Box::pin(async move {
+            self.driver.reap(target, observation, cancellation).await?;
+            self.release(target, cancellation).await
+        })
     }
 }
 

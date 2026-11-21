@@ -9,7 +9,7 @@ use tahiti_manager::{FileLifecycleAuditSink, FileStateStore, LeaseManager, Syste
 use tokio::{net::TcpListener, sync::watch};
 
 use crate::{
-    GuestDelivery, SandboxBackend, Service, ServiceConfig, ServiceParts,
+    GuestDelivery, SandboxBackend, Service, ServiceConfig, ServiceParts, WorkspaceVolumes,
     audit::{FileControlAuditSink, probe},
     identity::IdentityPolicy,
     server,
@@ -66,6 +66,10 @@ impl fmt::Debug for Prepared {
 /// TLS material, identity policy, every audit stream, the runtime and its
 /// isolation, then lease state.
 ///
+/// `volumes` are the workspace volumes the configuration's
+/// `workspace_volumes` section describes, and must be given exactly when
+/// that section is.
+///
 /// # Errors
 ///
 /// The first [`StartupError`] found. Nothing is served after an error.
@@ -73,17 +77,25 @@ pub async fn prepare(
     mut config: ServiceConfig,
     backend: Arc<dyn SandboxBackend>,
     guests: Arc<dyn GuestDelivery>,
+    volumes: Option<Arc<dyn WorkspaceVolumes>>,
 ) -> Result<Prepared, StartupError> {
+    if config.workspace_volumes().is_some() != volumes.is_some() {
+        return Err(StartupError::Configuration);
+    }
     let tls = server::tls_config(config.tls()).map_err(|_error| StartupError::Tls)?;
     let identities = IdentityPolicy::new(config.take_identities())
         .map_err(|_error| StartupError::Configuration)?;
     let audit = config.audit().clone();
+    let volume_audit = config.workspace_volumes().map(|volumes| &volumes.audit);
     for path in [
         &audit.control,
         &audit.lifecycle,
         &audit.exec,
         &audit.runtime,
-    ] {
+    ]
+    .into_iter()
+    .chain(volume_audit)
+    {
         probe(path).map_err(|()| StartupError::Audit)?;
     }
     backend
@@ -102,6 +114,7 @@ pub async fn prepare(
         lifecycle_audit: Arc::new(FileLifecycleAuditSink::new(&audit.lifecycle)),
         exec_audit: Arc::new(FileExecAuditSink::new(&audit.exec)),
         lease_duration_ms: config.lease_duration_ms(),
+        volumes,
     })
     .map_err(|_error| StartupError::Internal)?;
     Ok(Prepared {

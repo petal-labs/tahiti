@@ -51,6 +51,18 @@ struct Document {
     state: StateDocument,
     audit: AuditDocument,
     kubernetes: KubernetesDocument,
+    #[serde(default)]
+    workspace_volumes: Option<WorkspaceVolumesDocument>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkspaceVolumesDocument {
+    disk_catalog: PathBuf,
+    key_catalog: PathBuf,
+    record_key: PathBuf,
+    roots: PathBuf,
+    audit: PathBuf,
 }
 
 #[derive(Deserialize)]
@@ -103,6 +115,18 @@ struct KubernetesDocument {
     namespace: String,
 }
 
+/// Where the persistent workspace volumes' configuration is (ADR-057): the
+/// Azure Disk catalog, the Key Vault key catalog, the record key, the roots
+/// trusted for Key Vault and Entra, and the volume audit stream.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WorkspaceVolumePaths {
+    pub disk_catalog: PathBuf,
+    pub key_catalog: PathBuf,
+    pub record_key: PathBuf,
+    pub roots: PathBuf,
+    pub audit: PathBuf,
+}
+
 /// Where the service's TLS material is. The client CA is mandatory: every
 /// caller authenticates with mutual TLS.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -131,6 +155,7 @@ pub struct ServiceConfig {
     state_path: PathBuf,
     audit: AuditPaths,
     namespace: String,
+    workspace_volumes: Option<WorkspaceVolumePaths>,
 }
 
 impl fmt::Debug for ServiceConfig {
@@ -182,6 +207,18 @@ impl ServiceConfig {
             runtime: absolute(document.audit.runtime)?,
         };
         let state_path = absolute(document.state.path)?;
+        let workspace_volumes = document
+            .workspace_volumes
+            .map(|volumes| {
+                Ok::<_, ConfigError>(WorkspaceVolumePaths {
+                    disk_catalog: absolute(volumes.disk_catalog)?,
+                    key_catalog: absolute(volumes.key_catalog)?,
+                    record_key: absolute(volumes.record_key)?,
+                    roots: absolute(volumes.roots)?,
+                    audit: absolute(volumes.audit)?,
+                })
+            })
+            .transpose()?;
         let mut files: Vec<&PathBuf> = vec![
             &state_path,
             &audit.control,
@@ -189,9 +226,13 @@ impl ServiceConfig {
             &audit.exec,
             &audit.runtime,
         ];
+        if let Some(volumes) = &workspace_volumes {
+            files.push(&volumes.audit);
+        }
+        let streams = files.len();
         files.sort();
         files.dedup();
-        if files.len() != 5 {
+        if files.len() != streams {
             // Two streams sharing one file would interleave or overwrite.
             return Err(ConfigError);
         }
@@ -212,6 +253,7 @@ impl ServiceConfig {
             state_path,
             audit,
             namespace: namespace(document.kubernetes.namespace)?,
+            workspace_volumes,
         })
     }
 
@@ -261,6 +303,12 @@ impl ServiceConfig {
     #[must_use]
     pub fn namespace(&self) -> &str {
         &self.namespace
+    }
+
+    /// The persistent workspace volumes' configuration, when it is set.
+    #[must_use]
+    pub const fn workspace_volumes(&self) -> Option<&WorkspaceVolumePaths> {
+        self.workspace_volumes.as_ref()
     }
 }
 
