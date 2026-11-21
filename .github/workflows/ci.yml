@@ -79,6 +79,8 @@ jobs:
         run: ./tests/github_connector_contract.sh
       - name: Verify Cortex transport contract
         run: ./tests/cortex_transport_contract.sh
+      - name: Verify OTLP exporter contract
+        run: ./tests/otlp_exporter_contract.sh
 
   format:
     name: Format
