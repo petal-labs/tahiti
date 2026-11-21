@@ -16,6 +16,7 @@ mod lease;
 mod node;
 mod restart;
 mod support;
+mod telemetry;
 mod workspace;
 
 pub use area::FaultArea;
@@ -44,5 +45,6 @@ pub fn catalog() -> Vec<Probe<FaultArea>> {
         artifacts::scenario(),
         github::scenario(),
         cortex::scenario(),
+        telemetry::scenario(),
     ]
 }
