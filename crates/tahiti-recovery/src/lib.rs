@@ -9,6 +9,7 @@
 mod area;
 mod artifacts;
 mod audit;
+mod azure_disk;
 mod broker;
 mod cortex;
 mod github;
@@ -48,5 +49,6 @@ pub fn catalog() -> Vec<Probe<FaultArea>> {
         cortex::scenario(),
         telemetry::scenario(),
         registry::scenario(),
+        azure_disk::scenario(),
     ]
 }
