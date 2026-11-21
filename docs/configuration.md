@@ -235,7 +235,13 @@ authenticates nothing.
 | --- | --- |
 | `TrustPolicy::from_json` | Schema version 1. The revision never rolls back. Up to `MAX_TRUSTED_KEYS` (16) Ed25519 keys, `MAX_ALLOWED_REPOSITORIES` (256), `MAX_ALLOWED_BUILDERS` (16), `MAX_REVOKED_DIGESTS` (4,096), and `MAX_VULNERABILITY_WAIVERS` (256). Every waiver has an expiry. Scans are at most `MAX_SCAN_AGE_SECONDS` (30 days) old. |
 | Images | Pinned by digest, at most 512 bytes. Admitted only with signed provenance, SBOM, and scan attestations (ADR-044). |
-| `AttestationSource` | Supplied by the deployment (blocker B2). |
+| `AttestationSource` | `OciAttestationSource`, or another source. It never decides trust (ADR-055). |
+| `OciConfig::new(registry, entra)` | The registry's HTTPS origin, such as `https://tahiti.azurecr.io`: lowercase, with no path, query, or credentials. `entra` supplies Entra tokens for `ACR_SCOPE`, such as `WorkloadIdentity`; the registry exchanges them for pull tokens scoped to one repository, each reused for `ACR_TOKEN_REUSE` (5 minutes). `with_blob_hosts(hosts)` names up to `MAX_BLOB_HOSTS` (16) hosts or `.`-prefixed suffixes that blob downloads may redirect to, such as `.blob.core.windows.net`; without any, a redirected download fails. `with_timeout` per request, up to 60 s, default `OCI_TIMEOUT` (10 s); `with_deadline` per fetch, up to 120 s, default 30 s. |
+| `OciAttestationSource::new(config, roots)` | The only trusted roots (TLS 1.3), for the registry and every blob host. Attestations are DSSE referrers of artifact type `application/vnd.dsse.envelope.v1+json`: at most `MAX_ATTESTATIONS` (32), each at most 4 MiB. |
+
+Give the admission identity `AcrPull` on the registry, and allow
+`.blob.core.windows.net`, where ACR redirects blob downloads. A failed fetch
+rejects the start as `attestations_unavailable`; alert on a rising count.
 
 ## Telemetry
 

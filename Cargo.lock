@@ -1897,6 +1897,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "tahiti-oci"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "ed25519-dalek",
+ "http",
+ "http-body-util",
+ "hyper",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tahiti-auth",
+ "tahiti-azure",
+ "tahiti-driver",
+ "tahiti-manager",
+ "tahiti-protocol",
+ "tahiti-supply-chain",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
 name = "tahiti-otlp"
 version = "0.1.0"
 dependencies = [
@@ -1938,9 +1962,11 @@ dependencies = [
  "tahiti-github",
  "tahiti-manager",
  "tahiti-memory",
+ "tahiti-oci",
  "tahiti-otlp",
  "tahiti-protocol",
  "tahiti-red-team",
+ "tahiti-supply-chain",
  "tahiti-telemetry",
  "tahiti-threat-harness",
  "tahiti-workspace",

@@ -62,6 +62,13 @@ impl AccessToken {
         value.set_sensitive(true);
         Ok(value)
     }
+
+    /// The token itself, for a request that carries it outside the
+    /// `Authorization` header, such as a token exchange. Never log it.
+    #[must_use]
+    pub fn secret(&self) -> &str {
+        self.0.as_str()
+    }
 }
 
 impl fmt::Debug for AccessToken {

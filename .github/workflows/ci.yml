@@ -81,6 +81,8 @@ jobs:
         run: ./tests/cortex_transport_contract.sh
       - name: Verify OTLP exporter contract
         run: ./tests/otlp_exporter_contract.sh
+      - name: Verify OCI attestation source contract
+        run: ./tests/oci_source_contract.sh
 
   format:
     name: Format
