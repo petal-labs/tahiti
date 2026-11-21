@@ -1656,6 +1656,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "tahiti-azure-disk"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "hmac",
+ "http",
+ "http-body-util",
+ "k8s-openapi",
+ "kube",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tahiti-auth",
+ "tahiti-azure",
+ "tahiti-driver",
+ "tahiti-manager",
+ "tahiti-workspace",
+ "tokio",
+ "tower",
+ "zeroize",
+]
+
+[[package]]
 name = "tahiti-bench"
 version = "0.1.0"
 dependencies = [
@@ -1954,6 +1977,7 @@ dependencies = [
  "tahiti-artifacts",
  "tahiti-auth",
  "tahiti-azure",
+ "tahiti-azure-disk",
  "tahiti-broker",
  "tahiti-cortex",
  "tahiti-credentials",
