@@ -204,7 +204,7 @@ impl<S: StateStore + 'static, C: Clock + Clone + 'static> Service<S, C> {
             Err(_error) => return Err(ServiceError::internal()),
         };
         let state = match state {
-            SandboxState::Pending => self.provision(authorization, &spec, &target).await?,
+            SandboxState::Pending => self.provision(authorization, key, &spec, &target).await?,
             other => other,
         };
         Ok(SandboxClaim {
@@ -219,6 +219,7 @@ impl<S: StateStore + 'static, C: Clock + Clone + 'static> Service<S, C> {
     async fn provision(
         &self,
         authorization: &AuthorizationContext,
+        key: &str,
         spec: &SandboxSpec,
         target: &LeaseTarget,
     ) -> Result<SandboxState, ServiceError> {
@@ -234,9 +235,12 @@ impl<S: StateStore + 'static, C: Clock + Clone + 'static> Service<S, C> {
                 {
                     Ok(mount) => mount,
                     Err(error) => {
-                        let _failed =
+                        // Nothing was created, so nothing is kept: the claim
+                        // this key made is released, and the next
+                        // reconciliation frees the sandbox ID for a retry.
+                        let _released =
                             self.manager
-                                .transition(authorization, target, SandboxState::Failed);
+                                .release_claim(authorization, key, &spec.sandbox_id);
                         return Err(match error {
                             VolumeMountError::Conflict => {
                                 ServiceError::new(ServiceErrorKind::LeaseConflict)
