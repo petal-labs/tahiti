@@ -217,8 +217,18 @@ authenticates nothing.
 | Setting | Bounds |
 | --- | --- |
 | `WorkspaceKeyProvider` | Maps each tenant/workspace to its own opaque key reference. An empty mapping is rejected. Changing a reference makes the volume ineligible to attach (ADR-028). In production, `KeyVaultKeyProvider` (see [Key Vault keys](#key-vault-keys)). |
-| `WorkspaceVolumeBackend` | Supplied by the deployment. Must keep the data encrypted at rest with the referenced key. |
+| `WorkspaceVolumeBackend` | `AzureDiskVolumeBackend` (ADR-056), or another backend that keeps the data encrypted at rest with the referenced key. |
+| `DiskCatalog::from_json` | Version 1, unknown fields refused, at most `MAX_DISK_CATALOG_BYTES` (1 MiB). The claims' `namespace`, a DNS label; `disk_size_gib`, 1 to 4,096; and 1 to `MAX_DISK_CLASSES` (256) `classes`, each a versioned Key Vault `key_id` exactly as its Disk Encryption Set holds it, a `storage_class`, and that `disk_encryption_set`'s resource ID. A key, storage class, or Disk Encryption Set appears at most once. |
+| `RecordKey::new` / `RecordKey::from_file` | 32 to 64 bytes, not one repeated byte, held only by the control plane. It protects each claim's record and holder. |
+| `AzureDiskConfig` | `with_reader_image` takes only a `sha256`-pinned image providing BusyBox's tools, default `DEFAULT_READER_IMAGE`; `with_checksum_timeout` up to 30 minutes, default 5; `with_api_timeout` up to 60 s, default `DISK_API_TIMEOUT` (10 s). |
 | Snapshots | Manifests carry no secret. A restore re-authorizes (ADR-030). |
+
+Each storage class in the disk catalog must use `disk.csi.azure.com`, name
+its key's Disk Encryption Set in `diskEncryptionSetID`, and reclaim with
+`Retain`; the backend refuses to create a claim on any other. Grant the
+control plane, in the catalog's namespace, `get`, `create`, and `update` on
+`persistentvolumeclaims`, `create` and `delete` on `jobs`, and `list` on
+`pods`, and cluster-wide `get` on `storageclasses` and `persistentvolumes`.
 
 ## Browser
 

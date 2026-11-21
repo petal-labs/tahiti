@@ -2,6 +2,7 @@
 
 - Status: Accepted
 - Date: 2026-11-20
+- Amended: 2026-11-21 (the Azure Disk backend consumes these references, ADR-056)
 
 ## Context
 
@@ -12,8 +13,9 @@ issues #143 and #154). A production provider must not hand out a reference
 to a key that no longer exists, is disabled, has expired, or cannot protect
 a disk. ADR-028 also asks that key destruction be verified, not assumed.
 
-The Azure Disk CSI volume backend that consumes these references is a
-separate issue (#160).
+The Azure Disk CSI volume backend that consumes these references is
+ADR-056 (#160). Its disk catalog derives each reference from the same
+versioned key ID.
 
 ## Decision
 
