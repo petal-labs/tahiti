@@ -207,19 +207,45 @@ class cannot be read, the API stalls, or the reader cannot read the disk:
 - another tenant attaches nothing, during the outage or after it;
 - the owner's disk restores with its checksum intact after recovery.
 
+A live run on AKS (`runtime/evidence/azure-2026-11-21-disk-volumes.json`)
+ran `tests/live_aks.rs` inside the cluster, as the control plane runs. The
+setup was:
+- a pod whose service account is federated through AKS workload identity;
+- exactly the RBAC above;
+- a temporary Key Vault, RSA key, and Disk Encryption Set.
+
+The run showed:
+- **Identity.** The key reference resolved through workload identity and
+  Key Vault.
+- **Encryption.** The Azure disk was encrypted with the customer-managed
+  key through the Disk Encryption Set, and its bound volume carried
+  `diskEncryptionSetID`.
+- **Checksum.** The detached checksum job on the real ext4 disk reported
+  exactly the digest of the files written.
+- **Restore and tampering.** The disk restored onto replacement compute,
+  and a relabelled claim failed as `Integrity`.
+- **Exclusivity.** A second pod on the claim stayed unscheduled, refused by
+  `ReadWriteOncePod`.
+
+Azure reports the Disk Encryption Set's resource group in upper case, so
+resource IDs are compared case-insensitively. This was also the first live
+run of `WorkloadIdentity`.
+
 Reproduce with:
 
 ```sh
 ./tests/azure_disk_backend_contract.sh
 cargo test -p tahiti-azure-disk --all-features
 cargo test -p tahiti-azure-disk --all-features --test reader_script -- --ignored
+# In a pod on AKS, with the variables tests/live_aks.rs documents:
+live_aks --ignored --nocapture
 ```
 
 ## Consequences
 
-- **Validation on AKS is part 2 of #160.** It covers the Azure Disk CSI
-  driver, a Disk Encryption Set with a Key Vault key, workspace attach and
-  detach, and a real checksum job, and it closes #160.
+- **Not wired into sandboxes yet.** The Kubernetes driver still mounts an
+  `emptyDir` at `/workspace`. Mounting the claim into the sandbox pod is a
+  separate step.
 - **The control plane needs Kubernetes access.** In the catalog's namespace
   it needs `get`, `create`, and `update` on persistent volume claims,
   `create` and `delete` on jobs, and `list` on pods. Cluster-wide, it needs

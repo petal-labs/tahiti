@@ -55,4 +55,13 @@ assert_contains docs/adr/028-encrypted-workspace-volumes.md 'ADR-056'
 assert_contains docs/adr/050-key-vault-key-providers.md 'ADR-056'
 assert_contains .github/workflows/ci.yml './tests/azure_disk_backend_contract.sh'
 
+# A live run on AKS passed and was torn down.
+readonly EVIDENCE=runtime/evidence/azure-2026-11-21-disk-volumes.json
+assert_contains "${EVIDENCE}" '"passed": true'
+assert_contains "${EVIDENCE}" '"checksum_matches_written_tree": true'
+assert_contains "${EVIDENCE}" '"record_verifies_encrypted": true'
+assert_contains "${EVIDENCE}" '"resource_group_deleted": true'
+assert_contains "${ADR}" "${EVIDENCE}"
+assert_contains "${TESTS}/live_aks.rs" 'fn a_workspace_disk_round_trips_on_aks'
+
 printf 'azure disk backend contract passed\n'
