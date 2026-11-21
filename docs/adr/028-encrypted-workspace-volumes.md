@@ -2,6 +2,7 @@
 
 - Status: Accepted
 - Date: 2026-11-17
+- Amended: 2026-11-21 (an Azure Disk CSI backend, ADR-056, issue #160)
 
 ## Context
 
@@ -72,7 +73,9 @@ the immutable image, browser profile, semantic memory, and workflow checkpoint.
 production encryption implementation. It preserves payload across manager
 restart and compute replacement so contract tests can verify lifecycle and
 checksum behavior. Production adapters must supply encryption and durable
-metadata guarantees behind the same fail-closed interface.
+metadata guarantees behind the same fail-closed interface. ADR-056 adds
+`AzureDiskVolumeBackend`, which keeps each volume as an Azure Disk CSI claim
+encrypted through its key's Disk Encryption Set.
 
 Tests prove:
 

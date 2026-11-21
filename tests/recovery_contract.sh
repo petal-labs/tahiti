@@ -55,13 +55,14 @@ FAULT-GITHUB-001 github-outage
 FAULT-CORTEX-001 cortex-outage
 FAULT-TELEMETRY-001 telemetry-outage
 FAULT-REGISTRY-001 registry-outage
+FAULT-STORAGE-002 azure-disk-outage
 FAULTS
 
 if grep -Fq '"enabled": false' "${ROOT_DIR}/${REGISTRY}"; then
   fail 'a fault scenario is disabled'
 fi
-[[ "$(grep -c '"id": "FAULT-' "${ROOT_DIR}/${REGISTRY}")" -eq 17 ]] ||
-  fail 'the registry must list exactly the seventeen documented faults'
+[[ "$(grep -c '"id": "FAULT-' "${ROOT_DIR}/${REGISTRY}")" -eq 18 ]] ||
+  fail 'the registry must list exactly the eighteen documented faults'
 
 # The operator runbook states the derived recovery point and time.
 assert_contains "${RUNBOOK}" '## Recovery point and recovery time'

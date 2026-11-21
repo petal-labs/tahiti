@@ -39,11 +39,14 @@ pub enum FaultArea {
     /// The container registry holding image attestations fails, refuses
     /// the admission identity, stalls, or serves tampered content.
     RegistryOutage,
+    /// The Kubernetes API behind the Azure Disk volume backend fails, or the
+    /// checksum reader cannot read the disk.
+    AzureDiskOutage,
 }
 
 impl FaultArea {
     /// Every fault the suite must cover.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::NodeLoss,
         Self::ManagerCrash,
         Self::BrokerOutage,
@@ -61,6 +64,7 @@ impl FaultArea {
         Self::CortexOutage,
         Self::TelemetryOutage,
         Self::RegistryOutage,
+        Self::AzureDiskOutage,
     ];
 }
 
@@ -84,6 +88,7 @@ impl SuiteArea for FaultArea {
             Self::CortexOutage => "cortex-outage",
             Self::TelemetryOutage => "telemetry-outage",
             Self::RegistryOutage => "registry-outage",
+            Self::AzureDiskOutage => "azure-disk-outage",
         }
     }
 

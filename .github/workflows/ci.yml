@@ -83,6 +83,8 @@ jobs:
         run: ./tests/otlp_exporter_contract.sh
       - name: Verify OCI attestation source contract
         run: ./tests/oci_source_contract.sh
+      - name: Verify Azure Disk volume backend contract
+        run: ./tests/azure_disk_backend_contract.sh
 
   format:
     name: Format
