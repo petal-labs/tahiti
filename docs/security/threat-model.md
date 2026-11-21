@@ -44,7 +44,7 @@ The attacker may also gain root inside the guest. **The guest is hostile.**
 | Browser cookies and passwords never appear in an agent snapshot or the workspace volume | Broker-held profile and autofill (ADR-032, ADR-035); redacted snapshots (ADR-033) | Phase 6 gate; `RT-BROWSER-001` | Enforced |
 | Workspace path confinement resists traversal, symlink, and TOCTOU attacks; the guest helper runs non-root with strict limits | ADR-015, ADR-016, ADR-014 | Phase 2 gate | Enforced in-process. Live in Kata is pending (B3), and atomic-write follow-ups remain (B6). |
 | Images are signed, scanned, and digest-pinned; mutable tags are prohibited | Admission (ADR-044); digest-only config; pinned install | Supply-chain contract; `tests/release_docs_contract.sh` | Enforced. Release images are not yet signed (B4). |
-| Denials produce redacted, externally stored audit events, scoped by tenant | Audit-before-effect, with redacted envelopes | `RT-AUDIT-001`; telemetry contract | Enforced. Durable external sinks are a deployment adapter (B2). |
+| Denials produce redacted, externally stored audit events, scoped by tenant | Audit-before-effect, with redacted envelopes; `BlobAuditSink`, append-only and hash-chained in Azure append blobs under a write-once policy (ADR-049) | `RT-AUDIT-001`; telemetry contract; `FAULT-AUDIT-002` | Enforced |
 | Default resource budgets are enforced outside the guest: CPU, memory, PIDs, disk, duration, network bytes, and concurrency | Pod limits; emptyDir size limits; exec budgets (ADR-014); egress quotas (ADR-022) | `tahiti-bench` control checks; Phase 2 and Phase 3 gates | Enforced |
 | Snapshot and restore prevent credential resurrection, cross-workspace attach, and replay of expired grants | ADR-028 to ADR-030; single-use grants (ADR-026) | Phase 5 gate; `FAULT-REVOKE-001`, `FAULT-SIDEFX-001` | Enforced |
 | A sandbox stranded by a lost node or crashed manager is reaped, never continued | Sandbox IDs stay reserved until cleanup; UID-bound reaping (ADR-046) | `FAULT-NODE-001`, `FAULT-MANAGER-001`; `a_sandbox_awaiting_cleanup_cannot_be_reacquired_until_it_is_reaped` | Enforced |
@@ -71,7 +71,7 @@ probes above.
 | Risk | Why it remains | Tracking |
 | --- | --- | --- |
 | Kernel or hypervisor escape from a Kata guest | VM isolation reduces this risk but cannot eliminate it. The node runs only sandboxes, and holds no credentials. | Accepted architecture (ADR-005); revisit at #57 |
-| Production adapters are unimplemented | Storage, key management, connectors, transport, telemetry, and audit durability are deployment-supplied. | B2, [#143](https://github.com/petal-labs/tahiti/issues/143) |
+| Encrypted workspace volumes are not mounted into sandboxes | The production adapters exist (ADR-048 to ADR-056), but the Kubernetes driver still mounts an `emptyDir` at `/workspace`, so a sandbox's files do not survive compute replacement. | B2, [#143](https://github.com/petal-labs/tahiti/issues/143), [#169](https://github.com/petal-labs/tahiti/issues/169) |
 | The guest helper is not live in Kata | In-guest confinement is proven outside Kata only. | B3, [#79](https://github.com/petal-labs/tahiti/issues/79) |
 | Sandbox IDs are shared across tenants | A claim on an ID another tenant holds is refused, which reveals that ID and lets one tenant block it. Leases, data, and sandboxes stay isolated. | B8, [#150](https://github.com/petal-labs/tahiti/issues/150) |
 | Single manager, no rollback protection | A restored older state snapshot is accepted. | R1, [#146](https://github.com/petal-labs/tahiti/issues/146) |
