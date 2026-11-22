@@ -6,7 +6,10 @@ use tahiti_auth::AuthorizationContext;
 use tahiti_driver::{DriverError, ReconcileTarget, WorkspaceMount};
 use tahiti_protocol::{Lease, ProtocolVersion, SandboxSpec, Validate};
 
-use crate::RuntimeProfile;
+use crate::{
+    RuntimeProfile,
+    guest::{bundle_mount, bundle_volume, guest_command, guest_port, is_bundle_volume},
+};
 
 pub(crate) const TENANT_LABEL: &str = "tahiti.dev/tenant";
 pub(crate) const WORKSPACE_LABEL: &str = "tahiti.dev/workspace";
@@ -26,7 +29,7 @@ pub(crate) const RUNTIME_CLASS_LABEL: &str = "tahiti.dev/runtime-class";
 /// Namespace baseline that denies all ingress and egress for every
 /// Tahiti-managed pod. It is never relaxed by the driver.
 pub(crate) const ISOLATION_POLICY_NAME: &str = "tahiti-sandbox-isolation";
-const MANAGED_BY_LABEL: &str = "app.kubernetes.io/managed-by";
+pub(crate) const MANAGED_BY_LABEL: &str = "app.kubernetes.io/managed-by";
 /// Node label set only after the node has loaded and verified the pinned
 /// deny-all nftables ruleset (ADR-018).
 pub(crate) const NETWORK_BASELINE_LABEL: &str = "tahiti.dev/network-baseline";
@@ -124,7 +127,7 @@ fn render_sandbox_with_lease(
         }
         None => json!({"name": WORKSPACE_VOLUME, "emptyDir": {"sizeLimit": "1Gi"}}),
     };
-    Ok(json!({
+    let mut sandbox = json!({
         "apiVersion": "agents.x-k8s.io/v1beta1",
         "kind": "Sandbox",
         "metadata": {
@@ -186,7 +189,24 @@ fn render_sandbox_with_lease(
                 }
             }
         }
-    }))
+    });
+    // A leased sandbox runs the guest helper, which reads its lease's bundle
+    // from the one Secret the service delivers (ADR-058).
+    if let Some(lease_id) = lease_id {
+        let pod = &mut sandbox["spec"]["podTemplate"]["spec"];
+        let container = &mut pod["containers"][0];
+        container["command"] = guest_command();
+        container["ports"] = guest_port();
+        push(&mut container["volumeMounts"], bundle_mount());
+        push(&mut pod["volumes"], bundle_volume(&label_value(lease_id)));
+    }
+    Ok(sandbox)
+}
+
+fn push(array: &mut Value, item: Value) {
+    if let Some(items) = array.as_array_mut() {
+        items.push(item);
+    }
 }
 
 pub(crate) fn resource_name(authorization: &AuthorizationContext, sandbox_id: &str) -> String {
@@ -272,7 +292,37 @@ pub(crate) fn is_hardened(resource: &Value, profile: RuntimeProfile) -> bool {
         && container["securityContext"]["allowPrivilegeEscalation"] == false
         && container["securityContext"]["readOnlyRootFilesystem"] == true
         && no_host_paths(pod)
-        && only_sandbox_volumes(pod, labels[WORKSPACE_CLAIM_LABEL].as_str())
+        && only_sandbox_volumes(
+            pod,
+            labels[WORKSPACE_CLAIM_LABEL].as_str(),
+            labels[LEASE_LABEL].as_str(),
+        )
+        && runs_only_its_guest(container, labels[LEASE_LABEL].as_str())
+}
+
+/// A leased sandbox's container runs exactly the guest helper, listens only
+/// on the guest port, and mounts its bundle read-only. An unleased one runs
+/// its image unchanged and mounts no bundle.
+fn runs_only_its_guest(container: &Value, lease: Option<&str>) -> bool {
+    let base_mounts = json!([
+        {"name": WORKSPACE_VOLUME, "mountPath": "/workspace"},
+        {"name": TMP_VOLUME, "mountPath": "/tmp"}
+    ]);
+    match lease {
+        Some(_lease) => {
+            let mut mounts = base_mounts;
+            push(&mut mounts, bundle_mount());
+            container["command"] == guest_command()
+                && container.get("args").is_none()
+                && container["ports"] == guest_port()
+                && container["volumeMounts"] == mounts
+        }
+        None => {
+            container.get("command").is_none()
+                && container.get("ports").is_none()
+                && container["volumeMounts"] == base_mounts
+        }
+    }
 }
 
 fn no_host_paths(pod: &Value) -> bool {
@@ -283,13 +333,19 @@ fn no_host_paths(pod: &Value) -> bool {
     })
 }
 
-/// True only for exactly the sandbox's two volumes: an ephemeral `tmp`, and
-/// a `workspace` that is either ephemeral or, when the sandbox is labelled
-/// with a claim, exactly that claim, writable. Nothing else, such as a
+/// True only for exactly the sandbox's volumes: an ephemeral `tmp`, a
+/// `workspace` that is either ephemeral or, when the sandbox is labelled with
+/// a claim, exactly that claim, writable, and, for a leased sandbox, exactly
+/// its own lease's bundle Secret (ADR-058). Nothing else, such as another
 /// secret, a projected token, or a second claim, may be mounted.
-fn only_sandbox_volumes(pod: &Value, claim: Option<&str>) -> bool {
-    let Some([workspace, tmp]) = pod["volumes"].as_array().map(Vec::as_slice) else {
-        return false;
+fn only_sandbox_volumes(pod: &Value, claim: Option<&str>, lease: Option<&str>) -> bool {
+    let volumes = pod["volumes"].as_array().map(Vec::as_slice);
+    let (workspace, tmp) = match (volumes, lease) {
+        (Some([workspace, tmp]), None) => (workspace, tmp),
+        (Some([workspace, tmp, bundle]), Some(lease)) if is_bundle_volume(bundle, lease) => {
+            (workspace, tmp)
+        }
+        _ => return false,
     };
     let ephemeral = |volume: &Value| {
         volume.as_object().is_some_and(|fields| {
@@ -347,6 +403,19 @@ fn owner_hash(authorization: &AuthorizationContext) -> String {
     )
 }
 
+/// The ownership labels of a leased target's resources, without the spec,
+/// profile, or lease labels.
+pub(crate) fn owner_labels(target: &ReconcileTarget) -> Value {
+    json!({
+        MANAGED_BY_LABEL: "tahiti",
+        TENANT_LABEL: label_value(target.tenant()),
+        WORKSPACE_LABEL: label_value(target.workspace()),
+        RUN_LABEL: label_value(target.run()),
+        SANDBOX_LABEL: label_value(target.sandbox_id()),
+        OWNER_LABEL: owner_hash_for(target.tenant(), target.workspace(), target.run()),
+    })
+}
+
 fn owner_hash_for(tenant: &str, workspace: &str, run: &str) -> String {
     short_hash(&format!("{tenant}\0{workspace}\0{run}"))
 }
@@ -362,7 +431,7 @@ fn spec_hash(spec: &SandboxSpec) -> String {
     ))
 }
 
-fn label_value(value: &str) -> String {
+pub(crate) fn label_value(value: &str) -> String {
     let valid_edges = value
         .as_bytes()
         .first()
@@ -378,7 +447,7 @@ fn label_value(value: &str) -> String {
     }
 }
 
-fn short_hash(value: &str) -> String {
+pub(crate) fn short_hash(value: &str) -> String {
     let digest = Sha256::digest(value.as_bytes());
     digest[..16]
         .iter()

@@ -18,7 +18,7 @@ use tahiti_protocol::{ProtocolVersion, SandboxSpec, SandboxState};
 use crate::{
     Adr005LocalDevelopment, InMemoryRuntimeAuditSink, KubernetesDriverConfig,
     KubernetesSandboxDriver, RuntimeAuditDecision, RuntimeProfile, RuntimeRefusal,
-    api::{ApiError, ApiFuture, ResourceApi, RuntimeClassApi},
+    api::{ApiError, ApiFuture, ResourceApi, RuntimeClassApi, SecretApi},
     map_state, render_isolation_policy, render_sandbox, render_sandbox_for,
 };
 
@@ -1216,6 +1216,7 @@ async fn a_leased_sandbox_mounts_exactly_its_attached_workspace_claim() {
         json!([
             {"name": "workspace", "persistentVolumeClaim": {"claimName": "tahiti-ws-0123456789abcdef0123456789abcdef"}},
             {"name": "tmp", "emptyDir": {"sizeLimit": "256Mi"}},
+            crate::guest::bundle_volume("lease-1"),
         ])
     );
     assert_eq!(
@@ -1373,4 +1374,481 @@ fn workspace_mounts_name_only_dns_labels() {
         format!("{:?}", mount("tahiti-ws-1")),
         "WorkspaceMount { redacted: true }"
     );
+}
+
+/// Records the bundle Secrets a driver writes; it has no read, like the
+/// service's own permissions.
+#[derive(Default)]
+pub(crate) struct FakeSecrets {
+    secrets: Mutex<BTreeMap<String, Value>>,
+    fail: std::sync::atomic::AtomicBool,
+}
+
+impl FakeSecrets {
+    fn secret(&self, name: &str) -> Option<Value> {
+        self.secrets.lock().expect("secrets").get(name).cloned()
+    }
+
+    fn names(&self) -> Vec<String> {
+        self.secrets
+            .lock()
+            .expect("secrets")
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    fn fail(&self) {
+        self.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl SecretApi for FakeSecrets {
+    fn put(&self, manifest: Value) -> ApiFuture<'_, ()> {
+        Box::pin(async move {
+            if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(ApiError::Failed);
+            }
+            let name = manifest["metadata"]["name"]
+                .as_str()
+                .expect("secret name")
+                .to_owned();
+            self.secrets.lock().expect("secrets").insert(name, manifest);
+            Ok(())
+        })
+    }
+
+    fn remove<'a>(&'a self, name: &'a str) -> ApiFuture<'a, ()> {
+        Box::pin(async move {
+            if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(ApiError::Failed);
+            }
+            self.secrets.lock().expect("secrets").remove(name);
+            Ok(())
+        })
+    }
+}
+
+const LEASE: &str = "lease_0123456789abcdef0123456789abcdef";
+const GUEST_INGRESS_POLICY: &str = "tahiti-guest-ingress";
+
+fn bundle_secret() -> String {
+    crate::guest::bundle_secret_for_lease(LEASE)
+}
+
+struct GuestRig {
+    api: Arc<FakeApi>,
+    policies: Arc<FakeApi>,
+    secrets: Arc<FakeSecrets>,
+    driver: KubernetesSandboxDriver,
+}
+
+fn guest_rig() -> GuestRig {
+    let api = Arc::new(FakeApi::default());
+    let policies = Arc::new(FakeApi::default());
+    let secrets = Arc::new(FakeSecrets::default());
+    let driver = KubernetesSandboxDriver::with_apis(api.clone(), policies.clone())
+        .with_secrets(secrets.clone());
+    GuestRig {
+        api,
+        policies,
+        secrets,
+        driver,
+    }
+}
+
+impl GuestRig {
+    async fn create(&self) -> String {
+        self.driver
+            .create_leased(
+                &authorization(),
+                &spec("registry.test/guest@sha256:111"),
+                LEASE,
+                &CancellationToken::new(),
+            )
+            .await
+            .expect("create leased");
+        self.api.only_name()
+    }
+
+    fn mark_ready_at(&self, name: &str, address: &str) {
+        self.api.mark_ready(name);
+        let mut state = self.api.state.lock().expect("fake lock");
+        state.resources.get_mut(name).expect("resource")["status"]["podIPs"] = json!([address]);
+    }
+
+    async fn address(&self, lease_id: &str) -> Result<std::net::SocketAddr, DriverErrorCode> {
+        self.driver
+            .guest_address(
+                &authorization(),
+                lease_id,
+                "sandbox-1",
+                &CancellationToken::new(),
+            )
+            .await
+            .map_err(|error| error.code())
+    }
+}
+
+#[tokio::test]
+async fn a_leased_sandbox_runs_its_guest_helper_with_only_its_own_bundle() {
+    let rig = guest_rig();
+    let name = rig.create().await;
+    let pod = rig.api.resource(&name)["spec"]["podTemplate"]["spec"].clone();
+    let container = &pod["containers"][0];
+    assert_eq!(
+        container["command"],
+        json!([
+            "/usr/local/bin/tahiti-guest",
+            "--bundle",
+            "/run/tahiti/guest/bundle.json",
+            "--workspace",
+            "/workspace",
+            "--listen",
+            "0.0.0.0:7443"
+        ])
+    );
+    assert!(container.get("args").is_none());
+    assert_eq!(
+        container["ports"],
+        json!([{"name": "guest", "containerPort": 7443, "protocol": "TCP"}])
+    );
+    assert_eq!(
+        container["volumeMounts"][2],
+        json!({"name": "guest-bundle", "mountPath": "/run/tahiti/guest", "readOnly": true})
+    );
+    assert_eq!(
+        pod["volumes"][2],
+        json!({"name": "guest-bundle", "secret": {
+            "secretName": bundle_secret(),
+            "defaultMode": 0o400,
+            "items": [{"key": "bundle.json", "path": "bundle.json"}],
+        }})
+    );
+    // The guest keeps every other control: no token, read-only root, its
+    // own user and group, which own the bundle through the fsGroup.
+    assert_eq!(pod["automountServiceAccountToken"], false);
+    assert_eq!(container["securityContext"]["readOnlyRootFilesystem"], true);
+    assert_eq!(pod["securityContext"]["runAsUser"], 65532);
+    assert_eq!(pod["securityContext"]["runAsGroup"], 65532);
+    assert_eq!(pod["securityContext"]["fsGroup"], 65532);
+
+    // An unleased sandbox has no lease to bind a guest to: it runs its image
+    // unchanged and mounts no bundle.
+    let unleased =
+        render_sandbox(&authorization(), &spec("registry.test/guest@sha256:111")).expect("render");
+    let unleased = &unleased["spec"]["podTemplate"]["spec"];
+    assert!(unleased["containers"][0].get("command").is_none());
+    assert!(unleased["containers"][0].get("ports").is_none());
+    assert_eq!(unleased["volumes"].as_array().map(Vec::len), Some(2));
+}
+
+#[tokio::test]
+async fn a_sandbox_whose_guest_was_changed_is_never_reported_or_reached() {
+    let tampers: [(&str, PodEdit); 8] = [
+        (
+            "another command",
+            Box::new(|pod| pod["containers"][0]["command"] = json!(["/bin/sh"])),
+        ),
+        (
+            "added arguments",
+            Box::new(|pod| pod["containers"][0]["args"] = json!(["--listen", "0.0.0.0:1"])),
+        ),
+        (
+            "no command",
+            Box::new(|pod| {
+                pod["containers"][0]
+                    .as_object_mut()
+                    .expect("container")
+                    .remove("command");
+            }),
+        ),
+        (
+            "another port",
+            Box::new(|pod| {
+                pod["containers"][0]["ports"] =
+                    json!([{"name": "guest", "containerPort": 22, "protocol": "TCP"}]);
+            }),
+        ),
+        (
+            "a writable bundle",
+            Box::new(|pod| pod["containers"][0]["volumeMounts"][2]["readOnly"] = json!(false)),
+        ),
+        (
+            "another lease's bundle",
+            Box::new(|pod| {
+                pod["volumes"][2]["secret"]["secretName"] =
+                    json!("tahiti-guest-ffffffffffffffffffffffffffffffff");
+            }),
+        ),
+        (
+            "a group-writable bundle",
+            Box::new(|pod| pod["volumes"][2]["secret"]["defaultMode"] = json!(0o660)),
+        ),
+        (
+            "no bundle",
+            Box::new(|pod| {
+                pod["volumes"].as_array_mut().expect("volumes").pop();
+                pod["containers"][0]["volumeMounts"]
+                    .as_array_mut()
+                    .expect("mounts")
+                    .pop();
+            }),
+        ),
+    ];
+    for (tamper, edit) in tampers {
+        let rig = guest_rig();
+        let name = rig.create().await;
+        rig.mark_ready_at(&name, "10.244.1.7");
+        rig.api.edit_pod(&name, &*edit);
+        assert_eq!(
+            rig.address(LEASE).await,
+            Err(DriverErrorCode::Internal),
+            "{tamper}"
+        );
+        rig.driver
+            .status(&authorization(), &target(), &CancellationToken::new())
+            .await
+            .expect_err(tamper);
+    }
+}
+
+#[tokio::test]
+async fn the_guest_is_reached_only_at_its_ready_sandbox_address() {
+    let rig = guest_rig();
+    let name = rig.create().await;
+    assert_eq!(
+        rig.address(LEASE).await,
+        Err(DriverErrorCode::Internal),
+        "a pending sandbox has no guest yet"
+    );
+    rig.api.mark_ready(&name);
+    assert_eq!(
+        rig.address(LEASE).await,
+        Err(DriverErrorCode::Internal),
+        "a ready sandbox that reports no address"
+    );
+    rig.mark_ready_at(&name, "10.244.1.7");
+    assert_eq!(
+        rig.address(LEASE).await,
+        Ok("10.244.1.7:7443".parse().expect("address"))
+    );
+    assert_eq!(
+        rig.address("lease_ffffffffffffffffffffffffffffffff").await,
+        Err(DriverErrorCode::NotFound),
+        "another lease of the same sandbox ID"
+    );
+    rig.mark_ready_at(&name, "not-an-address");
+    assert_eq!(rig.address(LEASE).await, Err(DriverErrorCode::Internal));
+
+    // A weakened guest ingress policy is never trusted to reach a guest.
+    rig.mark_ready_at(&name, "10.244.1.7");
+    let mut broad = rig.policies.resource(GUEST_INGRESS_POLICY);
+    broad["spec"]["ingress"][0]["from"] = json!([{}]);
+    rig.policies.insert(GUEST_INGRESS_POLICY, broad);
+    assert_eq!(rig.address(LEASE).await, Err(DriverErrorCode::Internal));
+}
+
+#[test]
+fn guest_ingress_admits_only_the_service_pods_to_the_guest_port() {
+    let policy = crate::guest::render_guest_ingress_policy("tahiti-system");
+    assert_eq!(policy["metadata"]["name"], GUEST_INGRESS_POLICY);
+    assert_eq!(
+        policy["spec"],
+        json!({
+            "podSelector": {"matchLabels": {"app.kubernetes.io/managed-by": "tahiti"}},
+            "policyTypes": ["Ingress"],
+            "ingress": [{
+                "from": [{
+                    "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "tahiti-system"}},
+                    "podSelector": {"matchLabels": {"app.kubernetes.io/name": "tahiti"}},
+                }],
+                "ports": [{"protocol": "TCP", "port": 7443}],
+            }],
+        })
+    );
+    // The deny-all isolation policy still has no rules at all.
+    assert!(crate::manifest::is_isolating(&render_isolation_policy()));
+}
+
+#[tokio::test]
+async fn sandboxes_are_created_only_while_guest_ingress_admits_nothing_more() {
+    let weakened: [(&str, PodEdit); 6] = [
+        (
+            "any source",
+            Box::new(|spec| spec["ingress"][0]["from"] = json!([{}])),
+        ),
+        (
+            "any namespace",
+            Box::new(|spec| {
+                spec["ingress"][0]["from"][0]
+                    .as_object_mut()
+                    .expect("peer")
+                    .remove("namespaceSelector");
+            }),
+        ),
+        (
+            "another namespace",
+            Box::new(|spec| {
+                spec["ingress"][0]["from"][0]["namespaceSelector"]["matchLabels"]["kubernetes.io/metadata.name"] =
+                    json!("default");
+            }),
+        ),
+        (
+            "every port",
+            Box::new(|spec| {
+                spec["ingress"][0]
+                    .as_object_mut()
+                    .expect("rule")
+                    .remove("ports");
+            }),
+        ),
+        (
+            "an added egress rule",
+            Box::new(|spec| {
+                spec["policyTypes"] = json!(["Ingress", "Egress"]);
+                spec["egress"] = json!([{}]);
+            }),
+        ),
+        (
+            "a second rule",
+            Box::new(|spec| {
+                spec["ingress"]
+                    .as_array_mut()
+                    .expect("rules")
+                    .push(json!({"ports": [{"protocol": "TCP", "port": 22}]}));
+            }),
+        ),
+    ];
+    for (weakening, edit) in weakened {
+        let rig = guest_rig();
+        let mut policy = crate::guest::render_guest_ingress_policy("tahiti-system");
+        edit(&mut policy["spec"]);
+        rig.policies.insert(GUEST_INGRESS_POLICY, policy);
+        rig.driver.preflight().await.expect_err(weakening);
+        rig.driver
+            .create_leased(
+                &authorization(),
+                &spec("registry.test/guest@sha256:111"),
+                LEASE,
+                &CancellationToken::new(),
+            )
+            .await
+            .expect_err(weakening);
+        assert_eq!(rig.api.create_attempts(), 0, "{weakening}");
+    }
+
+    // A missing policy is created, exactly.
+    let rig = guest_rig();
+    rig.driver.preflight().await.expect("preflight");
+    assert_eq!(
+        rig.policies.resource(GUEST_INGRESS_POLICY)["spec"],
+        crate::guest::render_guest_ingress_policy("tahiti-system")["spec"]
+    );
+}
+
+#[tokio::test]
+async fn a_bundle_is_written_rotated_and_withdrawn_only_for_its_lease() {
+    let rig = guest_rig();
+    let cancellation = CancellationToken::new();
+    rig.driver
+        .deliver_guest_bundle(
+            &authorization(),
+            LEASE,
+            "sandbox-1",
+            b"{\"first\":1}",
+            &cancellation,
+        )
+        .await
+        .expect("deliver");
+    let secret = rig.secrets.secret(&bundle_secret()).expect("bundle secret");
+    assert_eq!(secret["kind"], "Secret");
+    assert_eq!(secret["type"], "Opaque");
+    assert_eq!(secret["data"], json!({"bundle.json": "eyJmaXJzdCI6MX0="}));
+    assert_eq!(secret["metadata"]["labels"][LEASE_LABEL], LEASE);
+    assert_eq!(secret["metadata"]["labels"][TENANT_LABEL], "tenant-a");
+    assert_eq!(
+        secret["metadata"]["labels"]["tahiti.dev/sandbox"],
+        "sandbox-1"
+    );
+
+    // A rotation rewrites the one Secret.
+    rig.driver
+        .deliver_guest_bundle(
+            &authorization(),
+            LEASE,
+            "sandbox-1",
+            b"{\"second\":2}",
+            &cancellation,
+        )
+        .await
+        .expect("rotate");
+    assert_eq!(rig.secrets.names(), vec![bundle_secret()]);
+    assert_eq!(
+        rig.secrets.secret(&bundle_secret()).expect("secret")["data"],
+        json!({"bundle.json": "eyJzZWNvbmQiOjJ9"})
+    );
+
+    for bad in [Vec::new(), vec![b'x'; 16_385]] {
+        let error = rig
+            .driver
+            .deliver_guest_bundle(&authorization(), LEASE, "sandbox-1", &bad, &cancellation)
+            .await
+            .expect_err("empty or oversized");
+        assert_eq!(error.code(), DriverErrorCode::InvalidRequest);
+    }
+    let error = rig
+        .driver
+        .deliver_guest_bundle(&authorization(), "", "sandbox-1", b"{}", &cancellation)
+        .await
+        .expect_err("no lease");
+    assert_eq!(error.code(), DriverErrorCode::InvalidRequest);
+
+    // Withdrawal removes it, and is idempotent.
+    let target = ReconcileTarget::new(
+        ProtocolVersion::current(),
+        "tenant-a",
+        "workspace-a",
+        "run-a",
+        LEASE,
+        "sandbox-1",
+    )
+    .expect("target");
+    for _attempt in 0..2 {
+        rig.driver
+            .withdraw_guest_bundle(&target, &cancellation)
+            .await
+            .expect("withdraw");
+    }
+    assert_eq!(rig.secrets.names(), Vec::<String>::new());
+
+    rig.secrets.fail();
+    let error = rig
+        .driver
+        .deliver_guest_bundle(&authorization(), LEASE, "sandbox-1", b"{}", &cancellation)
+        .await
+        .expect_err("an unavailable API");
+    assert_eq!(error.code(), DriverErrorCode::Internal);
+    rig.driver
+        .withdraw_guest_bundle(&target, &cancellation)
+        .await
+        .expect_err("an unavailable API");
+}
+
+#[test]
+fn the_manager_namespace_is_configurable_but_never_the_sandbox_namespace() {
+    let config = KubernetesDriverConfig::new("tahiti-sandboxes").expect("config");
+    assert_eq!(config.manager_namespace(), "tahiti-system");
+    let moved = config
+        .clone()
+        .with_manager_namespace("tahiti-control")
+        .expect("another namespace");
+    assert_eq!(moved.manager_namespace(), "tahiti-control");
+    for invalid in ["tahiti-sandboxes", "", "Upper"] {
+        let error = config
+            .clone()
+            .with_manager_namespace(invalid)
+            .expect_err("invalid manager namespace");
+        assert_eq!(error.code(), DriverErrorCode::InvalidRequest);
+    }
 }
