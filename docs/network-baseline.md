@@ -40,8 +40,16 @@ The installer:
 
 When the egress proxy (ADR-019) is deployed, add `--proxy <ip:port>` (IPv4
 or `[IPv6]:port`, up to four) to admit TCP from sandbox pods to exactly that
-address and port, plus its established replies. It is the ruleset's only
-allow rule. Run the proxy off sandbox nodes.
+address and port, plus its established replies. Run the proxy off sandbox
+nodes.
+
+Add `--manager <cidr>` (up to four) with the pod ranges of the system nodes
+the tahiti service runs on. It admits TCP from those ranges to exactly the
+guest helper port, 7443, of a sandbox pod, plus the established replies, so
+the service can reach each sandbox's guest (ADR-058). A sandbox pod is never
+admitted as a manager, even inside a manager range, and a sandbox pod still
+cannot open any connection itself. The proxy and manager exceptions are the
+ruleset's only allow rules.
 
 Then taint and label the node as it prints:
 

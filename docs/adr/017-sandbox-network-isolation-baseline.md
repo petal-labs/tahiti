@@ -29,7 +29,7 @@ is gone can leak policies when no later destroy or reap call arrives.
 - `status` verifies the policy on every call. A sandbox is never reported, and
   so never handed out as Ready, while isolation is missing or weakened.
 - The driver never deletes or relaxes the policy. The narrow manager-to-guest
-  ingress rule arrives with guest delivery (#79).
+  ingress rule is a second, exactly verified policy (ADR-058).
 - The driver needs `create` and `get` on `networkpolicies` in its namespace.
 
 ## Consequences

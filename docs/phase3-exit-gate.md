@@ -98,7 +98,7 @@ The gate also runs the acceptance tests of each dependency:
 
 The fixtures run the shipped ruleset and the real proxy in Linux network
 namespaces, not on a Kubernetes node with a CNI and Kata. The live
-counterparts are the opt-in `live_egress` test (#20) and guest delivery with
-live conformance (#79). That work also installs the guest forwarder and the
+counterparts are the opt-in `live_egress` test (#20), guest live conformance
+(#79), and live guest egress (#177). #177 installs the guest forwarder and the
 interception authority in the guest image, and registers grants from the
 manager.
