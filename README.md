@@ -59,6 +59,7 @@ cargo test -p tahiti-client --test conformance
 cargo test -p tahiti --all-targets
 ./tests/control_plane_contract.sh
 ./tests/guest_delivery_contract.sh
+./tests/guest_egress_contract.sh
 cargo test -p tahiti-auth --all-targets
 cargo test -p tahiti-driver --all-targets
 cargo test -p tahiti-manager --all-targets

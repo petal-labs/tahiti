@@ -20,10 +20,12 @@ control-plane service is
 
 The service creates and reaps sandboxes and serves their leases. Exec and
 file operations reach the guest helper in each leased Kata sandbox, so every
-sandbox image must provide it (ADR-058). Guest egress through the proxy is
-not yet wired (blocker B3 in [`release-blockers.md`](release-blockers.md)).
-The brokers and the egress proxy are not yet part of the service; a
-deployment wires them as described in [`configuration.md`](configuration.md).
+sandbox image must provide it (ADR-058). The service also runs the egress
+proxy: a sandbox that asks for `network.egress`, of an identity with egress
+rules, reaches those destinations through it (ADR-059). Live egress in Kata
+is not yet proven (blocker B3 in [`release-blockers.md`](release-blockers.md)).
+The brokers are not yet part of the service; a deployment wires them as
+described in [`configuration.md`](configuration.md).
 
 ## Supported topology
 
@@ -145,13 +147,17 @@ kubectl get node <system-node> -o jsonpath='{.spec.podCIDR}'
 
 ```sh
 sudo ./deploy/node/install-sandbox-deny.sh --pod-cidr <pod-cidr> --pod-interface 'veth*' --pod-interface cni0 \
-  --manager <system-node-pod-cidr>
+  --manager <system-node-pod-cidr> --proxy <system-node-pod-cidr>:8444
 ```
 
 `--manager` admits TCP from the service's nodes to the guest helper port,
 7443, of each sandbox pod, and nothing else (ADR-058). Pass exactly the system
 nodes' pod ranges, never a range that holds another sandbox node. Without it
 the service cannot reach any guest, and exec and file operations refuse.
+
+`--proxy` admits TCP from each sandbox pod to the egress proxy, port 8444 of
+the service's pod, and nothing else (ADR-059). Pass the same ranges. Without
+it, no guest reaches the proxy and every egress attempt is denied.
 
 Only after it reports `Baseline loaded and verified`, mark the node as
 attested. The production driver schedules sandboxes only on attested nodes.
@@ -177,8 +183,8 @@ only:
   checksum jobs, and list pods, in `tahiti-sandboxes` (ADR-056, ADR-057). It
   can never delete a claim;
 - create, replace, and delete each lease's guest bundle Secret, and create
-  or verify the guest ingress policy, in `tahiti-sandboxes` (ADR-058). It can
-  never read a Secret;
+  or verify the guest ingress and egress policies, in `tahiti-sandboxes`
+  (ADR-058, ADR-059). It can never read a Secret;
 - read the `kata-qemu` RuntimeClass, and read storage classes and
   persistent volumes.
 
@@ -210,7 +216,11 @@ only:
 
 4. **Write its configuration.** Start from
    `deploy/service/config.example.json`. Bind each workload's SPIFFE ID to
-   its tenant, workspace, and run, and keep the file paths as they are.
+   its tenant, workspace, and run, and keep the file paths as they are. To
+   let a workload's sandboxes reach destinations, list them in its
+   binding's `egress` rules; without rules, no sandbox of it gets egress.
+   The egress proxy verifies destinations against the same roots file as
+   the workspace volumes.
    [`configuration.md`](configuration.md#service) lists every field and
    bound. Then load it:
 

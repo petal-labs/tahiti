@@ -63,8 +63,11 @@ on the CNI:
 
 Without `--proxy`, the baseline has no exceptions, so it is fully active
 whether or not any proxy exists. ADR-019 adds the single reviewed exception:
-TCP to exactly the proxy's address and port, plus established replies. A
-proxy outage therefore leaves guests with no egress at all.
+TCP to exactly the proxy's address and port, plus established replies. Since
+ADR-059 the address may be the pod range of the nodes the tahiti service
+runs on, since the proxy runs in its pod; a range is never `/0` and never
+admits a sandbox pod. A proxy outage therefore leaves guests with no egress
+at all.
 
 ### DG-04: package installation
 
