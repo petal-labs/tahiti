@@ -46,9 +46,13 @@ fi
   fail 'an operation is not audited before effect'
 assert_contains "${SRC}/startup.rs" '.preflight()'
 assert_contains crates/tahiti-driver-k8s/src/driver.rs 'pub async fn preflight'
-# Kubernetes has no guest helper yet (B3): the data plane must refuse there.
-assert_contains "${SRC}/main.rs" 'NoGuestHelper'
-assert_contains docs/release-blockers.md '[#79]'
+# On Kubernetes the driver itself delivers each lease's guest bundle and
+# finds its guest (ADR-058); nothing stands in for it.
+assert_contains "${SRC}/main.rs" 'prepare(config, Arc::clone(&driver) as _, driver, volumes)'
+if grep -q 'NoGuestHelper' "${ROOT_DIR}/${SRC}/main.rs"; then
+  fail 'the deployed service runs without guest helpers'
+fi
+assert_contains "${SRC}/guest.rs" 'impl GuestDelivery for KubernetesSandboxDriver'
 
 # The required negative tests exist.
 for test in only_a_trusted_bound_workload_certificate_reaches_the_service \
@@ -73,11 +77,12 @@ if grep -Eq 'tolerations:|hostNetwork: true|hostPID: true|privileged: true|hostP
   fail 'the service can run on a sandbox node or with host access'
 fi
 rbac_rules="$(grep -E '^\s+(resources|verbs|resourceNames):' "${ROOT_DIR}/${MANIFEST}")"
-if grep -Eq '"\*"|secrets|nodes|exec|watch|patch|escalate|bind|impersonate' <<<"${rbac_rules}"; then
+if grep -Eq '"\*"|nodes|exec|watch|escalate|bind|impersonate|"get", "list"|"list", "get"' <<<"${rbac_rules}"; then
   fail 'the service account has more than the driver and workspace volumes need'
 fi
 # Every RBAC rule, as resource and verbs, is exactly what the driver and the
-# workspace volumes call (ADR-047, ADR-056, ADR-057): nothing more.
+# workspace volumes call (ADR-047, ADR-056, ADR-057, ADR-058): nothing more.
+# Secrets are written, replaced, and deleted, never read.
 granted_rules="$(awk '
   /^ +- apiGroups:/ { resources = "" }
   /^ +resources: \[/ { resources = $0; sub(/^ +resources: /, "", resources) }
@@ -91,6 +96,7 @@ expected_rules="$(sort <<'RULES'
 ["pods"] ["list"]
 ["runtimeclasses"] ["get"]
 ["sandboxes"] ["create", "get", "delete"]
+["secrets"] ["create", "patch", "delete"]
 ["storageclasses"] ["get"]
 RULES
 )"

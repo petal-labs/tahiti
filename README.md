@@ -58,6 +58,7 @@ cargo test -p tahiti-protocol --test protocol_contract
 cargo test -p tahiti-client --test conformance
 cargo test -p tahiti --all-targets
 ./tests/control_plane_contract.sh
+./tests/guest_delivery_contract.sh
 cargo test -p tahiti-auth --all-targets
 cargo test -p tahiti-driver --all-targets
 cargo test -p tahiti-manager --all-targets
@@ -115,6 +116,9 @@ The `tahiti` control-plane service, its mutual-TLS identity, closed
 configuration, audit-before-effect, guest delivery, and continuous
 reconciliation are recorded in
 [`docs/adr/047-control-plane-service.md`](docs/adr/047-control-plane-service.md).
+Delivering the guest helper, its per-lease bundle, and the manager-to-guest
+ingress into each leased sandbox are recorded in
+[`docs/adr/058-guest-helper-delivery.md`](docs/adr/058-guest-helper-delivery.md).
 Protocol 1.6's lease-fenced data plane, protocol 1.7's public lease renewal,
 and the PetalFlow durable resume bridge are recorded in
 [`docs/adr/041-lease-fenced-durable-resume.md`](docs/adr/041-lease-fenced-durable-resume.md).

@@ -25,7 +25,7 @@ assert_contains crates/tahiti-driver/src/leased.rs 'Box::pin(async { Err(DriverE
 # The sandbox mounts exactly its claim, kept owned between mounts, and no
 # other volume.
 assert_contains crates/tahiti-driver-k8s/src/manifest.rs '"fsGroupChangePolicy": "OnRootMismatch",'
-assert_contains crates/tahiti-driver-k8s/src/manifest.rs '&& only_sandbox_volumes(pod, labels[WORKSPACE_CLAIM_LABEL].as_str())'
+assert_contains crates/tahiti-driver-k8s/src/manifest.rs 'labels[WORKSPACE_CLAIM_LABEL].as_str(),'
 # The service attaches before creating, and releases only after reaping,
 # inside the manager's retried cleanup.
 assert_contains crates/tahiti/src/service.rs '.create_leased_with_workspace('

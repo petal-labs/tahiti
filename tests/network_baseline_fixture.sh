@@ -41,6 +41,10 @@ cleanup() {
   ip link delete tahiti-br0 2>/dev/null || true
   ip netns delete tahiti-proxy 2>/dev/null || true
   ip link delete tahiti-x0 2>/dev/null || true
+  ip netns delete tahiti-manager 2>/dev/null || true
+  ip link delete tahiti-m0 2>/dev/null || true
+  ip netns delete tahiti-other 2>/dev/null || true
+  ip link delete tahiti-o0 2>/dev/null || true
   # Word splitting is intended: LISTENERS holds several PIDs.
   # shellcheck disable=SC2086
   [[ -n "${LISTENERS:-}" ]] && kill ${LISTENERS} 2>/dev/null || true
@@ -303,5 +307,72 @@ probe --expect denied --timeout-ms 1500 --defaults ||
   fail 'a direct path exists alongside the proxy'
 ip netns delete tahiti-proxy
 ip link delete tahiti-x0 2>/dev/null || true
+
+echo '== manager exception: only the manager range reaches only the guest port'
+# The tahiti service and some other workload, each off the sandbox node and
+# routed through the host, and a guest helper listening on its port.
+peer() {
+  local ns="$1" host_if="$2" prefix="$3"
+  ip netns add "${ns}"
+  ip link add "${host_if}" type veth peer name eth0 netns "${ns}"
+  ip addr add "${prefix}.1/30" dev "${host_if}"
+  ip link set "${host_if}" up
+  ip netns exec "${ns}" ip link set lo up
+  ip netns exec "${ns}" ip addr add "${prefix}.2/30" dev eth0
+  ip netns exec "${ns}" ip link set eth0 up
+  ip netns exec "${ns}" ip route add default via "${prefix}.1"
+}
+peer tahiti-manager tahiti-m0 10.251.0
+peer tahiti-other tahiti-o0 10.252.0
+listen() {
+  local ns="$1" address="$2"
+  shift 2
+  ip netns exec "${ns}" python3 -c '
+import socket, sys, threading
+def serve(port):
+    s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind((sys.argv[1], port)); s.listen(16)
+    while True: s.accept()[0].close()
+for port in sys.argv[2:]:
+    threading.Thread(target=serve, args=(int(port),), daemon=True).start()
+threading.Event().wait()' "${address}" "$@" &
+  LISTENERS="${LISTENERS} $!"
+}
+listen "${NS}" "${GUEST_V4}" 7443 7444
+listen tahiti-manager 10.251.0.2 7443
+sleep 1
+from() {
+  local ns="$1"
+  shift
+  ip netns exec "${ns}" "${PROBE}" --timeout-ms 1500 "$@"
+}
+nft delete table inet tahiti_sandbox_deny 2>/dev/null || true
+nft delete table bridge tahiti_sandbox_deny 2>/dev/null || true
+from tahiti-manager --expect reachable --tcp "${GUEST_V4}:7443" --tcp "${GUEST_V4}:7444" ||
+  fail 'manager control cannot reach the guest'
+from tahiti-other --expect reachable --tcp "${GUEST_V4}:7443" || fail 'other control cannot reach the guest'
+probe --expect reachable --tcp 10.251.0.2:7443 || fail 'guest control cannot reach the manager'
+for bad in '0.0.0.0/0' '10.251.0.0/33' '10.251.0.0' 'fd00:fb::/0' '10.251.0.0/30;accept'; do
+  if "${ROOT_DIR}/deploy/node/render-sandbox-deny.sh" --pod-cidr "${POD_V4}" \
+    --manager "${bad}" >/dev/null 2>&1; then
+    fail "renderer accepted manager ${bad}"
+  fi
+done
+# The manager range also covers the guest's own pod range: a sandbox pod is
+# still never admitted as a manager.
+"${ROOT_DIR}/deploy/node/render-sandbox-deny.sh" --pod-cidr "${POD_V4}" --pod-cidr "${POD_V6}" \
+  --pod-interface 'tahiti-h*' --manager 10.251.0.0/30 --manager 10.244.0.0/16 >"${RULESET}"
+nft -f "${RULESET}"
+"${VERIFY}" || fail 'verifier rejected the ruleset with a manager exception'
+from tahiti-manager --expect reachable --tcp "${GUEST_V4}:7443" ||
+  fail 'the manager cannot reach the guest helper'
+from tahiti-manager --expect denied --tcp "${GUEST_V4}:7444" --raw-icmp "${GUEST_V4}" ||
+  fail 'the manager exception admitted another port or protocol'
+from tahiti-other --expect denied --tcp "${GUEST_V4}:7443" ||
+  fail 'a source outside the manager range reached the guest helper'
+probe --expect denied --tcp 10.251.0.2:7443 --tcp 10.251.0.2:22 "${TARGETS[@]}" ||
+  fail 'the guest opened a connection through the manager exception'
+probe --expect denied --timeout-ms 1500 --defaults ||
+  fail 'a direct path exists alongside the manager exception'
 
 printf 'network baseline fixture passed\n'

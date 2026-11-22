@@ -1,0 +1,17 @@
+# The base guest image (ADR-058). Every leased sandbox runs
+# /usr/local/bin/tahiti-guest as its container command, so a workload image
+# is built FROM this one, or installs the helper at that path itself. Build
+# from the repository root:
+#   docker build -f deploy/images/guest/Containerfile -t <registry>/tahiti-guest .
+# and reference the result by digest in a sandbox spec.
+FROM docker.io/library/rust:1.100.0-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea AS build
+WORKDIR /src
+COPY . .
+RUN cargo build --locked --release -p tahiti-guest-channel --bin tahiti-guest
+
+FROM docker.io/library/debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc
+COPY --from=build /src/target/release/tahiti-guest /usr/local/bin/tahiti-guest
+# The driver mounts /workspace and /tmp and sets the command; the helper
+# refuses to run as root.
+USER 65532:65532
+ENTRYPOINT ["/usr/local/bin/tahiti-guest"]

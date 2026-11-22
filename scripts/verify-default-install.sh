@@ -83,10 +83,18 @@ for node in $(jq -r '.items[].spec.nodeName // empty' <<<"${controller}"); do
 done
 pass controller_placement
 
-# The sandbox namespace: no credentials, no API entitlements, no egress.
+# The sandbox namespace: no credentials but each lease's guest bundle, no API
+# entitlements, and no traffic but the manager's to the guest port.
 kubectl get namespace "${NAMESPACE}" >/dev/null || fail "namespace ${NAMESPACE} does not exist"
-secrets="$(kubectl -n "${NAMESPACE}" get secrets -o json | jq '.items | length')"
-[[ "${secrets}" -eq 0 ]] || fail "namespace ${NAMESPACE} holds ${secrets} secret(s)"
+# A guest bundle holds only one guest's own short-lived certificate and key
+# (ADR-012, ADR-058). Any other secret is a credential the namespace must
+# not hold.
+others="$(kubectl -n "${NAMESPACE}" get secrets -o json | jq '[.items[] | select((
+    .type == "Opaque"
+    and (.metadata.name | test("^tahiti-guest-[0-9a-f]{32}$"))
+    and .metadata.labels["app.kubernetes.io/managed-by"] == "tahiti"
+    and ((.data // {}) | keys) == ["bundle.json"]) | not)] | length')"
+[[ "${others}" -eq 0 ]] || fail "namespace ${NAMESPACE} holds ${others} secret(s) that are not guest bundles"
 bindings="$(
   {
     kubectl -n "${NAMESPACE}" get rolebindings -o json
@@ -96,15 +104,29 @@ bindings="$(
 [[ "${bindings}" -eq 0 ]] || fail "service accounts in ${NAMESPACE} hold Kubernetes API entitlements"
 policies="$(kubectl -n "${NAMESPACE}" get networkpolicies -o json)"
 jq -e 'all(.items[];
-    .metadata.name == "tahiti-sandbox-isolation"
-    and .spec.podSelector == {matchLabels: {"app.kubernetes.io/managed-by": "tahiti"}}
-    and ((.spec.policyTypes // []) | sort) == ["Egress", "Ingress"]
-    and ((.spec.ingress // []) | length) == 0
-    and ((.spec.egress // []) | length) == 0)' <<<"${policies}" >/dev/null ||
-  fail "namespace ${NAMESPACE} has a network policy that allows traffic"
-if jq -e '[.items[] | select(.spec.hostNetwork == true or any(.spec.volumes[]?; has("hostPath")) or any(.spec.containers[]; .securityContext.privileged == true))] | length > 0' \
+    (.metadata.name == "tahiti-sandbox-isolation"
+      and .spec.podSelector == {matchLabels: {"app.kubernetes.io/managed-by": "tahiti"}}
+      and ((.spec.policyTypes // []) | sort) == ["Egress", "Ingress"]
+      and ((.spec.ingress // []) | length) == 0
+      and ((.spec.egress // []) | length) == 0)
+    or (.metadata.name == "tahiti-guest-ingress"
+      and .spec.podSelector == {matchLabels: {"app.kubernetes.io/managed-by": "tahiti"}}
+      and .spec.policyTypes == ["Ingress"]
+      and ((.spec.egress // []) | length) == 0
+      and .spec.ingress == [{
+        from: [{
+          namespaceSelector: {matchLabels: {"kubernetes.io/metadata.name": "tahiti-system"}},
+          podSelector: {matchLabels: {"app.kubernetes.io/name": "tahiti"}}}],
+        ports: [{protocol: "TCP", port: 7443}]}]))' <<<"${policies}" >/dev/null ||
+  fail "namespace ${NAMESPACE} has a network policy that allows other traffic"
+# A pod mounts no secret but the guest bundle named by its own lease.
+if jq -e '[.items[] | select(.spec.hostNetwork == true or any(.spec.volumes[]?; has("hostPath"))
+    or any(.spec.containers[]; .securityContext.privileged == true)
+    or any(.spec.volumes[]?; has("secret") and (.name != "guest-bundle"
+      or (.secret.secretName | test("^tahiti-guest-[0-9a-f]{32}$") | not)))
+    or any(.spec.volumes[]?; has("projected")))] | length > 0' \
   <(kubectl -n "${NAMESPACE}" get pods -o json) >/dev/null; then
-  fail "a pod in ${NAMESPACE} has host access or privilege"
+  fail "a pod in ${NAMESPACE} has host access, privilege, or another secret"
 fi
 pass sandbox_namespace
 
@@ -163,7 +185,8 @@ can() {
 for needed in "create sandboxes.agents.x-k8s.io -n ${NAMESPACE}" "delete sandboxes.agents.x-k8s.io -n ${NAMESPACE}" \
   "get networkpolicies -n ${NAMESPACE}" "get runtimeclasses.node.k8s.io/kata-qemu" \
   "update persistentvolumeclaims -n ${NAMESPACE}" "create jobs.batch -n ${NAMESPACE}" \
-  "list pods -n ${NAMESPACE}" "get storageclasses.storage.k8s.io" "get persistentvolumes"; do
+  "list pods -n ${NAMESPACE}" "get storageclasses.storage.k8s.io" "get persistentvolumes" \
+  "create secrets -n ${NAMESPACE}" "patch secrets -n ${NAMESPACE}" "delete secrets -n ${NAMESPACE}"; do
   # shellcheck disable=SC2086 # each entry is a verb, a resource, and flags
   can ${needed} || fail "the tahiti service account cannot ${needed}"
 done
@@ -172,7 +195,9 @@ for denied in "get secrets -n ${NAMESPACE}" "get secrets -n ${SERVICE_NS}" "crea
   "create sandboxes.agents.x-k8s.io -n default" "delete networkpolicies -n ${NAMESPACE}" \
   "get runtimeclasses.node.k8s.io/gvisor" "list nodes" "create rolebindings -n ${NAMESPACE}" \
   "delete persistentvolumeclaims -n ${NAMESPACE}" "patch persistentvolumeclaims -n ${NAMESPACE}" \
-  "watch pods -n ${NAMESPACE}" "create persistentvolumeclaims -n default" "delete persistentvolumes"; do
+  "watch pods -n ${NAMESPACE}" "create persistentvolumeclaims -n default" "delete persistentvolumes" \
+  "list secrets -n ${NAMESPACE}" "watch secrets -n ${NAMESPACE}" "update secrets -n ${NAMESPACE}" \
+  "create secrets -n ${SERVICE_NS}" "create secrets -n default"; do
   # shellcheck disable=SC2086 # each entry is a verb, a resource, and flags
   if can ${denied}; then
     fail "the tahiti service account can ${denied}"
