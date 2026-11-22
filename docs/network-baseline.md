@@ -47,8 +47,10 @@ Add `--manager <cidr>` (up to four) with the pod ranges of the system nodes
 the tahiti service runs on. It admits TCP from those ranges to exactly the
 guest helper port, 7443, of a sandbox pod, plus the established replies, so
 the service can reach each sandbox's guest (ADR-058). A sandbox pod is never
-admitted as a manager, even inside a manager range, and a sandbox pod still
-cannot open any connection itself. The proxy and manager exceptions are the
+admitted as a manager, even inside a manager range or with a forged manager
+source: new connections are matched only after the pod-interface drops, so
+`--manager` requires `--pod-interface`. A sandbox pod still cannot open any
+connection itself. The proxy and manager exceptions are the
 ruleset's only allow rules.
 
 Then taint and label the node as it prints:

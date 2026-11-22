@@ -105,7 +105,10 @@ credentials authenticate only that lease, for at most 15 minutes.
 - **Node baseline.** `render-sandbox-deny.sh --manager <cidr>` admits TCP
   from each given range to exactly port 7443 of a sandbox pod, plus the
   established replies. A sandbox pod is never admitted as a manager, even
-  inside a manager range, and a sandbox pod still cannot open a connection.
+  inside a manager range. New connections match only after the
+  pod-interface drops, so a pod that forges a manager source address is
+  dropped first, and `--manager` therefore requires `--pod-interface`. A
+  sandbox pod still cannot open a connection.
   Operators pass exactly the pod ranges of the system nodes the service runs
   on. The baseline label stays `v1`: like `--proxy`, the exception is a
   parameter of the same verified ruleset.
