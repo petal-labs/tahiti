@@ -12,7 +12,6 @@ the same change.
 
 | ID | Blocker | Impact | Tracking | Owner | Status |
 | --- | --- | --- | --- | --- | --- |
-| B2 | Encrypted workspace volumes are not mounted into sandboxes | Every production adapter now exists, with live evidence: durable state stores and the PetalFlow binding store (ADR-048), append-only audit sinks (ADR-049), Key Vault workspace and browser profile keys (ADR-050), the artifact store, scanner, and quarantine (ADR-051), the OAuth token resolver and GitHub connector (ADR-052), the Cortex transport (ADR-053), the OTLP exporter (ADR-054), the OCI attestation source (ADR-055), and the Azure Disk volume backend (ADR-056). The Kubernetes driver still mounts an `emptyDir` at `/workspace`, so a sandbox does not yet use its encrypted, persistent workspace volume, and its files do not survive compute replacement. | [#143](https://github.com/petal-labs/tahiti/issues/143), [#169](https://github.com/petal-labs/tahiti/issues/169) | Project maintainer | Open |
 | B3 | Guest helper not delivered into a Kata sandbox | Phase 2 exec and file conformance, and live egress through the guest forwarder, are proven only outside Kata. | [#79](https://github.com/petal-labs/tahiti/issues/79) | Project maintainer | Open |
 | B4 | Release artifacts not admissible or published | Release images carry no signed attestations for admission, and the Go client module is unpublished. | [#144](https://github.com/petal-labs/tahiti/issues/144) | Project maintainer | Open |
 | B5 | Fail-closed states have no operator command | Exhausted cleanup, volume deletion and key destruction, and abandoned-volume recovery need a manual, reviewed state edit. | [#145](https://github.com/petal-labs/tahiti/issues/145) | Project maintainer | Open |
@@ -33,6 +32,13 @@ These items closed with published evidence:
 - The control-plane service (B1): #142. The `tahiti` service serves protocol
   1.7 on a cluster built from `install.md`, and both clients pass against it
   (`runtime/evidence/azure-2026-11-20-control-plane-service.json`).
+- Production adapters (B2): #143. Every boundary trait has a production
+  adapter with live evidence and a recorded outage scenario (ADR-048 to
+  ADR-056), and each sandbox mounts its workspace's encrypted, persistent
+  volume, proven on AKS with Kata across compute replacement (ADR-057,
+  `runtime/evidence/azure-2026-11-21-workspace-mounts.json`). Admission
+  enforcement of the sandbox templates (#174) is defense in depth, not a
+  blocker.
 
 The release documentation and fresh-cluster validation (#56) close with this
 register.

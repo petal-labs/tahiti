@@ -72,4 +72,13 @@ assert_contains "${ADR}" "${EVIDENCE}"
 assert_contains crates/tahiti-client/tests/live_workspace.rs 'fn a_workspace_survives_replacement_on_another_kata_node'
 assert_contains deploy/images/workspace-probe/Containerfile 'busybox@sha256:'
 
+# The mount was the last production adapter gap, so B2 is closed.
+if grep -Fq '| B2 |' "${ROOT_DIR}/docs/release-blockers.md"; then
+  fail 'B2 is still open in the register'
+fi
+assert_contains docs/release-blockers.md 'Production adapters (B2): #143.'
+if grep -Eq '\| B2(, |[[:space:]]\|)' "${ROOT_DIR}/docs/release-checklist.md"; then
+  fail 'the release checklist still lists B2 as an open gap'
+fi
+
 printf 'workspace mount contract passed\n'
