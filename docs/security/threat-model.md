@@ -71,7 +71,6 @@ probes above.
 | Risk | Why it remains | Tracking |
 | --- | --- | --- |
 | Kernel or hypervisor escape from a Kata guest | VM isolation reduces this risk but cannot eliminate it. The node runs only sandboxes, and holds no credentials. | Accepted architecture (ADR-005); revisit at #57 |
-| Encrypted workspace volumes are not mounted into sandboxes | The production adapters exist (ADR-048 to ADR-056), but the Kubernetes driver still mounts an `emptyDir` at `/workspace`, so a sandbox's files do not survive compute replacement. | B2, [#143](https://github.com/petal-labs/tahiti/issues/143), [#169](https://github.com/petal-labs/tahiti/issues/169) |
 | The guest helper is not live in Kata | In-guest confinement is proven outside Kata only. | B3, [#79](https://github.com/petal-labs/tahiti/issues/79) |
 | Sandbox IDs are shared across tenants | A claim on an ID another tenant holds is refused, which reveals that ID and lets one tenant block it. Leases, data, and sandboxes stay isolated. | B8, [#150](https://github.com/petal-labs/tahiti/issues/150) |
 | Single manager, no rollback protection | A restored older state snapshot is accepted. | R1, [#146](https://github.com/petal-labs/tahiti/issues/146) |
