@@ -26,6 +26,7 @@ tahiti-azure = { version = "0.1.0", path = "../tahiti-azure" }
 tahiti-azure-disk = { version = "0.1.0", path = "../tahiti-azure-disk" }
 tahiti-driver = { version = "0.1.0", path = "../tahiti-driver" }
 tahiti-driver-k8s = { version = "0.1.0", path = "../tahiti-driver-k8s" }
+tahiti-egress = { version = "0.1.0", path = "../tahiti-egress" }
 tahiti-guest-channel = { version = "0.1.0", path = "../tahiti-guest-channel" }
 tahiti-manager = { version = "0.1.0", path = "../tahiti-manager" }
 tahiti-protocol = { version = "0.1.0", path = "../tahiti-protocol" }

@@ -5,7 +5,7 @@
 //! trusted binding for that principal supplies tenant, workspace, and run
 //! (ADR-003). Nothing in the request can name or change them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rustls_pki_types::CertificateDer;
 use tahiti_auth::{AuthorizationContext, IdentityBinding};
@@ -19,6 +19,8 @@ use crate::{
 /// The trusted principal-to-workspace bindings.
 pub struct IdentityPolicy {
     bindings: HashMap<String, IdentityBinding>,
+    /// Principals whose bindings carry egress rules (ADR-059).
+    egress: HashSet<String>,
 }
 
 impl std::fmt::Debug for IdentityPolicy {
@@ -42,7 +44,35 @@ impl IdentityPolicy {
                 return Err(ConfigError);
             }
         }
-        Ok(Self { bindings: map })
+        Ok(Self {
+            bindings: map,
+            egress: HashSet::new(),
+        })
+    }
+
+    /// Marks the principals whose bindings carry egress rules. Only their
+    /// sandboxes may ask for `network.egress`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError`] for a principal no binding names.
+    pub fn with_egress<'a>(
+        mut self,
+        principals: impl IntoIterator<Item = &'a str>,
+    ) -> Result<Self, ConfigError> {
+        for principal in principals {
+            if !self.bindings.contains_key(principal) {
+                return Err(ConfigError);
+            }
+            self.egress.insert(principal.to_owned());
+        }
+        Ok(self)
+    }
+
+    /// Whether the caller's binding carries egress rules.
+    #[must_use]
+    pub fn allows_egress(&self, authorization: &AuthorizationContext) -> bool {
+        self.egress.contains(authorization.principal())
     }
 
     /// Derives the caller's authorization from its verified certificate

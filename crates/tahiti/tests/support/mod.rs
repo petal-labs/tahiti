@@ -17,9 +17,9 @@ use bytes::Bytes;
 use http_body_util::{BodyExt as _, Full};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tahiti::{
-    DeliveryError, DeliveryFuture, GuestDelivery, IdentityPolicy, ManagedVolumes,
-    MemoryControlAuditSink, NoGuestHelper, PreflightFuture, SandboxBackend, Service, ServiceParts,
-    TlsPaths, WorkspaceVolumes,
+    DeliveryError, DeliveryFuture, EgressGrants, EgressRegistrationError, GuestDelivery,
+    IdentityPolicy, ManagedVolumes, MemoryControlAuditSink, NoGuestHelper, PreflightFuture,
+    SandboxBackend, Service, ServiceParts, TlsPaths, WorkspaceVolumes,
 };
 use tahiti_auth::{AuthorizationContext, IdentityBinding};
 use tahiti_client::{Client, ClientIdentity};
@@ -27,7 +27,9 @@ use tahiti_driver::{
     CancellationToken, DriverError, DriverFuture, DriverResult, LeasedSandboxDriver,
     ReconcileDriver, ReconcileFuture, ReconcileObservation, ReconcileTarget, WorkspaceMount,
 };
-use tahiti_guest_channel::{ExecConfig, GuestBundle, GuestServer, MemoryExecAuditSink};
+use tahiti_guest_channel::{
+    EgressGrant, ExecConfig, GuestBundle, GuestServer, MemoryExecAuditSink,
+};
 use tahiti_manager::{
     LeaseManager, LeaseTarget, MemoryLifecycleAuditSink, MemoryStateStore, SystemClock,
 };
@@ -44,6 +46,8 @@ pub const WORKLOAD_B: &str = "spiffe://tahiti.test/workload/b";
 pub const UNBOUND: &str = "spiffe://tahiti.test/workload/unbound";
 /// Text a test plants in requests; no response may ever echo it.
 pub const MARKER: &str = "planted-secret-marker";
+/// The proxy address a test service names in egress bundles.
+pub const PROXY: &str = "10.244.0.20:8444";
 
 static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
 
@@ -98,6 +102,11 @@ impl Leaf {
 }
 
 impl Pki {
+    /// The root certificate, PEM-encoded.
+    pub fn root_pem(&self) -> &str {
+        &self.root_pem
+    }
+
     pub fn new() -> Self {
         let key = rcgen::KeyPair::generate().expect("key");
         let mut params = rcgen::CertificateParams::default();
@@ -363,6 +372,7 @@ impl SandboxBackend for TestBackend {
 #[derive(Default)]
 pub struct InProcessGuests {
     servers: Mutex<HashMap<String, (GuestServer, SocketAddr)>>,
+    bundles: Mutex<HashMap<String, GuestBundle>>,
     workspaces: Mutex<Vec<TempDir>>,
     deliveries: Mutex<Vec<String>>,
     withdrawals: Mutex<Vec<String>>,
@@ -379,6 +389,11 @@ impl InProcessGuests {
     /// The lease of every successful withdrawal, in order.
     pub fn withdrawals(&self) -> Vec<String> {
         self.withdrawals.lock().expect("withdrawals").clone()
+    }
+
+    /// The bundle last delivered for `lease_id`.
+    pub fn bundle(&self, lease_id: &str) -> Option<GuestBundle> {
+        self.bundles.lock().expect("bundles").get(lease_id).cloned()
     }
 
     pub fn fail_deliveries(&self, fail: bool) {
@@ -433,6 +448,10 @@ impl GuestDelivery for InProcessGuests {
                 return Err(DeliveryError);
             }
             self.start(target, &bundle).await?;
+            self.bundles
+                .lock()
+                .map_err(|_error| DeliveryError)?
+                .insert(target.lease_id().to_owned(), bundle);
             self.deliveries
                 .lock()
                 .map_err(|_error| DeliveryError)?
@@ -470,6 +489,44 @@ impl GuestDelivery for InProcessGuests {
     }
 }
 
+/// Records every grant the service registers with its proxy, and can fail.
+#[derive(Default)]
+pub struct RecordingGrants {
+    registered: Mutex<Vec<EgressGrant>>,
+    revoked: Mutex<Vec<String>>,
+    fail: AtomicBool,
+}
+
+impl RecordingGrants {
+    /// Every registered grant, in order.
+    pub fn registered(&self) -> Vec<EgressGrant> {
+        self.registered.lock().expect("registered").clone()
+    }
+
+    /// The name of every revoked grant, in order.
+    pub fn revoked(&self) -> Vec<String> {
+        self.revoked.lock().expect("revoked").clone()
+    }
+
+    pub fn fail(&self, fail: bool) {
+        self.fail.store(fail, Ordering::SeqCst);
+    }
+}
+
+impl EgressGrants for RecordingGrants {
+    fn register(&self, grant: EgressGrant) -> Result<(), EgressRegistrationError> {
+        if self.fail.load(Ordering::SeqCst) {
+            return Err(EgressRegistrationError);
+        }
+        self.registered.lock().expect("registered").push(grant);
+        Ok(())
+    }
+
+    fn revoke(&self, name: &str) {
+        self.revoked.lock().expect("revoked").push(name.to_owned());
+    }
+}
+
 pub struct Options {
     /// Lease state shared with an earlier service, as after a restart.
     pub store: Option<MemoryStateStore>,
@@ -477,6 +534,9 @@ pub struct Options {
     pub reconcile_interval: Option<Duration>,
     pub guests: Guests,
     pub volumes: Option<Arc<dyn WorkspaceVolumes>>,
+    /// Attach the recording proxy grants at [`PROXY`]; workload A alone has
+    /// egress rules.
+    pub egress: bool,
 }
 
 pub enum Guests {
@@ -492,6 +552,7 @@ impl Default for Options {
             reconcile_interval: None,
             guests: Guests::InProcess,
             volumes: None,
+            egress: true,
         }
     }
 }
@@ -505,6 +566,8 @@ pub struct TestService {
     pub backend: Arc<TestBackend>,
     /// The in-process guests, unused under [`Guests::None`].
     pub guests: Arc<InProcessGuests>,
+    /// The proxy grants, attached unless [`Options::egress`] is false.
+    pub grants: Arc<RecordingGrants>,
     pub control_audit: Arc<MemoryControlAuditSink>,
     pub lifecycle_audit: Arc<MemoryLifecycleAuditSink>,
     pub exec_audit: Arc<MemoryExecAuditSink>,
@@ -551,7 +614,10 @@ impl TestService {
                 clock: SystemClock,
                 backend: Arc::clone(&backend) as Arc<dyn SandboxBackend>,
                 guests,
-                identities: IdentityPolicy::new(bindings()).expect("identities"),
+                identities: IdentityPolicy::new(bindings())
+                    .expect("identities")
+                    .with_egress([WORKLOAD_A])
+                    .expect("egress identities"),
                 control_audit: Arc::clone(&control_audit) as _,
                 lifecycle_audit: Arc::clone(&lifecycle_audit) as _,
                 exec_audit: Arc::clone(&exec_audit) as _,
@@ -560,6 +626,15 @@ impl TestService {
             })
             .expect("service"),
         );
+        let grants = Arc::new(RecordingGrants::default());
+        if options.egress {
+            service
+                .attach_egress(
+                    Arc::clone(&grants) as Arc<dyn EgressGrants>,
+                    PROXY.parse().expect("proxy"),
+                )
+                .expect("attach egress");
+        }
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let address = listener.local_addr().expect("address");
         let (stop, shutdown) = watch::channel(false);
@@ -583,6 +658,7 @@ impl TestService {
             service,
             backend,
             guests: in_process,
+            grants,
             control_audit,
             lifecycle_audit,
             exec_audit,

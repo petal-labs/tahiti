@@ -10,7 +10,7 @@ use std::{
     future::Future,
     net::SocketAddr,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use ring::rand::{SecureRandom as _, SystemRandom};
@@ -20,8 +20,9 @@ use tahiti_driver::{
     ReconcileObservation, ReconcileTarget,
 };
 use tahiti_guest_channel::{
-    EXEC_SCOPE, ExecAuditSink, ExecSession, FileSession, GuestChannelClient, GuestChannelError,
-    GuestChannelErrorCode, GuestCredentialIssuer, ManagerCredential,
+    EGRESS_SCOPE, EXEC_SCOPE, EgressGrant, ExecAuditSink, ExecSession, FileSession,
+    GuestChannelClient, GuestChannelError, GuestChannelErrorCode, GuestCredentialIssuer,
+    ManagerCredential, ProxyIdentity,
 };
 use tahiti_manager::{
     AuditSinkError, Clock, IdempotentAcquireRequest, LeaseManager, LeaseTarget,
@@ -38,6 +39,7 @@ use tokio::sync::{Semaphore, watch};
 use crate::{
     ServiceError, ServiceErrorKind,
     audit::{ControlAuditEvent, ControlAuditSink, ControlOperation},
+    egress::{EgressAttachment, EgressGrants},
     guest::{DeliveryError, GuestDelivery},
     identity::IdentityPolicy,
     volumes::{VolumeMountError, WorkspaceVolumes},
@@ -89,6 +91,8 @@ struct Endpoint {
     target: LeaseTarget,
     address: Option<SocketAddr>,
     credential: Arc<ManagerCredential>,
+    /// The lease's egress grant, registered with the proxy, when it has one.
+    grant: Option<EgressGrant>,
 }
 
 /// A guest whose address the service has found.
@@ -98,7 +102,7 @@ struct Located {
 }
 
 pub struct Service<S, C> {
-    manager: LeaseManager<S, C>,
+    manager: Arc<LeaseManager<S, C>>,
     clock: C,
     backend: Arc<dyn SandboxBackend>,
     guests: Arc<dyn GuestDelivery>,
@@ -108,6 +112,8 @@ pub struct Service<S, C> {
     exec_audit: Arc<dyn ExecAuditSink>,
     lease_duration_ms: u64,
     volumes: Option<Arc<dyn WorkspaceVolumes>>,
+    /// The egress proxy, once attached. Until then no sandbox gets egress.
+    egress: OnceLock<EgressAttachment>,
     issuer: GuestCredentialIssuer<C>,
     guest_client: GuestChannelClient<C>,
     /// Delivered guest credentials and found guests, by lease ID. The guest
@@ -135,7 +141,7 @@ impl<S: StateStore + 'static, C: Clock + Clone + 'static> Service<S, C> {
             .map_err(|_error| ServiceError::internal())?;
         Ok(Self {
             guest_client: GuestChannelClient::new(parts.clock.clone()),
-            manager: parts.manager,
+            manager: Arc::new(parts.manager),
             clock: parts.clock,
             backend: parts.backend,
             guests: parts.guests,
@@ -145,6 +151,7 @@ impl<S: StateStore + 'static, C: Clock + Clone + 'static> Service<S, C> {
             exec_audit: parts.exec_audit,
             lease_duration_ms: parts.lease_duration_ms,
             volumes: parts.volumes,
+            egress: OnceLock::new(),
             issuer,
             endpoints: Mutex::new(HashMap::new()),
             execs: Arc::new(Semaphore::new(MAX_ACTIVE_EXECS)),
@@ -156,6 +163,42 @@ impl<S: StateStore + 'static, C: Clock + Clone + 'static> Service<S, C> {
     #[must_use]
     pub const fn identities(&self) -> &IdentityPolicy {
         &self.identities
+    }
+
+    /// Attaches the egress proxy, which guests reach at `proxy` (ADR-059).
+    /// From then on a sandbox that asks for `network.egress`, of an identity
+    /// with egress rules, has its grant registered with `grants`.
+    ///
+    /// # Errors
+    ///
+    /// `Internal` when a proxy is already attached.
+    pub fn attach_egress(
+        &self,
+        grants: Arc<dyn EgressGrants>,
+        proxy: SocketAddr,
+    ) -> Result<(), ServiceError> {
+        self.egress
+            .set(EgressAttachment { grants, proxy })
+            .map_err(|_attached| ServiceError::internal())
+    }
+
+    /// A fresh server identity for the egress proxy, from the authority that
+    /// signs every guest's egress certificate. It lives at most 15 minutes,
+    /// so the proxy rotates it.
+    ///
+    /// # Errors
+    ///
+    /// `Internal` when the authority cannot issue it.
+    pub fn proxy_identity(&self) -> Result<ProxyIdentity, ServiceError> {
+        self.issuer
+            .issue_proxy_identity()
+            .map_err(|_error| ServiceError::internal())
+    }
+
+    /// The lease state the egress proxy checks every request against.
+    #[must_use]
+    pub fn leases(&self) -> Arc<LeaseManager<S, C>> {
+        Arc::clone(&self.manager)
     }
 
     /// The trusted clock every lease and identity decision uses.
@@ -201,6 +244,11 @@ impl<S: StateStore + 'static, C: Clock + Clone + 'static> Service<S, C> {
             Some(&spec.sandbox_id),
             None,
         )?;
+        // Egress is refused before anything is claimed.
+        let egress = requests_egress(&spec);
+        if egress && !self.egress_allowed(authorization) {
+            return Err(ServiceError::new(ServiceErrorKind::Forbidden));
+        }
         let lease = self
             .manager
             .acquire_idempotent(authorization, &request)
@@ -213,7 +261,10 @@ impl<S: StateStore + 'static, C: Clock + Clone + 'static> Service<S, C> {
             Err(_error) => return Err(ServiceError::internal()),
         };
         let state = match state {
-            SandboxState::Pending => self.provision(authorization, key, &spec, &target).await?,
+            SandboxState::Pending => {
+                self.provision(authorization, key, &spec, &target, egress)
+                    .await?
+            }
             other => other,
         };
         Ok(SandboxClaim {
@@ -231,6 +282,7 @@ impl<S: StateStore + 'static, C: Clock + Clone + 'static> Service<S, C> {
         key: &str,
         spec: &SandboxSpec,
         target: &LeaseTarget,
+        egress: bool,
     ) -> Result<SandboxState, ServiceError> {
         let cancellation = CancellationToken::new();
         // The workspace volume is attached to this lease before any sandbox
@@ -255,7 +307,11 @@ impl<S: StateStore + 'static, C: Clock + Clone + 'static> Service<S, C> {
         };
         // The guest's bundle exists before its sandbox does: the sandbox's
         // pod cannot start without it.
-        if self.prepare_guest(authorization, target).await.is_err() {
+        if self
+            .prepare_guest(authorization, target, egress)
+            .await
+            .is_err()
+        {
             self.refuse(authorization, key, spec);
             return Err(ServiceError::internal());
         }
@@ -354,28 +410,62 @@ impl<S: StateStore + 'static, C: Clock + Clone + 'static> Service<S, C> {
         &self,
         authorization: &AuthorizationContext,
         target: &LeaseTarget,
+        egress: bool,
     ) -> Result<(), DeliveryError> {
         if self.endpoint_for(target.lease_id()).is_some() {
             return Ok(());
         }
-        self.deliver(authorization, target).await
+        self.deliver(authorization, target, egress).await
     }
 
     /// Issues fresh guest credentials for the lease and hands them to the
     /// runtime. On success the service uses them from then on; a guest
     /// already found keeps its address, since the guest helper accepts the
     /// rotated bundle for the same binding.
+    ///
+    /// With `egress`, the lease's grant is registered with the proxy before
+    /// the bundle that holds its certificate is delivered, and keeps the
+    /// lease's interception authority. A failed registration delivers
+    /// nothing; a failed first delivery revokes the grant it registered.
     async fn deliver(
         &self,
         authorization: &AuthorizationContext,
         target: &LeaseTarget,
+        egress: bool,
     ) -> Result<(), DeliveryError> {
-        let issued = self
-            .issuer
-            .issue(&self.manager, authorization, target)
-            .map_err(|_error| DeliveryError)?;
+        let previous = self
+            .endpoint_for(target.lease_id())
+            .and_then(|endpoint| endpoint.grant);
+        let attachment = if egress {
+            Some(self.egress.get().ok_or(DeliveryError)?)
+        } else {
+            None
+        };
+        let issued = match attachment {
+            Some(attachment) => self.issuer.issue_egress(
+                &self.manager,
+                authorization,
+                target,
+                attachment.proxy,
+                previous.as_ref(),
+            ),
+            None => self.issuer.issue(&self.manager, authorization, target),
+        }
+        .map_err(|_error| DeliveryError)?;
+        let grant = issued.egress_grant().cloned();
+        if let (Some(attachment), Some(grant)) = (attachment, &grant) {
+            attachment
+                .grants
+                .register(grant.clone())
+                .map_err(|_error| DeliveryError)?;
+        }
         let (bundle, credential) = issued.into_parts();
-        self.guests.deliver(authorization, target, bundle).await?;
+        if let Err(error) = self.guests.deliver(authorization, target, bundle).await {
+            if let (Some(attachment), Some(grant), None) = (attachment, &grant, &previous) {
+                attachment.grants.revoke(grant.name());
+            }
+            return Err(error);
+        }
         let mut endpoints = self.endpoints.lock().map_err(|_error| DeliveryError)?;
         let address = endpoints
             .get(target.lease_id())
@@ -387,9 +477,34 @@ impl<S: StateStore + 'static, C: Clock + Clone + 'static> Service<S, C> {
                 target: target.clone(),
                 address,
                 credential: Arc::new(credential),
+                grant,
             },
         );
         Ok(())
+    }
+
+    /// Whether a proxy is attached and the caller's identity has egress
+    /// rules.
+    fn egress_allowed(&self, authorization: &AuthorizationContext) -> bool {
+        self.egress.get().is_some() && self.identities.allows_egress(authorization)
+    }
+
+    /// Whether the lease's guest has egress: its current grant says so, or,
+    /// after a restart forgot it, the spec the lease was claimed with asked
+    /// for it and is still allowed.
+    fn lease_has_egress(&self, authorization: &AuthorizationContext, target: &LeaseTarget) -> bool {
+        match self.endpoint_for(target.lease_id()) {
+            Some(endpoint) => endpoint.grant.is_some(),
+            None => {
+                self.egress_allowed(authorization)
+                    && self
+                        .manager
+                        .lease_spec(authorization, target)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|spec| requests_egress(&spec))
+            }
+        }
     }
 
     /// Records where the ready sandbox's guest listens. Until it is found,
@@ -426,7 +541,8 @@ impl<S: StateStore + 'static, C: Clock + Clone + 'static> Service<S, C> {
             Some(sandbox_id),
             None,
         )?;
-        self.manager
+        let status = self
+            .manager
             .release_claim(authorization, key, sandbox_id)
             .map_err(|error| match error.code() {
                 ManagerErrorCode::InvalidRequest => ServiceError::invalid_request(),
@@ -434,7 +550,10 @@ impl<S: StateStore + 'static, C: Clock + Clone + 'static> Service<S, C> {
                     ServiceError::new(ServiceErrorKind::ExpiredIdentity)
                 }
                 _ => ServiceError::internal(),
-            })
+            })?;
+        // The released lease's egress grant is revoked at once.
+        self.forget_ended_endpoints();
+        Ok(status)
     }
 
     /// `getLease`: the caller's active lease.
@@ -496,7 +615,8 @@ impl<S: StateStore + 'static, C: Clock + Clone + 'static> Service<S, C> {
             .status(authorization, &target)
             .map(|status| status.state);
         if matches!(state, Ok(SandboxState::Pending | SandboxState::Ready)) {
-            let _delivered = self.deliver(authorization, &target).await;
+            let egress = self.lease_has_egress(authorization, &target);
+            let _delivered = self.deliver(authorization, &target, egress).await;
         }
         if state == Ok(SandboxState::Ready) {
             self.locate_guest(authorization, &target).await;
@@ -694,13 +814,26 @@ impl<S: StateStore + 'static, C: Clock + Clone + 'static> Service<S, C> {
         outcome.map(|()| reaped)
     }
 
+    /// Forgets the credentials of every ended lease and revokes its egress
+    /// grant.
     fn forget_ended_endpoints(&self) {
+        let mut ended = Vec::new();
         if let Ok(mut endpoints) = self.endpoints.lock() {
             endpoints.retain(|_lease, endpoint| {
-                self.manager
+                let active = self
+                    .manager
                     .active_lease(&endpoint.authorization, &endpoint.target)
-                    .is_ok()
+                    .is_ok();
+                if !active && let Some(grant) = &endpoint.grant {
+                    ended.push(grant.name().to_owned());
+                }
+                active
             });
+        }
+        if let Some(attachment) = self.egress.get() {
+            for name in ended {
+                attachment.grants.revoke(&name);
+            }
         }
     }
 
@@ -774,6 +907,10 @@ impl<S: StateStore + 'static, C: Clock + Clone + 'static> Service<S, C> {
             text
         }))
     }
+}
+
+fn requests_egress(spec: &SandboxSpec) -> bool {
+    spec.scopes.iter().any(|scope| scope == EGRESS_SCOPE)
 }
 
 const fn is_ended(error: &ManagerError) -> bool {

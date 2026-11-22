@@ -6,7 +6,9 @@
 //! the service writes before the sandbox exists and rewrites to rotate. The
 //! manager reaches the helper on [`GUEST_PORT`] at the pod address the
 //! Sandbox reports, through one exactly verified ingress policy that admits
-//! only the service's own pods.
+//! only the service's own pods. When the service runs the egress proxy, a
+//! second exactly verified policy lets every Tahiti pod reach only the
+//! service's pods on the proxy port (ADR-059).
 
 use base64::Engine as _;
 use serde_json::{Value, json};
@@ -20,6 +22,11 @@ pub const GUEST_BINARY: &str = "/usr/local/bin/tahiti-guest";
 pub(crate) const BUNDLE_VOLUME: &str = "guest-bundle";
 pub(crate) const BUNDLE_DIRECTORY: &str = "/run/tahiti/guest";
 const BUNDLE_KEY: &str = "bundle.json";
+/// The interception authority's certificate, which a guest granted egress
+/// trusts; empty for every other guest (ADR-059).
+const INTERCEPTION_AUTHORITY_KEY: &str = "interception-ca.pem";
+/// The largest interception authority certificate a Secret carries.
+pub const MAX_INTERCEPTION_AUTHORITY_BYTES: usize = 8_192;
 /// Readable by its owner, root; the pod's `fsGroup` adds group read, so only
 /// the guest's group can read it, and nothing can write it.
 const BUNDLE_MODE: u16 = 0o400;
@@ -27,6 +34,7 @@ const BUNDLE_MODE: u16 = 0o400;
 pub const MAX_GUEST_BUNDLE_BYTES: usize = 16_384;
 
 pub(crate) const GUEST_INGRESS_POLICY_NAME: &str = "tahiti-guest-ingress";
+pub(crate) const GUEST_EGRESS_POLICY_NAME: &str = "tahiti-guest-egress";
 /// The label every service pod carries (`deploy/service/tahiti.yaml`).
 const MANAGER_POD_LABEL: (&str, &str) = ("app.kubernetes.io/name", "tahiti");
 const NAMESPACE_NAME_LABEL: &str = "kubernetes.io/metadata.name";
@@ -68,7 +76,10 @@ pub(crate) fn bundle_volume(lease_label: &str) -> Value {
         "secret": {
             "secretName": bundle_secret_name(lease_label),
             "defaultMode": BUNDLE_MODE,
-            "items": [{"key": BUNDLE_KEY, "path": BUNDLE_KEY}],
+            "items": [
+                {"key": BUNDLE_KEY, "path": BUNDLE_KEY},
+                {"key": INTERCEPTION_AUTHORITY_KEY, "path": INTERCEPTION_AUTHORITY_KEY},
+            ],
         }
     })
 }
@@ -78,7 +89,13 @@ pub(crate) fn is_bundle_volume(volume: &Value, lease_label: &str) -> bool {
     *volume == bundle_volume(lease_label)
 }
 
-pub(crate) fn render_bundle_secret(labels: &Value, lease_id: &str, bundle: &[u8]) -> Value {
+pub(crate) fn render_bundle_secret(
+    labels: &Value,
+    lease_id: &str,
+    bundle: &[u8],
+    interception_authority: &[u8],
+) -> Value {
+    let encode = |bytes| base64::engine::general_purpose::STANDARD.encode(bytes);
     json!({
         "apiVersion": "v1",
         "kind": "Secret",
@@ -87,7 +104,10 @@ pub(crate) fn render_bundle_secret(labels: &Value, lease_id: &str, bundle: &[u8]
             "labels": labels,
         },
         "type": "Opaque",
-        "data": {BUNDLE_KEY: base64::engine::general_purpose::STANDARD.encode(bundle)},
+        "data": {
+            BUNDLE_KEY: encode(bundle),
+            INTERCEPTION_AUTHORITY_KEY: encode(interception_authority),
+        },
     })
 }
 
@@ -121,6 +141,41 @@ pub(crate) fn render_guest_ingress_policy(manager_namespace: &str) -> Value {
 /// egress rule, or a second peer counts as weakened.
 pub(crate) fn is_guest_ingress(policy: &Value, manager_namespace: &str) -> bool {
     let expected = render_guest_ingress_policy(manager_namespace);
+    policy["apiVersion"] == expected["apiVersion"]
+        && policy["kind"] == expected["kind"]
+        && policy["spec"] == expected["spec"]
+}
+
+/// Lets every Tahiti pod open TCP to the service's pods, in its own
+/// namespace, on the egress proxy's port, and nowhere else. The deny-all
+/// isolation policy still selects every pod; the proxy authenticates each
+/// guest and decides each destination.
+pub(crate) fn render_guest_egress_policy(manager_namespace: &str, port: u16) -> Value {
+    json!({
+        "apiVersion": "networking.k8s.io/v1",
+        "kind": "NetworkPolicy",
+        "metadata": {
+            "name": GUEST_EGRESS_POLICY_NAME,
+            "labels": {MANAGED_BY_LABEL: "tahiti"},
+        },
+        "spec": {
+            "podSelector": {"matchLabels": {MANAGED_BY_LABEL: "tahiti"}},
+            "policyTypes": ["Egress"],
+            "egress": [{
+                "to": [{
+                    "namespaceSelector": {"matchLabels": {NAMESPACE_NAME_LABEL: manager_namespace}},
+                    "podSelector": {"matchLabels": {MANAGER_POD_LABEL.0: MANAGER_POD_LABEL.1}},
+                }],
+                "ports": [{"protocol": "TCP", "port": port}],
+            }],
+        }
+    })
+}
+
+/// True only for a policy whose rules are exactly
+/// [`render_guest_egress_policy`]'s.
+pub(crate) fn is_guest_egress(policy: &Value, manager_namespace: &str, port: u16) -> bool {
+    let expected = render_guest_egress_policy(manager_namespace, port);
     policy["apiVersion"] == expected["apiVersion"]
         && policy["kind"] == expected["kind"]
         && policy["spec"] == expected["spec"]

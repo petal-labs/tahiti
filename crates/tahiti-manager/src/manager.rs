@@ -1,7 +1,9 @@
 use std::sync::{Mutex, atomic::AtomicBool};
 
 use tahiti_auth::AuthorizationContext;
-use tahiti_protocol::{Lease, ProtocolVersion, SandboxState, SandboxStatus, validate_identifier};
+use tahiti_protocol::{
+    Lease, ProtocolVersion, SandboxSpec, SandboxState, SandboxStatus, validate_identifier,
+};
 
 use crate::{
     AuditEvent, Clock, IdempotentAcquireRequest, LeaseAudit, LeaseRequest, LeaseTarget,
@@ -360,6 +362,37 @@ impl<S: StateStore, C: Clock> LeaseManager<S, C> {
             target.sandbox_id(),
             record.expires_at_unix_ms,
         ))
+    }
+
+    /// The spec the owner acquired an active lease with, from the
+    /// idempotency record of the claim that granted it. `None` for another
+    /// owner's or an ended lease, and once that record is no longer kept.
+    ///
+    /// # Errors
+    ///
+    /// Fails for expired authorization and unavailable state.
+    pub fn lease_spec(
+        &self,
+        authorization: &AuthorizationContext,
+        target: &LeaseTarget,
+    ) -> Result<Option<SandboxSpec>, ManagerError> {
+        let now = self.clock.now_unix_ms()?;
+        validate_authorization(authorization, now)?;
+        let state = self.lock_state()?;
+        if active_record(&state, authorization, target, now).is_err() {
+            return Ok(None);
+        }
+        let owner = Owner::from(authorization);
+        Ok(state
+            .idempotency
+            .values()
+            .find(|record| {
+                record.owner == owner
+                    && record.retain_until_unix_ms > now
+                    && record.fingerprint.lease_id == target.lease_id()
+                    && record.fingerprint.spec.sandbox_id == target.sandbox_id()
+            })
+            .map(|record| record.fingerprint.spec.clone()))
     }
 
     /// Returns redacted audit metadata for an active owner-bound lease.

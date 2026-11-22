@@ -7,13 +7,14 @@
 use std::{
     collections::HashSet,
     fmt,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     time::Duration,
 };
 
 use serde::Deserialize;
 use tahiti_auth::IdentityBinding;
+use tahiti_egress::{AllowRule, MAX_RULES};
 use tahiti_manager::MAX_LEASE_DURATION_MS;
 
 pub const CONFIG_VERSION: u16 = 1;
@@ -26,6 +27,8 @@ pub const MIN_LEASE_DURATION_MS: u64 = 1_000;
 pub const MIN_RECONCILE_INTERVAL_MS: u64 = 100;
 pub const MAX_RECONCILE_INTERVAL_MS: u64 = 60_000;
 const MAX_PATH_BYTES: usize = 1_024;
+/// The most egress rules one identity binding carries (ADR-059).
+pub const MAX_EGRESS_RULES_PER_IDENTITY: usize = 32;
 
 /// A refused configuration. It never names the field or value that failed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -53,6 +56,23 @@ struct Document {
     kubernetes: KubernetesDocument,
     #[serde(default)]
     workspace_volumes: Option<WorkspaceVolumesDocument>,
+    #[serde(default)]
+    egress: Option<EgressDocument>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EgressDocument {
+    listen: SocketAddr,
+    roots: PathBuf,
+    audit: PathBuf,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EgressRuleDocument {
+    host: String,
+    ports: Vec<u16>,
 }
 
 #[derive(Deserialize)]
@@ -80,6 +100,10 @@ struct IdentityDocument {
     tenant: String,
     workspace: String,
     run: String,
+    /// The destinations this identity's sandboxes may reach through the
+    /// egress proxy, when they ask for `network.egress`.
+    #[serde(default)]
+    egress: Vec<EgressRuleDocument>,
 }
 
 #[derive(Deserialize)]
@@ -127,6 +151,60 @@ pub struct WorkspaceVolumePaths {
     pub audit: PathBuf,
 }
 
+/// The in-process egress proxy (ADR-059): where it listens, the roots it
+/// verifies destinations against, its audit stream, and every identity's
+/// allow rules, each scoped to that identity's tenant, workspace, and run.
+pub struct EgressSettings {
+    listen: SocketAddr,
+    roots: PathBuf,
+    audit: PathBuf,
+    rules: Vec<AllowRule>,
+    principals: Vec<String>,
+    advertised: Option<IpAddr>,
+}
+
+impl EgressSettings {
+    #[must_use]
+    pub const fn listen(&self) -> SocketAddr {
+        self.listen
+    }
+
+    #[must_use]
+    pub fn roots(&self) -> &Path {
+        &self.roots
+    }
+
+    #[must_use]
+    pub fn audit(&self) -> &Path {
+        &self.audit
+    }
+
+    #[must_use]
+    pub fn rules(&self) -> &[AllowRule] {
+        &self.rules
+    }
+
+    /// The principals whose bindings carry egress rules.
+    #[must_use]
+    pub fn principals(&self) -> &[String] {
+        &self.principals
+    }
+
+    /// Where guests reach the proxy: the address set with
+    /// [`ServiceConfig::advertise_egress_at`] and the listen port.
+    #[must_use]
+    pub fn advertised(&self) -> Option<SocketAddr> {
+        self.advertised
+            .map(|address| SocketAddr::new(address, self.listen.port()))
+    }
+}
+
+impl fmt::Debug for EgressSettings {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("EgressSettings { redacted: true }")
+    }
+}
+
 /// Where the service's TLS material is. The client CA is mandatory: every
 /// caller authenticates with mutual TLS.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -156,6 +234,7 @@ pub struct ServiceConfig {
     audit: AuditPaths,
     namespace: String,
     workspace_volumes: Option<WorkspaceVolumePaths>,
+    egress: Option<EgressSettings>,
 }
 
 impl fmt::Debug for ServiceConfig {
@@ -229,6 +308,19 @@ impl ServiceConfig {
         if let Some(volumes) = &workspace_volumes {
             files.push(&volumes.audit);
         }
+        let egress_paths = document
+            .egress
+            .as_ref()
+            .map(|egress| {
+                Ok::<_, ConfigError>((
+                    absolute(egress.roots.clone())?,
+                    absolute(egress.audit.clone())?,
+                ))
+            })
+            .transpose()?;
+        if let Some((_roots, audit)) = &egress_paths {
+            files.push(audit);
+        }
         let streams = files.len();
         files.sort();
         files.dedup();
@@ -244,6 +336,23 @@ impl ServiceConfig {
         if !(MIN_RECONCILE_INTERVAL_MS..=MAX_RECONCILE_INTERVAL_MS).contains(&interval) {
             return Err(ConfigError);
         }
+        let (rules, principals) = egress_rules(&document.identities)?;
+        let egress = match (document.egress, egress_paths) {
+            (Some(egress), Some((roots, audit))) if egress.listen.port() != 0 => {
+                Some(EgressSettings {
+                    listen: egress.listen,
+                    roots,
+                    audit,
+                    rules,
+                    principals,
+                    advertised: None,
+                })
+            }
+            // Rules without a proxy to enforce them are a mistake, not a
+            // quiet no-op.
+            (None, None) if rules.is_empty() => None,
+            _ => return Err(ConfigError),
+        };
         Ok(Self {
             listen: document.listen,
             tls,
@@ -254,7 +363,22 @@ impl ServiceConfig {
             audit,
             namespace: namespace(document.kubernetes.namespace)?,
             workspace_volumes,
+            egress,
         })
+    }
+
+    /// The egress proxy's configuration, when it is set.
+    #[must_use]
+    pub const fn egress(&self) -> Option<&EgressSettings> {
+        self.egress.as_ref()
+    }
+
+    /// Sets the address guests reach the egress proxy at: the service pod's
+    /// own address, which the binary reads from the downward API.
+    pub const fn advertise_egress_at(&mut self, address: IpAddr) {
+        if let Some(egress) = &mut self.egress {
+            egress.advertised = Some(address);
+        }
     }
 
     #[must_use]
@@ -322,6 +446,37 @@ fn absolute(path: PathBuf) -> Result<PathBuf, ConfigError> {
         return Err(ConfigError);
     }
     Ok(path)
+}
+
+/// Every identity's egress rules, each scoped to that identity's own
+/// binding, and the principals that have any.
+fn egress_rules(
+    documents: &[IdentityDocument],
+) -> Result<(Vec<AllowRule>, Vec<String>), ConfigError> {
+    let mut rules = Vec::new();
+    let mut principals = Vec::new();
+    for document in documents {
+        if document.egress.is_empty() {
+            continue;
+        }
+        if document.egress.len() > MAX_EGRESS_RULES_PER_IDENTITY {
+            return Err(ConfigError);
+        }
+        for rule in &document.egress {
+            rules.push(
+                AllowRule::new(&rule.host, &rule.ports)
+                    .and_then(|allowed| {
+                        allowed.for_run(&document.tenant, &document.workspace, &document.run)
+                    })
+                    .map_err(|_error| ConfigError)?,
+            );
+        }
+        principals.push(document.principal.clone());
+    }
+    if rules.len() > MAX_RULES {
+        return Err(ConfigError);
+    }
+    Ok((rules, principals))
 }
 
 fn identities(documents: Vec<IdentityDocument>) -> Result<Vec<IdentityBinding>, ConfigError> {

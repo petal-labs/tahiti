@@ -1522,7 +1522,10 @@ async fn a_leased_sandbox_runs_its_guest_helper_with_only_its_own_bundle() {
         json!({"name": "guest-bundle", "secret": {
             "secretName": bundle_secret(),
             "defaultMode": 0o400,
-            "items": [{"key": "bundle.json", "path": "bundle.json"}],
+            "items": [
+                {"key": "bundle.json", "path": "bundle.json"},
+                {"key": "interception-ca.pem", "path": "interception-ca.pem"},
+            ],
         }})
     );
     // The guest keeps every other control: no token, read-only root, its
@@ -1764,7 +1767,11 @@ async fn a_bundle_is_written_rotated_and_withdrawn_only_for_its_lease() {
     let secret = rig.secrets.secret(&bundle_secret()).expect("bundle secret");
     assert_eq!(secret["kind"], "Secret");
     assert_eq!(secret["type"], "Opaque");
-    assert_eq!(secret["data"], json!({"bundle.json": "eyJmaXJzdCI6MX0="}));
+    // Without egress, the interception authority's file is empty.
+    assert_eq!(
+        secret["data"],
+        json!({"bundle.json": "eyJmaXJzdCI6MX0=", "interception-ca.pem": ""})
+    );
     assert_eq!(secret["metadata"]["labels"][LEASE_LABEL], LEASE);
     assert_eq!(secret["metadata"]["labels"][TENANT_LABEL], "tenant-a");
     assert_eq!(
@@ -1786,7 +1793,7 @@ async fn a_bundle_is_written_rotated_and_withdrawn_only_for_its_lease() {
     assert_eq!(rig.secrets.names(), vec![bundle_secret()]);
     assert_eq!(
         rig.secrets.secret(&bundle_secret()).expect("secret")["data"],
-        json!({"bundle.json": "eyJzZWNvbmQiOjJ9"})
+        json!({"bundle.json": "eyJzZWNvbmQiOjJ9", "interception-ca.pem": ""})
     );
 
     for bad in [Vec::new(), vec![b'x'; 16_385]] {
@@ -1851,4 +1858,141 @@ fn the_manager_namespace_is_configurable_but_never_the_sandbox_namespace() {
             .expect_err("invalid manager namespace");
         assert_eq!(error.code(), DriverErrorCode::InvalidRequest);
     }
+}
+
+const GUEST_EGRESS_POLICY: &str = "tahiti-guest-egress";
+
+fn egress_rig() -> GuestRig {
+    let mut rig = guest_rig();
+    rig.driver = rig.driver.with_guest_egress_port(8444);
+    rig
+}
+
+#[tokio::test]
+async fn sandboxes_are_created_only_while_guest_egress_reaches_only_the_proxy() {
+    // Without a proxy port, no egress policy exists at all.
+    let rig = guest_rig();
+    rig.driver.preflight().await.expect("preflight");
+    assert!(!rig.policies.contains(GUEST_EGRESS_POLICY));
+
+    // With one, a missing policy is created, exactly.
+    let rig = egress_rig();
+    rig.driver.preflight().await.expect("preflight");
+    let policy = crate::guest::render_guest_egress_policy("tahiti-system", 8444);
+    assert_eq!(policy["metadata"]["name"], GUEST_EGRESS_POLICY);
+    assert_eq!(
+        policy["spec"],
+        json!({
+            "podSelector": {"matchLabels": {"app.kubernetes.io/managed-by": "tahiti"}},
+            "policyTypes": ["Egress"],
+            "egress": [{
+                "to": [{
+                    "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "tahiti-system"}},
+                    "podSelector": {"matchLabels": {"app.kubernetes.io/name": "tahiti"}},
+                }],
+                "ports": [{"protocol": "TCP", "port": 8444}],
+            }],
+        })
+    );
+    assert_eq!(
+        rig.policies.resource(GUEST_EGRESS_POLICY)["spec"],
+        policy["spec"]
+    );
+    rig.create().await;
+
+    let weakened: [(&str, PodEdit); 5] = [
+        (
+            "any destination",
+            Box::new(|spec| spec["egress"][0]["to"] = json!([{}])),
+        ),
+        (
+            "another namespace",
+            Box::new(|spec| {
+                spec["egress"][0]["to"][0]["namespaceSelector"]["matchLabels"]["kubernetes.io/metadata.name"] =
+                    json!("default");
+            }),
+        ),
+        (
+            "every port",
+            Box::new(|spec| {
+                spec["egress"][0]
+                    .as_object_mut()
+                    .expect("rule")
+                    .remove("ports");
+            }),
+        ),
+        (
+            "an added ingress rule",
+            Box::new(|spec| {
+                spec["policyTypes"] = json!(["Egress", "Ingress"]);
+                spec["ingress"] = json!([{}]);
+            }),
+        ),
+        (
+            "a second rule",
+            Box::new(|spec| {
+                spec["egress"]
+                    .as_array_mut()
+                    .expect("rules")
+                    .push(json!({"ports": [{"protocol": "UDP", "port": 53}]}));
+            }),
+        ),
+    ];
+    for (weakening, edit) in weakened {
+        let rig = egress_rig();
+        let mut policy = crate::guest::render_guest_egress_policy("tahiti-system", 8444);
+        edit(&mut policy["spec"]);
+        rig.policies.insert(GUEST_EGRESS_POLICY, policy.clone());
+        rig.driver.preflight().await.expect_err(weakening);
+        rig.driver
+            .create_leased(
+                &authorization(),
+                &spec("registry.test/guest@sha256:111"),
+                LEASE,
+                &CancellationToken::new(),
+            )
+            .await
+            .expect_err(weakening);
+        assert_eq!(rig.api.create_attempts(), 0, "{weakening}");
+        assert_eq!(
+            rig.policies.resource(GUEST_EGRESS_POLICY)["spec"],
+            policy["spec"],
+            "a weakened policy is never repaired: {weakening}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_granted_guests_interception_authority_is_mounted_beside_its_bundle() {
+    let rig = guest_rig();
+    let cancellation = CancellationToken::new();
+    // With egress, the authority's certificate is mounted beside the bundle.
+    rig.driver
+        .deliver_guest_credentials(
+            &authorization(),
+            LEASE,
+            "sandbox-1",
+            b"{\"third\":3}",
+            Some(b"-----BEGIN CERTIFICATE-----"),
+            &cancellation,
+        )
+        .await
+        .expect("deliver with egress");
+    assert_eq!(
+        rig.secrets.secret(&bundle_secret()).expect("secret")["data"]["interception-ca.pem"],
+        "LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0t"
+    );
+    let error = rig
+        .driver
+        .deliver_guest_credentials(
+            &authorization(),
+            LEASE,
+            "sandbox-1",
+            b"{}",
+            Some(&vec![b'x'; 16_385]),
+            &cancellation,
+        )
+        .await
+        .expect_err("an oversized authority");
+    assert_eq!(error.code(), DriverErrorCode::InvalidRequest);
 }

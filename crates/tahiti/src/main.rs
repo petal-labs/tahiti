@@ -20,6 +20,9 @@ use tahiti_manager::SystemClock;
 use tahiti_workspace::{FileVolumeAuditSink, WorkspaceVolumeManager};
 use tokio::{net::TcpListener, sync::watch};
 
+/// The service pod's own address, from the downward API.
+const POD_ADDRESS_VARIABLE: &str = "TAHITI_POD_IP";
+
 enum Failure {
     Usage,
     Configuration,
@@ -76,9 +79,21 @@ fn config_path(args: &[OsString]) -> Option<PathBuf> {
 }
 
 async fn run(path: PathBuf) -> Result<(), Failure> {
-    let config = ServiceConfig::load(&path).map_err(|_error| Failure::Configuration)?;
-    let driver_config =
+    let mut config = ServiceConfig::load(&path).map_err(|_error| Failure::Configuration)?;
+    // Guests reach the egress proxy at the pod's own address, which the
+    // downward API gives (ADR-059). Without it, the proxy does not start.
+    if let Some(address) = std::env::var(POD_ADDRESS_VARIABLE)
+        .ok()
+        .and_then(|value| value.parse().ok())
+    {
+        config.advertise_egress_at(address);
+    }
+    let mut driver_config =
         KubernetesDriverConfig::new(config.namespace()).map_err(|_error| Failure::Configuration)?;
+    // With the egress proxy, sandboxes may reach exactly its port (ADR-059).
+    if let Some(egress) = config.egress() {
+        driver_config = driver_config.with_guest_egress_port(egress.listen().port());
+    }
     let runtime_audit = Arc::new(FileRuntimeAuditSink::new(&config.audit().runtime));
     let driver = KubernetesSandboxDriver::try_default(&driver_config, runtime_audit)
         .await
@@ -98,12 +113,20 @@ async fn run(path: PathBuf) -> Result<(), Failure> {
     let listener = TcpListener::bind(prepared.listen)
         .await
         .map_err(|_error| Failure::Listener)?;
+    let egress = match &prepared.egress {
+        Some(egress) => Some(
+            TcpListener::bind(egress.listen)
+                .await
+                .map_err(|_error| Failure::Listener)?,
+        ),
+        None => None,
+    };
     let (stop, shutdown) = watch::channel(false);
     tokio::spawn(async move {
         terminated().await;
         stop.send_replace(true);
     });
-    prepared.run(listener, shutdown).await;
+    prepared.run(listener, egress, shutdown).await;
     Ok(())
 }
 

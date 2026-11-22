@@ -81,6 +81,7 @@ pub struct KubernetesDriverConfig {
     namespace: String,
     manager_namespace: String,
     profile: RuntimeProfile,
+    guest_egress_port: Option<u16>,
 }
 
 impl KubernetesDriverConfig {
@@ -115,6 +116,7 @@ impl KubernetesDriverConfig {
             namespace,
             manager_namespace: DEFAULT_MANAGER_NAMESPACE.to_owned(),
             profile,
+            guest_egress_port: None,
         })
     }
 
@@ -141,6 +143,20 @@ impl KubernetesDriverConfig {
     #[must_use]
     pub fn manager_namespace(&self) -> &str {
         &self.manager_namespace
+    }
+
+    /// Lets every sandbox reach the service's egress proxy on `port`, through
+    /// one exactly verified policy (ADR-059).
+    #[must_use]
+    pub const fn with_guest_egress_port(mut self, port: u16) -> Self {
+        self.guest_egress_port = Some(port);
+        self
+    }
+
+    /// The egress proxy's port, when the service runs one.
+    #[must_use]
+    pub const fn guest_egress_port(&self) -> Option<u16> {
+        self.guest_egress_port
     }
 
     #[must_use]

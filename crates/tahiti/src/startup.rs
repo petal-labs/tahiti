@@ -3,13 +3,19 @@
 
 use std::{fmt, net::SocketAddr, sync::Arc, time::Duration};
 
-use rustls::ServerConfig;
+use rustls::{RootCertStore, ServerConfig};
+use rustls_pki_types::{CertificateDer, pem::PemObject as _};
+use tahiti_egress::{
+    DirectConnector, EgressProxy, FileEgressAuditSink, ProxyOptions, ResolvingPolicy,
+    SystemResolver,
+};
 use tahiti_guest_channel::FileExecAuditSink;
 use tahiti_manager::{FileLifecycleAuditSink, FileStateStore, LeaseManager, SystemClock};
 use tokio::{net::TcpListener, sync::watch};
 
 use crate::{
-    GuestDelivery, SandboxBackend, Service, ServiceConfig, ServiceParts, WorkspaceVolumes,
+    EgressGrants, GuestDelivery, SandboxBackend, Service, ServiceConfig, ServiceParts,
+    WorkspaceVolumes,
     audit::{FileControlAuditSink, probe},
     identity::IdentityPolicy,
     server,
@@ -48,12 +54,29 @@ impl fmt::Display for StartupError {
 
 impl std::error::Error for StartupError {}
 
+/// How often the egress proxy's server certificate is replaced. It lives
+/// 15 minutes, so a failed rotation still leaves time for the next one.
+pub const PROXY_ROTATION_INTERVAL: Duration = Duration::from_secs(300);
+/// The largest file of destination roots the egress proxy reads.
+const MAX_ROOTS_BYTES: u64 = 1_048_576;
+
 /// A service whose dependencies are all proven, ready to listen.
 pub struct Prepared {
     pub service: Arc<Service<FileStateStore, SystemClock>>,
     pub tls: Arc<ServerConfig>,
     pub listen: SocketAddr,
     pub reconcile_interval: Duration,
+    /// The egress proxy, attached to the service, when it is configured.
+    pub egress: Option<PreparedEgress>,
+}
+
+/// The in-process egress proxy (ADR-059), ready to serve.
+pub struct PreparedEgress {
+    pub proxy: EgressProxy,
+    /// Where it listens.
+    pub listen: SocketAddr,
+    /// Where guests reach it: the service pod's address and the listen port.
+    pub advertised: SocketAddr,
 }
 
 impl fmt::Debug for Prepared {
@@ -87,6 +110,7 @@ pub async fn prepare(
         .map_err(|_error| StartupError::Configuration)?;
     let audit = config.audit().clone();
     let volume_audit = config.workspace_volumes().map(|volumes| &volumes.audit);
+    let egress_audit = config.egress().map(|egress| egress.audit().to_owned());
     for path in [
         &audit.control,
         &audit.lifecycle,
@@ -95,9 +119,25 @@ pub async fn prepare(
     ]
     .into_iter()
     .chain(volume_audit)
+    .chain(egress_audit.as_ref())
     {
         probe(path).map_err(|()| StartupError::Audit)?;
     }
+    // The proxy's policy, roots, and address are proven before anything
+    // starts; without them, no sandbox gets egress.
+    let egress = match config.egress() {
+        Some(settings) => {
+            let advertised = settings.advertised().ok_or(StartupError::Configuration)?;
+            let roots = roots(settings.roots()).ok_or(StartupError::Configuration)?;
+            let policy = ResolvingPolicy::new(settings.rules().to_vec(), Arc::new(SystemResolver))
+                .map_err(|_error| StartupError::Configuration)?;
+            Some((settings.listen(), advertised, roots, policy))
+        }
+        None => None,
+    };
+    let egress_principals: Vec<String> = config
+        .egress()
+        .map_or_else(Vec::new, |settings| settings.principals().to_vec());
     backend
         .preflight()
         .await
@@ -109,7 +149,9 @@ pub async fn prepare(
         clock: SystemClock,
         backend,
         guests,
-        identities,
+        identities: identities
+            .with_egress(egress_principals.iter().map(String::as_str))
+            .map_err(|_error| StartupError::Configuration)?,
         control_audit: Arc::new(FileControlAuditSink::new(&audit.control)),
         lifecycle_audit: Arc::new(FileLifecycleAuditSink::new(&audit.lifecycle)),
         exec_audit: Arc::new(FileExecAuditSink::new(&audit.exec)),
@@ -117,25 +159,118 @@ pub async fn prepare(
         volumes,
     })
     .map_err(|_error| StartupError::Internal)?;
+    let egress = match egress {
+        Some((listen, advertised, roots, policy)) => {
+            let identity = service
+                .proxy_identity()
+                .map_err(|_error| StartupError::Internal)?;
+            let audit = config
+                .egress()
+                .map(|settings| settings.audit().to_owned())
+                .ok_or(StartupError::Configuration)?;
+            let proxy = EgressProxy::with_options(
+                &identity,
+                service.leases(),
+                Arc::new(policy),
+                Arc::new(FileEgressAuditSink::new(audit)),
+                ProxyOptions::new(Arc::new(DirectConnector), roots),
+                SystemClock,
+            )
+            .map_err(|_error| StartupError::Internal)?;
+            service
+                .attach_egress(Arc::new(proxy.clone()) as Arc<dyn EgressGrants>, advertised)
+                .map_err(|_error| StartupError::Internal)?;
+            Some(PreparedEgress {
+                proxy,
+                listen,
+                advertised,
+            })
+        }
+        None => None,
+    };
     Ok(Prepared {
         service: Arc::new(service),
         tls,
         listen: config.listen(),
         reconcile_interval: config.reconcile_interval(),
+        egress,
     })
 }
 
+/// The destination roots in `path`: at least one certificate, nothing else.
+fn roots(path: &std::path::Path) -> Option<RootCertStore> {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_ROOTS_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if u64::try_from(bytes.len()).ok()? > MAX_ROOTS_BYTES {
+        return None;
+    }
+    let certificates: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&bytes)
+        .collect::<Result<_, _>>()
+        .ok()?;
+    let mut store = RootCertStore::empty();
+    let (added, _ignored) = store.add_parsable_certificates(certificates);
+    (added > 0).then_some(store)
+}
+
 impl Prepared {
-    /// Serves on `listener` and reconciles continuously until `shutdown`
-    /// turns true, then stops every running exec.
-    pub async fn run(self, listener: TcpListener, shutdown: watch::Receiver<bool>) {
+    /// Serves on `listener`, the egress proxy on `egress` when it is
+    /// configured, and reconciles continuously until `shutdown` turns true,
+    /// then stops every running exec.
+    pub async fn run(
+        self,
+        listener: TcpListener,
+        egress: Option<TcpListener>,
+        shutdown: watch::Receiver<bool>,
+    ) {
         let reconcile = tokio::spawn(server::reconcile_continuously(
             Arc::clone(&self.service),
             self.reconcile_interval,
             shutdown.clone(),
         ));
+        let mut proxy_tasks = Vec::new();
+        if let (Some(prepared), Some(egress)) = (self.egress, egress) {
+            let serving = prepared.proxy.clone();
+            proxy_tasks.push(tokio::spawn(async move {
+                let _stopped = serving.serve(egress).await;
+            }));
+            proxy_tasks.push(tokio::spawn(rotate_proxy_identity(
+                Arc::clone(&self.service),
+                prepared.proxy,
+                shutdown.clone(),
+            )));
+        }
         server::serve(Arc::clone(&self.service), listener, self.tls, shutdown).await;
         self.service.shut_down();
+        for task in proxy_tasks {
+            task.abort();
+        }
         let _stopped = reconcile.await;
+    }
+}
+
+/// Replaces the proxy's server certificate every
+/// [`PROXY_ROTATION_INTERVAL`]. A failed rotation keeps the current one,
+/// which fails closed at its own expiry.
+async fn rotate_proxy_identity(
+    service: Arc<Service<FileStateStore, SystemClock>>,
+    proxy: EgressProxy,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let mut interval = tokio::time::interval(PROXY_ROTATION_INTERVAL);
+    interval.tick().await;
+    loop {
+        tokio::select! {
+            _tick = interval.tick() => {
+                if let Ok(identity) = service.proxy_identity() {
+                    let _rejected = proxy.rotate(&identity);
+                }
+            }
+            _changed = shutdown.changed() => return,
+        }
     }
 }

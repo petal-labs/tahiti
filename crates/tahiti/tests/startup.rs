@@ -22,6 +22,23 @@ fn with_volumes(document: &Value, dir: &TempDir) -> Value {
     changed
 }
 
+/// `document` with an egress proxy section whose files live in `dir`, and
+/// egress rules for workload A.
+fn with_egress(document: &Value, dir: &TempDir, pki: &Pki) -> Value {
+    std::fs::write(dir.join("egress-roots.pem"), pki.root_pem()).expect("roots");
+    let mut changed = document.clone();
+    changed["egress"] = json!({
+        "listen": "0.0.0.0:8444",
+        "roots": dir.join("egress-roots.pem"),
+        "audit": dir.join("egress.jsonl"),
+    });
+    changed["identities"][0]["egress"] = json!([
+        {"host": "api.example.com", "ports": [443]},
+        {"host": "*.pkg.example.org", "ports": [80, 443]},
+    ]);
+    changed
+}
+
 /// A complete configuration whose files live in `dir`.
 fn document(dir: &TempDir, pki: &Pki) -> Value {
     let tls = pki.write_server_files(dir);
@@ -400,6 +417,136 @@ async fn workspace_volumes_start_only_when_configured_and_audited() {
         ),
     ] {
         let error = start_with(document, volumes)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{name} must not start"));
+        assert_eq!(error, expected, "{name}");
+    }
+}
+
+#[test]
+fn an_egress_section_and_identity_rules_are_closed_and_bounded() {
+    let dir = TempDir::new("egress-config");
+    let pki = Pki::new();
+    let valid = with_egress(&document(&dir, &pki), &dir, &pki);
+    let config = parse(&valid).expect("a complete egress section");
+    let egress = config.egress().expect("egress");
+    assert_eq!(egress.listen().port(), 8444);
+    assert_eq!(egress.principals(), [WORKLOAD_A]);
+    assert_eq!(egress.rules().len(), 2);
+
+    let too_many: Vec<Value> = (0..33)
+        .map(|index| json!({"host": format!("h{index}.example.com"), "ports": [443]}))
+        .collect();
+    let invalid = [
+        (
+            "port zero",
+            set(&valid, "/egress/listen", json!("0.0.0.0:0")),
+        ),
+        (
+            "relative roots",
+            set(&valid, "/egress/roots", json!("roots.pem")),
+        ),
+        (
+            "audit shared with control",
+            set(&valid, "/egress/audit", valid["audit"]["control"].clone()),
+        ),
+        ("unknown field", {
+            let mut unknown = valid.clone();
+            unknown["egress"]["extra"] = json!(true);
+            unknown
+        }),
+        ("missing roots", remove(&valid, "/egress", "roots")),
+        ("rules without a proxy", remove(&valid, "", "egress")),
+        (
+            "an address instead of a name",
+            set(&valid, "/identities/0/egress/0/host", json!("10.0.0.1")),
+        ),
+        (
+            "every name",
+            set(&valid, "/identities/0/egress/0/host", json!("*")),
+        ),
+        (
+            "no ports",
+            set(&valid, "/identities/0/egress/0/ports", json!([])),
+        ),
+        (
+            "port zero rule",
+            set(&valid, "/identities/0/egress/0/ports", json!([0])),
+        ),
+        ("unknown rule field", {
+            let mut unknown = valid.clone();
+            unknown["identities"][0]["egress"][0]["scheme"] = json!("https");
+            unknown
+        }),
+        (
+            "too many rules",
+            set(&valid, "/identities/0/egress", json!(too_many)),
+        ),
+    ];
+    for (name, document) in invalid {
+        assert!(parse(&document).is_err(), "{name} must be refused");
+    }
+    // No section and no rules is a service without egress.
+    let plain = parse(&document(&dir, &pki)).expect("no egress");
+    assert!(plain.egress().is_none());
+}
+
+#[tokio::test]
+async fn the_egress_proxy_starts_only_with_its_address_roots_and_audit() {
+    let dir = TempDir::new("egress-startup");
+    let pki = Pki::new();
+    let valid = with_egress(&document(&dir, &pki), &dir, &pki);
+    let start = |document: Value, address: Option<std::net::IpAddr>| async move {
+        let mut config = parse(&document).expect("config");
+        if let Some(address) = address {
+            config.advertise_egress_at(address);
+        }
+        prepare(
+            config,
+            Arc::new(TestBackend::default()),
+            Arc::new(NoGuestHelper),
+            None,
+        )
+        .await
+    };
+    let pod: std::net::IpAddr = "10.244.0.20".parse().expect("ip");
+    let prepared = start(valid.clone(), Some(pod))
+        .await
+        .expect("egress starts");
+    let egress = prepared.egress.as_ref().expect("prepared egress");
+    assert_eq!(egress.listen.port(), 8444);
+    assert_eq!(
+        egress.advertised,
+        "10.244.0.20:8444".parse().expect("address")
+    );
+
+    std::fs::write(dir.join("empty-roots.pem"), b"").expect("empty roots");
+    for (name, document, address, expected) in [
+        (
+            "no advertised address",
+            valid.clone(),
+            None,
+            StartupError::Configuration,
+        ),
+        (
+            "empty roots",
+            set(&valid, "/egress/roots", json!(dir.join("empty-roots.pem"))),
+            Some(pod),
+            StartupError::Configuration,
+        ),
+        (
+            "unwritable egress audit",
+            set(
+                &valid,
+                "/egress/audit",
+                json!(dir.join("no-such-directory").join("egress.jsonl")),
+            ),
+            Some(pod),
+            StartupError::Audit,
+        ),
+    ] {
+        let error = start(document, address)
             .await
             .err()
             .unwrap_or_else(|| panic!("{name} must not start"));
