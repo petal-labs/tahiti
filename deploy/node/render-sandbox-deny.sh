@@ -3,7 +3,7 @@
 # standard output. Nothing is printed unless every input is valid.
 #
 #   render-sandbox-deny.sh --pod-cidr <cidr> [--pod-cidr <cidr>]...
-#                          [--pod-interface <glob>]... [--proxy <ip:port>]...
+#                          [--pod-interface <glob>]... [--proxy <ip[/len]:port>]...
 #                          [--manager <cidr>]...
 #
 # --pod-cidr        The node's pod address ranges, IPv4 and IPv6. Required.
@@ -12,8 +12,11 @@
 #                   interface also covers IPv6 link-local traffic, which no
 #                   pod CIDR contains.
 # --proxy           The authenticated egress proxy (ADR-019), as an IPv4
-#                   'a.b.c.d:port' or IPv6 '[addr]:port' literal; at most
-#                   four. The proxy must run off sandbox nodes.
+#                   'a.b.c.d:port' or IPv6 '[addr]:port' literal, or the pod
+#                   range of the nodes it runs on, 'a.b.c.d/len:port' or
+#                   '[addr/len]:port', when it runs in the tahiti service's
+#                   pod (ADR-059); at most four. The proxy must run off
+#                   sandbox nodes, and a range never admits a sandbox pod.
 # --manager         The pod address ranges of the nodes the tahiti service
 #                   runs on, which must not be sandbox nodes; at most four
 #                   (ADR-058). Only these may open TCP to the guest helper
@@ -89,20 +92,23 @@ while (($# > 0)); do
       ;;
     --proxy)
       # Capture before validating: the validators overwrite BASH_REMATCH.
-      if [[ "$2" =~ ^([0-9.]+):([0-9]+)$ ]]; then
-        address="${BASH_REMATCH[1]}" port="${BASH_REMATCH[2]}" family=ip set=sandbox_v4
-        valid_ipv4_address "${address}" || fail 'invalid --proxy'
-      elif [[ "$2" =~ ^\[([0-9a-fA-F:]+)\]:([0-9]+)$ ]]; then
-        address="${BASH_REMATCH[1]}" port="${BASH_REMATCH[2]}" family=ip6 set=sandbox_v6
-        valid_ipv6_cidr "${address}/128" || fail 'invalid --proxy'
+      if [[ "$2" =~ ^([0-9.]+)(/[0-9]+)?:([0-9]+)$ ]]; then
+        address="${BASH_REMATCH[1]}${BASH_REMATCH[2]:-/32}" port="${BASH_REMATCH[3]}"
+        family=ip set=sandbox_v4
+        valid_ipv4_cidr "${address}" || fail 'invalid --proxy'
+      elif [[ "$2" =~ ^\[([0-9a-fA-F:]+)(/[0-9]+)?\]:([0-9]+)$ ]]; then
+        address="${BASH_REMATCH[1]}${BASH_REMATCH[2]:-/128}" port="${BASH_REMATCH[3]}"
+        family=ip6 set=sandbox_v6
+        valid_ipv6_cidr "${address}" || fail 'invalid --proxy'
       else
         fail 'invalid --proxy'
       fi
+      [[ "${address##*/}" =~ ^0+$ ]] && fail 'invalid --proxy'
       valid_port "${port}" || fail 'invalid --proxy'
       port="$((10#${port}))"
       ((++proxies <= 4)) || fail 'at most four --proxy values'
-      proxy_rules+="    ${family} saddr @${set} ${family} daddr ${address} tcp dport ${port} accept"$'\n'
-      proxy_rules+="    ${family} daddr @${set} ${family} saddr ${address} tcp sport ${port} ct state established accept"$'\n'
+      proxy_rules+="    ${family} saddr @${set} ${family} daddr ${address} ${family} daddr != @${set} tcp dport ${port} accept"$'\n'
+      proxy_rules+="    ${family} daddr @${set} ${family} saddr ${address} ${family} saddr != @${set} tcp sport ${port} ct state established accept"$'\n'
       ;;
     --manager)
       if valid_ipv4_cidr "$2"; then

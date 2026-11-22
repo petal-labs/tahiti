@@ -113,8 +113,9 @@ subjects:
     name: tahiti
     namespace: tahiti-system
 ---
-# Only the protocol port is reachable; the service authenticates every
-# caller with mutual TLS.
+# Only the protocol port is reachable, and the egress proxy's port from
+# Tahiti sandboxes alone (ADR-059); the service authenticates every caller
+# and every guest with mutual TLS.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -129,6 +130,16 @@ spec:
     - ports:
         - protocol: TCP
           port: 8443
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: tahiti-sandboxes
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/managed-by: tahiti
+      ports:
+        - protocol: TCP
+          port: 8444
 ---
 apiVersion: v1
 kind: Service
@@ -193,6 +204,15 @@ spec:
           ports:
             - name: protocol
               containerPort: 8443
+            - name: egress
+              containerPort: 8444
+          env:
+            # Guests reach the egress proxy at this pod's own address
+            # (ADR-059).
+            - name: TAHITI_POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

@@ -29,8 +29,8 @@ done
 
 RENDER=deploy/node/render-sandbox-deny.sh
 # The baseline denies. Its only allow rules are the two proxy exception
-# templates, TCP to exactly the proxy address and port and established
-# replies from it (ADR-019), and the two manager exception templates, TCP
+# templates, TCP to exactly the proxy address or range and port, never a
+# sandbox pod, and established replies from it (ADR-019, ADR-059), and the two manager exception templates, TCP
 # from a manager range that is not a sandbox pod to exactly the guest port
 # and established replies to it (ADR-058).
 if grep -Eq '\bjump\b|\bgoto\b' "${ROOT_DIR}/${RENDER}"; then
@@ -38,8 +38,8 @@ if grep -Eq '\bjump\b|\bgoto\b' "${ROOT_DIR}/${RENDER}"; then
 fi
 allows="$(grep -E '\baccept\b' "${ROOT_DIR}/${RENDER}" | grep -cv 'policy accept' || true)"
 # shellcheck disable=SC2016 # literal template text, not expansions
-for template in 'daddr ${address} tcp dport ${port} accept' \
-  'saddr ${address} tcp sport ${port} ct state established accept'; do
+for template in 'daddr ${address} ${family} daddr != @${set} tcp dport ${port} accept' \
+  'saddr ${address} ${family} saddr != @${set} tcp sport ${port} ct state established accept'; do
   [[ "$(grep -cF -- "${template}" "${ROOT_DIR}/${RENDER}")" == 1 ]] ||
     fail 'the proxy exception template changed'
 done

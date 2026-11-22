@@ -40,7 +40,7 @@ assert_contains "${GUEST}" 'policy["spec"] == expected["spec"]'
 assert_contains crates/tahiti-driver-k8s/src/driver.rs 'self.verify_guest_ingress().await?;'
 # The service writes the bundle before the sandbox exists, refuses the
 # create without it, and withdraws it inside the retried cleanup.
-assert_contains "${SERVICE}" 'if self.prepare_guest(authorization, target).await.is_err() {'
+assert_contains "${SERVICE}" '.prepare_guest(authorization, target, egress)'
 assert_contains "${SERVICE}" '.withdraw(target)'
 assert_contains crates/tahiti/src/guest.rs 'impl GuestDelivery for KubernetesSandboxDriver'
 # The helper accepts only a bundle no one else can read or write.
