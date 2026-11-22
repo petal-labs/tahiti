@@ -120,8 +120,14 @@ impl GuestBundle {
         }
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            if metadata.permissions().mode() & 0o077 != 0 {
+            use std::os::unix::fs::MetadataExt;
+            if !readable_only_by_guest(
+                metadata.mode(),
+                metadata.uid(),
+                metadata.gid(),
+                rustix::process::geteuid().as_raw(),
+                rustix::process::getegid().as_raw(),
+            ) {
                 return Err(GuestChannelError::invalid_bundle());
             }
         }
@@ -195,6 +201,26 @@ impl GuestBundle {
             ca_certificate,
             egress,
         })
+    }
+}
+
+/// True only for a bundle file no one but the guest can read and no one but
+/// its owner can write: either the guest's own owner-only file, or a
+/// read-only file owned by root and group-owned by the guest's own group, as
+/// the kubelet writes a secret volume for a pod whose `fsGroup` is the
+/// guest's group (ADR-058). Set-ID, sticky, and execute bits are refused.
+pub(crate) const fn readable_only_by_guest(
+    mode: u32,
+    owner: u32,
+    group: u32,
+    guest_user: u32,
+    guest_group: u32,
+) -> bool {
+    let permissions = mode & 0o7777;
+    if owner == guest_user {
+        permissions & 0o7177 == 0
+    } else {
+        owner == 0 && group == guest_group && permissions & !0o440 == 0
     }
 }
 

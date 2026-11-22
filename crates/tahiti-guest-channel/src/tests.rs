@@ -841,3 +841,44 @@ async fn guest_rejects_its_own_egress_certificate_as_a_manager() {
         "an egress certificate must never authenticate as the manager"
     );
 }
+
+#[test]
+fn a_bundle_is_readable_only_by_the_guest_and_writable_by_no_one_else() {
+    use crate::bundle::readable_only_by_guest;
+
+    const GUEST: u32 = 65_532;
+    // The guest's own owner-only file.
+    for mode in [0o400, 0o600] {
+        assert!(readable_only_by_guest(mode, GUEST, GUEST, GUEST, GUEST));
+    }
+    // A Kubernetes secret volume: owned by root, group-owned by the pod's
+    // fsGroup, which is the guest's group, and read-only.
+    for mode in [0o400, 0o440, 0o040] {
+        assert!(
+            readable_only_by_guest(mode, 0, GUEST, GUEST, GUEST),
+            "{mode:o}"
+        );
+    }
+    let refused = [
+        // Readable by anyone, or by a group that is not the guest's.
+        (0o604, GUEST, GUEST),
+        (0o640, GUEST, GUEST),
+        (0o444, 0, GUEST),
+        (0o440, 0, 1_000),
+        // Writable by the group, or executable or set-ID.
+        (0o460, 0, GUEST),
+        (0o640, 0, GUEST),
+        (0o450, 0, GUEST),
+        (0o2440, 0, GUEST),
+        (0o4400, GUEST, GUEST),
+        // Owned by another user, even owner-only.
+        (0o400, 1_000, GUEST),
+        (0o440, 1_000, GUEST),
+    ];
+    for (mode, uid, gid) in refused {
+        assert!(
+            !readable_only_by_guest(mode, uid, gid, GUEST, GUEST),
+            "{mode:o} {uid}:{gid}"
+        );
+    }
+}
