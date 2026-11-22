@@ -17,7 +17,9 @@
 # --manager         The pod address ranges of the nodes the tahiti service
 #                   runs on, which must not be sandbox nodes; at most four
 #                   (ADR-058). Only these may open TCP to the guest helper
-#                   port of a sandbox pod.
+#                   port of a sandbox pod. Requires --pod-interface: only the
+#                   interface match stops a sandbox pod that forges a manager
+#                   source address.
 #
 # The ruleset drops every packet from or to a sandbox pod in the forward
 # hook, and every packet from a sandbox pod to the node in the input hook,
@@ -28,7 +30,7 @@
 # port and established replies from it, and the manager exceptions, TCP from
 # a manager range to exactly the guest port of a sandbox pod and established
 # replies to it. A sandbox pod is never a manager, even inside a manager
-# range.
+# range or with a forged manager source.
 set -euo pipefail
 
 readonly VERSION=v1
@@ -71,6 +73,7 @@ interfaces=()
 proxy_rules=''
 proxies=0
 manager_rules=''
+manager_replies=''
 managers=0
 while (($# > 0)); do
   [[ $# -ge 2 ]] || fail "$1 needs a value"
@@ -112,7 +115,7 @@ while (($# > 0)); do
       [[ "${2##*/}" =~ ^0+$ ]] && fail 'invalid --manager'
       ((++managers <= 4)) || fail 'at most four --manager values'
       manager_rules+="    ${family} saddr $2 ${family} saddr != @${set} ${family} daddr @${set} tcp dport ${GUEST_PORT} accept"$'\n'
-      manager_rules+="    ${family} daddr $2 ${family} daddr != @${set} ${family} saddr @${set} tcp sport ${GUEST_PORT} ct state established accept"$'\n'
+      manager_replies+="    ${family} daddr $2 ${family} daddr != @${set} ${family} saddr @${set} tcp sport ${GUEST_PORT} ct state established accept"$'\n'
       ;;
     --pod-interface)
       [[ "$2" =~ ^[A-Za-z0-9_.-]{1,14}\*?$ ]] || fail 'invalid --pod-interface'
@@ -123,6 +126,10 @@ while (($# > 0)); do
   shift 2
 done
 ((${#ipv4[@]} + ${#ipv6[@]} > 0)) || fail 'at least one --pod-cidr is required'
+# Replies leave through a pod interface, so they precede the interface
+# drops. New connections to the guest port follow them, so a packet from a
+# pod interface, whatever source it claims, is dropped first.
+((managers == 0 || ${#interfaces[@]} > 0)) || fail '--manager requires --pod-interface'
 
 join() {
   local IFS=,
@@ -168,7 +175,7 @@ table inet tahiti_sandbox_deny {
 
   chain forward {
     type filter hook forward priority filter - 100; policy accept;
-${proxy_rules}${manager_rules}${interface_rules}    ip saddr @sandbox_v4 drop
+${proxy_rules}${manager_replies}${interface_rules}${manager_rules}    ip saddr @sandbox_v4 drop
     ip daddr @sandbox_v4 drop
     ip6 saddr @sandbox_v6 drop
     ip6 daddr @sandbox_v6 drop

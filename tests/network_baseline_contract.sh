@@ -50,6 +50,11 @@ for template in '${family} saddr $2 ${family} saddr != @${set} ${family} daddr @
     fail 'the manager exception template changed'
 done
 assert_contains "${RENDER}" 'readonly GUEST_PORT=7443'
+# New connections to the guest follow the pod-interface drops, so a forged
+# manager source from a sandbox pod is dropped first (ADR-058).
+# shellcheck disable=SC2016 # literal template text, not expansions
+assert_contains "${RENDER}" '${proxy_rules}${manager_replies}${interface_rules}${manager_rules}'
+assert_contains "${RENDER}" "--manager requires --pod-interface"
 assert_contains crates/tahiti-driver-k8s/src/guest.rs 'pub const GUEST_PORT: u16 = 7443;'
 [[ "${allows}" == 4 ]] ||
   fail 'the baseline ruleset allows something other than the proxy and manager exceptions'

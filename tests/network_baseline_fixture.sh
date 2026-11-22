@@ -45,6 +45,9 @@ cleanup() {
   ip link delete tahiti-m0 2>/dev/null || true
   ip netns delete tahiti-other 2>/dev/null || true
   ip link delete tahiti-o0 2>/dev/null || true
+  ip netns delete tahiti-guest2 2>/dev/null || true
+  ip link delete tahiti-h1 2>/dev/null || true
+  iptables -D FORWARD -o tahiti-h1 -j ACCEPT 2>/dev/null || true
   # Word splitting is intended: LISTENERS holds several PIDs.
   # shellcheck disable=SC2086
   [[ -n "${LISTENERS:-}" ]] && kill ${LISTENERS} 2>/dev/null || true
@@ -352,9 +355,13 @@ from tahiti-manager --expect reachable --tcp "${GUEST_V4}:7443" --tcp "${GUEST_V
   fail 'manager control cannot reach the guest'
 from tahiti-other --expect reachable --tcp "${GUEST_V4}:7443" || fail 'other control cannot reach the guest'
 probe --expect reachable --tcp 10.251.0.2:7443 || fail 'guest control cannot reach the manager'
+if "${ROOT_DIR}/deploy/node/render-sandbox-deny.sh" --pod-cidr "${POD_V4}" \
+  --manager 10.251.0.0/30 >/dev/null 2>&1; then
+  fail 'renderer accepted a manager exception without pod interfaces'
+fi
 for bad in '0.0.0.0/0' '10.251.0.0/33' '10.251.0.0' 'fd00:fb::/0' '10.251.0.0/30;accept'; do
   if "${ROOT_DIR}/deploy/node/render-sandbox-deny.sh" --pod-cidr "${POD_V4}" \
-    --manager "${bad}" >/dev/null 2>&1; then
+    --pod-interface 'tahiti-h*' --manager "${bad}" >/dev/null 2>&1; then
     fail "renderer accepted manager ${bad}"
   fi
 done
@@ -374,5 +381,54 @@ probe --expect denied --tcp 10.251.0.2:7443 --tcp 10.251.0.2:22 "${TARGETS[@]}" 
   fail 'the guest opened a connection through the manager exception'
 probe --expect denied --timeout-ms 1500 --defaults ||
   fail 'a direct path exists alongside the manager exception'
+
+echo '== forged manager source: a sandbox pod never passes as the manager'
+# A second sandbox pod on the node, whose own netns counts every packet that
+# reaches its guest port, and the first guest forging a manager address.
+ip netns add tahiti-guest2
+ip link add tahiti-h1 type veth peer name eth0 netns tahiti-guest2
+ip addr add 10.244.9.1/24 dev tahiti-h1
+ip link set tahiti-h1 up
+ip netns exec tahiti-guest2 ip link set lo up
+ip netns exec tahiti-guest2 ip addr add 10.244.9.2/24 dev eth0
+ip netns exec tahiti-guest2 ip link set eth0 up
+ip netns exec tahiti-guest2 ip route add default via 10.244.9.1
+ip netns exec tahiti-guest2 nft -f - <<'EOF'
+table inet tahiti_fixture_count {
+  counter arrivals {}
+  chain input { type filter hook input priority filter; policy accept; tcp dport 7443 counter name arrivals; }
+}
+EOF
+ip netns exec "${NS}" ip addr add 10.251.0.3/32 dev "${GUEST_IF}"
+# Without reverse-path filtering the host forwards a forged source, so only
+# the ruleset can stop it.
+for knob in all default "${HOST_IF}" tahiti-h1; do
+  sysctl -qw "net.ipv4.conf.${knob}.rp_filter=0"
+done
+if command -v iptables >/dev/null 2>&1; then
+  iptables -I FORWARD 1 -o tahiti-h1 -j ACCEPT
+fi
+forge() {
+  ip netns exec "${NS}" python3 -c '
+import socket
+s = socket.socket(); s.settimeout(0.5); s.bind(("10.251.0.3", 0))
+try: s.connect(("10.244.9.2", 7443))
+except OSError: pass'
+}
+arrivals() {
+  ip netns exec tahiti-guest2 nft list counter inet tahiti_fixture_count arrivals |
+    awk '/packets/ {print $2}'
+}
+nft delete table inet tahiti_sandbox_deny 2>/dev/null || true
+nft delete table bridge tahiti_sandbox_deny 2>/dev/null || true
+forge
+[[ "$(arrivals)" -gt 0 ]] || fail 'forged-source control never reached the second pod'
+ip netns exec tahiti-guest2 nft reset counter inet tahiti_fixture_count arrivals >/dev/null
+"${ROOT_DIR}/deploy/node/render-sandbox-deny.sh" --pod-cidr "${POD_V4}" --pod-cidr 10.244.9.0/24 \
+  --pod-cidr "${POD_V6}" --pod-interface 'tahiti-h*' --manager 10.251.0.0/30 | nft -f -
+forge
+[[ "$(arrivals)" -eq 0 ]] || fail 'a sandbox pod forging a manager source reached another guest'
+from tahiti-manager --expect reachable --tcp "${GUEST_V4}:7443" ||
+  fail 'the manager lost the guest helper when forgery was blocked'
 
 printf 'network baseline fixture passed\n'
