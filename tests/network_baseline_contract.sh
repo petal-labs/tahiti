@@ -29,8 +29,10 @@ done
 
 RENDER=deploy/node/render-sandbox-deny.sh
 # The baseline denies. Its only allow rules are the two proxy exception
-# templates: TCP to exactly the proxy address and port, and established
-# replies from it (ADR-019).
+# templates, TCP to exactly the proxy address and port and established
+# replies from it (ADR-019), and the two manager exception templates, TCP
+# from a manager range that is not a sandbox pod to exactly the guest port
+# and established replies to it (ADR-058).
 if grep -Eq '\bjump\b|\bgoto\b' "${ROOT_DIR}/${RENDER}"; then
   fail 'the baseline ruleset contains a jump or goto rule'
 fi
@@ -41,8 +43,16 @@ for template in 'daddr ${address} tcp dport ${port} accept' \
   [[ "$(grep -cF -- "${template}" "${ROOT_DIR}/${RENDER}")" == 1 ]] ||
     fail 'the proxy exception template changed'
 done
-[[ "${allows}" == 2 ]] ||
-  fail 'the baseline ruleset allows something other than the proxy exception'
+# shellcheck disable=SC2016 # literal template text, not expansions
+for template in '${family} saddr $2 ${family} saddr != @${set} ${family} daddr @${set} tcp dport ${GUEST_PORT} accept' \
+  '${family} daddr $2 ${family} daddr != @${set} ${family} saddr @${set} tcp sport ${GUEST_PORT} ct state established accept'; do
+  [[ "$(grep -cF -- "${template}" "${ROOT_DIR}/${RENDER}")" == 1 ]] ||
+    fail 'the manager exception template changed'
+done
+assert_contains "${RENDER}" 'readonly GUEST_PORT=7443'
+assert_contains crates/tahiti-driver-k8s/src/guest.rs 'pub const GUEST_PORT: u16 = 7443;'
+[[ "${allows}" == 4 ]] ||
+  fail 'the baseline ruleset allows something other than the proxy and manager exceptions'
 for rule in 'ip saddr @sandbox_v4 drop' 'ip6 saddr @sandbox_v6 drop' \
   'ip daddr @sandbox_v4 drop' 'ip6 daddr @sandbox_v6 drop' 'chain input' \
   'table bridge tahiti_sandbox_deny'; do

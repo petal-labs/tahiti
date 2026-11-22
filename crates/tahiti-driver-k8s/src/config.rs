@@ -73,9 +73,13 @@ impl Adr005LocalDevelopment {
     }
 }
 
+/// The namespace the service runs in (`deploy/service/tahiti.yaml`).
+pub const DEFAULT_MANAGER_NAMESPACE: &str = "tahiti-system";
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct KubernetesDriverConfig {
     namespace: String,
+    manager_namespace: String,
     profile: RuntimeProfile,
 }
 
@@ -107,7 +111,36 @@ impl KubernetesDriverConfig {
         if !is_dns_label(&namespace) {
             return Err(DriverError::invalid_request());
         }
-        Ok(Self { namespace, profile })
+        Ok(Self {
+            namespace,
+            manager_namespace: DEFAULT_MANAGER_NAMESPACE.to_owned(),
+            profile,
+        })
+    }
+
+    /// Admits guest connections from the service's pods in `namespace`
+    /// instead of [`DEFAULT_MANAGER_NAMESPACE`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a sanitized invalid-request error for an invalid namespace or
+    /// the sandbox namespace itself, whose pods must never reach a guest.
+    pub fn with_manager_namespace(
+        mut self,
+        namespace: impl Into<String>,
+    ) -> Result<Self, DriverError> {
+        let namespace = namespace.into();
+        if !is_dns_label(&namespace) || namespace == self.namespace {
+            return Err(DriverError::invalid_request());
+        }
+        self.manager_namespace = namespace;
+        Ok(self)
+    }
+
+    /// The namespace whose service pods may reach a sandbox's guest helper.
+    #[must_use]
+    pub fn manager_namespace(&self) -> &str {
+        &self.manager_namespace
     }
 
     #[must_use]

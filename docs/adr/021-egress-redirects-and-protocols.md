@@ -113,7 +113,7 @@ test.
 
 Guests must trust their interception authority, for example with
 `SSL_CERT_FILE` or the system store in the guest image. The guest forwarder
-and image work in #79 installs it. Certificate pinning in guest tools fails
+work in #177 installs it. Certificate pinning in guest tools fails
 by design, and HTTP/2 and WebSockets are unavailable. Because every request
 and response passes through the proxy, request-level accounting (#24) can be
 added there.

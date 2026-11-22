@@ -4,6 +4,7 @@
 #
 #   render-sandbox-deny.sh --pod-cidr <cidr> [--pod-cidr <cidr>]...
 #                          [--pod-interface <glob>]... [--proxy <ip:port>]...
+#                          [--manager <cidr>]...
 #
 # --pod-cidr        The node's pod address ranges, IPv4 and IPv6. Required.
 # --pod-interface   Host-side pod interface name globs, for example 'veth*',
@@ -13,17 +14,26 @@
 # --proxy           The authenticated egress proxy (ADR-019), as an IPv4
 #                   'a.b.c.d:port' or IPv6 '[addr]:port' literal; at most
 #                   four. The proxy must run off sandbox nodes.
+# --manager         The pod address ranges of the nodes the tahiti service
+#                   runs on, which must not be sandbox nodes; at most four
+#                   (ADR-058). Only these may open TCP to the guest helper
+#                   port of a sandbox pod.
 #
 # The ruleset drops every packet from or to a sandbox pod in the forward
 # hook, and every packet from a sandbox pod to the node in the input hook,
 # for all protocols and both families, including bridged traffic between
 # pods. A drop in any base chain is final, so other tables such as CNI or
 # kube-proxy rules cannot re-admit the traffic. Its only allow rules are the
-# proxy exceptions: TCP from a sandbox pod to exactly the proxy address and
-# port, and established replies from it.
+# proxy exceptions, TCP from a sandbox pod to exactly the proxy address and
+# port and established replies from it, and the manager exceptions, TCP from
+# a manager range to exactly the guest port of a sandbox pod and established
+# replies to it. A sandbox pod is never a manager, even inside a manager
+# range.
 set -euo pipefail
 
 readonly VERSION=v1
+# The guest helper's port in every leased sandbox (ADR-058).
+readonly GUEST_PORT=7443
 
 fail() {
   printf 'render-sandbox-deny: %s\n' "$1" >&2
@@ -60,6 +70,8 @@ ipv6=()
 interfaces=()
 proxy_rules=''
 proxies=0
+manager_rules=''
+managers=0
 while (($# > 0)); do
   [[ $# -ge 2 ]] || fail "$1 needs a value"
   case "$1" in
@@ -88,6 +100,19 @@ while (($# > 0)); do
       ((++proxies <= 4)) || fail 'at most four --proxy values'
       proxy_rules+="    ${family} saddr @${set} ${family} daddr ${address} tcp dport ${port} accept"$'\n'
       proxy_rules+="    ${family} daddr @${set} ${family} saddr ${address} tcp sport ${port} ct state established accept"$'\n'
+      ;;
+    --manager)
+      if valid_ipv4_cidr "$2"; then
+        family=ip set=sandbox_v4
+      elif valid_ipv6_cidr "$2"; then
+        family=ip6 set=sandbox_v6
+      else
+        fail 'invalid --manager'
+      fi
+      [[ "${2##*/}" =~ ^0+$ ]] && fail 'invalid --manager'
+      ((++managers <= 4)) || fail 'at most four --manager values'
+      manager_rules+="    ${family} saddr $2 ${family} saddr != @${set} ${family} daddr @${set} tcp dport ${GUEST_PORT} accept"$'\n'
+      manager_rules+="    ${family} daddr $2 ${family} daddr != @${set} ${family} saddr @${set} tcp sport ${GUEST_PORT} ct state established accept"$'\n'
       ;;
     --pod-interface)
       [[ "$2" =~ ^[A-Za-z0-9_.-]{1,14}\*?$ ]] || fail 'invalid --pod-interface'
@@ -143,7 +168,7 @@ table inet tahiti_sandbox_deny {
 
   chain forward {
     type filter hook forward priority filter - 100; policy accept;
-${proxy_rules}${interface_rules}    ip saddr @sandbox_v4 drop
+${proxy_rules}${manager_rules}${interface_rules}    ip saddr @sandbox_v4 drop
     ip daddr @sandbox_v4 drop
     ip6 saddr @sandbox_v6 drop
     ip6 daddr @sandbox_v6 drop

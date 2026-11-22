@@ -18,8 +18,11 @@ metadata:
 # - read, create, and update workspace claims, which are never deleted
 #   (ADR-056);
 # - create and delete the read-only checksum jobs, and list pods to read a
-#   job's digest.
-# No pod creation, exec, secrets, watch, or patch.
+#   job's digest;
+# - create, replace (patch), and delete each lease's guest bundle Secret,
+#   which a leased sandbox mounts (ADR-058). The service can never read a
+#   Secret back.
+# No pod creation, exec, Secret reads, watch, or other patch.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -41,6 +44,9 @@ rules:
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["list"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create", "patch", "delete"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

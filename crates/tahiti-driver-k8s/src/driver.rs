@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{net::SocketAddr, sync::Arc};
 
 use kube::Client;
 use tahiti_auth::AuthorizationContext;
@@ -11,12 +11,19 @@ use tahiti_protocol::{SandboxSpec, SandboxState, SandboxStatus, negotiate};
 
 use crate::{
     RuntimeAuditSink, RuntimeProfile,
-    api::{ApiError, KubeResourceApi, KubeRuntimeClasses, ResourceApi, RuntimeClassApi},
+    api::{
+        ApiError, KubeResourceApi, KubeRuntimeClasses, KubeSecrets, ResourceApi, RuntimeClassApi,
+        SecretApi,
+    },
     config::KubernetesDriverConfig,
+    guest::{
+        GUEST_INGRESS_POLICY_NAME, MAX_GUEST_BUNDLE_BYTES, bundle_labels, bundle_secret_for_lease,
+        guest_address, is_guest_ingress, render_bundle_secret, render_guest_ingress_policy,
+    },
     manifest::{
-        ISOLATION_POLICY_NAME, is_hardened, is_isolating, owns, owns_reconciliation,
-        reconciliation_name, render_isolation_policy, render_leased_sandbox, render_sandbox_for,
-        resource_name, spec_matches,
+        ISOLATION_POLICY_NAME, LEASE_LABEL, is_hardened, is_isolating, label_value, owner_labels,
+        owns, owns_reconciliation, reconciliation_name, render_isolation_policy,
+        render_leased_sandbox, render_sandbox_for, resource_name, spec_matches,
     },
     runtime::check,
     state::map_state,
@@ -29,18 +36,21 @@ const PREFLIGHT_RESOURCE: &str = "preflight";
 pub struct KubernetesSandboxDriver {
     api: Arc<dyn ResourceApi>,
     policies: Arc<dyn ResourceApi>,
+    secrets: Arc<dyn SecretApi>,
     runtimes: Arc<dyn RuntimeClassApi>,
     audit: Arc<dyn RuntimeAuditSink>,
     profile: RuntimeProfile,
+    manager_namespace: String,
 }
 
 impl KubernetesSandboxDriver {
     /// Creates a driver from an existing Kubernetes client.
     ///
-    /// The client needs `create` and `get` on `networkpolicies` in the
-    /// namespace and `get` on cluster-scoped `runtimeclasses`, in addition
-    /// to the Sandbox resource permissions. Every create's runtime decision
-    /// is recorded in `audit` before the sandbox is created.
+    /// The client needs `create` and `get` on `networkpolicies` and
+    /// `create`, `patch`, and `delete` on `secrets` in the namespace, and
+    /// `get` on cluster-scoped `runtimeclasses`, in addition to the Sandbox
+    /// resource permissions. Every create's runtime decision is recorded in
+    /// `audit` before the sandbox is created.
     #[must_use]
     pub fn new(
         client: Client,
@@ -56,9 +66,11 @@ impl KubernetesSandboxDriver {
                 client.clone(),
                 config.namespace(),
             )),
+            secrets: Arc::new(KubeSecrets::new(client.clone(), config.namespace())),
             runtimes: Arc::new(KubeRuntimeClasses::new(client)),
             audit,
             profile: config.runtime_profile(),
+            manager_namespace: config.manager_namespace().to_owned(),
         }
     }
 
@@ -109,10 +121,18 @@ impl KubernetesSandboxDriver {
         Self {
             api,
             policies,
+            secrets: Arc::new(crate::tests::FakeSecrets::default()),
             runtimes,
             audit,
             profile,
+            manager_namespace: crate::config::DEFAULT_MANAGER_NAMESPACE.to_owned(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_secrets(mut self, secrets: Arc<dyn SecretApi>) -> Self {
+        self.secrets = secrets;
+        self
     }
 
     /// Proves, before a service accepts any request, that the profile's
@@ -127,7 +147,8 @@ impl KubernetesSandboxDriver {
     /// be audited or isolation is weakened or unreadable.
     pub async fn preflight(&self) -> Result<(), DriverError> {
         self.verify_runtime(PREFLIGHT_RESOURCE).await?;
-        self.ensure_isolation().await
+        self.ensure_isolation().await?;
+        self.ensure_guest_ingress().await
     }
 
     /// Proves the profile's `RuntimeClass` is backed by its handler and
@@ -167,6 +188,115 @@ impl KubernetesSandboxDriver {
         } else {
             Err(DriverError::internal())
         }
+    }
+
+    /// Ensures the one policy that admits the service's pods to the guest
+    /// port exists and admits nothing more. Like the isolation policy, an
+    /// existing one is verified, never repaired.
+    async fn ensure_guest_ingress(&self) -> Result<(), DriverError> {
+        match self
+            .policies
+            .create(render_guest_ingress_policy(&self.manager_namespace))
+            .await
+        {
+            Ok(_created) => Ok(()),
+            Err(ApiError::AlreadyExists) => self.verify_guest_ingress().await,
+            Err(error) => Err(map_isolation_error(error)),
+        }
+    }
+
+    async fn verify_guest_ingress(&self) -> Result<(), DriverError> {
+        let policy = self
+            .policies
+            .get(GUEST_INGRESS_POLICY_NAME)
+            .await
+            .map_err(map_isolation_error)?;
+        if is_guest_ingress(&policy, &self.manager_namespace) {
+            Ok(())
+        } else {
+            Err(DriverError::internal())
+        }
+    }
+
+    /// Writes `bundle` as the guest credentials of `lease_id`'s sandbox, or
+    /// replaces them to rotate. Call it before the sandbox is created: the
+    /// sandbox's pod does not start until its bundle exists.
+    ///
+    /// # Errors
+    ///
+    /// Returns invalid-request for an empty or oversized bundle or an
+    /// invalid lease, and a sanitized internal error when the write fails.
+    pub async fn deliver_guest_bundle(
+        &self,
+        authorization: &AuthorizationContext,
+        lease_id: &str,
+        sandbox_id: &str,
+        bundle: &[u8],
+        cancellation: &CancellationToken,
+    ) -> Result<(), DriverError> {
+        check_cancelled(cancellation)?;
+        if bundle.is_empty() || bundle.len() > MAX_GUEST_BUNDLE_BYTES {
+            return Err(DriverError::invalid_request());
+        }
+        let target = leased_target(authorization, lease_id, sandbox_id)?;
+        let labels = bundle_labels(&owner_labels(&target), lease_id);
+        self.secrets
+            .put(render_bundle_secret(&labels, lease_id, bundle))
+            .await
+            .map_err(map_api_error)
+    }
+
+    /// The guest helper's address in `lease_id`'s ready sandbox.
+    ///
+    /// # Errors
+    ///
+    /// Returns not-found for a sandbox of another owner or lease, and a
+    /// sanitized internal error for one that is not ready, not hardened,
+    /// reports no address, or whose isolation or guest ingress policy is
+    /// missing or weakened.
+    pub async fn guest_address(
+        &self,
+        authorization: &AuthorizationContext,
+        lease_id: &str,
+        sandbox_id: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<SocketAddr, DriverError> {
+        check_cancelled(cancellation)?;
+        let target = leased_target(authorization, lease_id, sandbox_id)?;
+        let resource = self
+            .api
+            .get(&reconciliation_name(&target))
+            .await
+            .map_err(map_api_error)?;
+        if !owns_reconciliation(&resource, &target)
+            || resource["metadata"]["labels"][LEASE_LABEL].as_str() != Some(&label_value(lease_id))
+        {
+            return Err(DriverError::not_found());
+        }
+        if !is_hardened(&resource, self.profile) || map_state(&resource) != SandboxState::Ready {
+            return Err(DriverError::internal());
+        }
+        self.verify_isolation().await?;
+        self.verify_guest_ingress().await?;
+        guest_address(&resource).ok_or_else(DriverError::internal)
+    }
+
+    /// Deletes `target`'s guest bundle. Run it once the sandbox is reaped; a
+    /// bundle already gone is not an error.
+    ///
+    /// # Errors
+    ///
+    /// Returns a sanitized internal error when the delete fails.
+    pub async fn withdraw_guest_bundle(
+        &self,
+        target: &ReconcileTarget,
+        cancellation: &CancellationToken,
+    ) -> Result<(), DriverError> {
+        check_cancelled(cancellation)?;
+        self.secrets
+            .remove(&bundle_secret_for_lease(target.lease_id()))
+            .await
+            .map_err(map_api_error)
     }
 
     async fn create_inner(
@@ -239,6 +369,7 @@ impl KubernetesSandboxDriver {
             render_leased_sandbox(authorization, spec, lease_id, workspace, self.profile)?;
         self.verify_runtime(&reconciliation_name(&target)).await?;
         self.ensure_isolation().await?;
+        self.ensure_guest_ingress().await?;
         check_cancelled(cancellation)?;
         let result = self.api.create(manifest).await;
         check_cancelled(cancellation)?;
@@ -454,6 +585,21 @@ impl SandboxDriver for KubernetesSandboxDriver {
                 .await
         })
     }
+}
+
+fn leased_target(
+    authorization: &AuthorizationContext,
+    lease_id: &str,
+    sandbox_id: &str,
+) -> Result<ReconcileTarget, DriverError> {
+    ReconcileTarget::new(
+        tahiti_protocol::ProtocolVersion::current(),
+        authorization.tenant(),
+        authorization.workspace(),
+        authorization.run(),
+        lease_id,
+        sandbox_id,
+    )
 }
 
 fn check_cancelled(cancellation: &CancellationToken) -> Result<(), DriverError> {

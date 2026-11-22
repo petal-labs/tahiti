@@ -2,7 +2,10 @@ use std::{future::Future, pin::Pin};
 
 use kube::{
     Api, Client,
-    api::{ApiResource, DeleteParams, DynamicObject, GroupVersionKind, PostParams, Preconditions},
+    api::{
+        ApiResource, DeleteParams, DynamicObject, GroupVersionKind, Patch, PatchParams, PostParams,
+        Preconditions,
+    },
 };
 use serde_json::Value;
 
@@ -20,6 +23,72 @@ pub(crate) trait ResourceApi: Send + Sync {
     fn create(&self, manifest: Value) -> ApiFuture<'_, Value>;
     fn get<'a>(&'a self, name: &'a str) -> ApiFuture<'a, Value>;
     fn delete<'a>(&'a self, name: &'a str, uid: &'a str) -> ApiFuture<'a, ()>;
+}
+
+/// Writes and removes the per-lease guest bundle Secrets (ADR-058). There is
+/// no read: the service can put a bundle but never fetch one back.
+pub(crate) trait SecretApi: Send + Sync {
+    /// Creates the Secret, or replaces the data of the one with its name.
+    fn put(&self, manifest: Value) -> ApiFuture<'_, ()>;
+    /// Deletes the named Secret; one already gone is not an error.
+    fn remove<'a>(&'a self, name: &'a str) -> ApiFuture<'a, ()>;
+}
+
+pub(crate) struct KubeSecrets {
+    api: Api<DynamicObject>,
+}
+
+impl KubeSecrets {
+    pub(crate) fn new(client: Client, namespace: &str) -> Self {
+        let gvk = GroupVersionKind::gvk("", "v1", "Secret");
+        let resource = ApiResource::from_gvk_with_plural(&gvk, "secrets");
+        Self {
+            api: Api::namespaced_with(client, namespace, &resource),
+        }
+    }
+}
+
+impl SecretApi for KubeSecrets {
+    fn put(&self, manifest: Value) -> ApiFuture<'_, ()> {
+        Box::pin(async move {
+            let name = manifest["metadata"]["name"]
+                .as_str()
+                .ok_or(ApiError::Failed)?
+                .to_owned();
+            let object = serde_json::from_value::<DynamicObject>(manifest.clone())
+                .map_err(|_error| ApiError::Failed)?;
+            match self.api.create(&PostParams::default(), &object).await {
+                Ok(_created) => return Ok(()),
+                Err(error) => match map_kube_error(error) {
+                    ApiError::AlreadyExists => {}
+                    other => return Err(other),
+                },
+            }
+            // A merge patch replaces exactly the bundle key, and needs only
+            // `patch`: the service never reads a Secret.
+            let patch = serde_json::json!({
+                "metadata": {"labels": manifest["metadata"]["labels"]},
+                "data": manifest["data"],
+            });
+            self.api
+                .patch(&name, &PatchParams::default(), &Patch::Merge(&patch))
+                .await
+                .map(|_patched| ())
+                .map_err(map_kube_error)
+        })
+    }
+
+    fn remove<'a>(&'a self, name: &'a str) -> ApiFuture<'a, ()> {
+        Box::pin(async move {
+            match self.api.delete(name, &DeleteParams::default()).await {
+                Ok(_response) => Ok(()),
+                Err(error) => match map_kube_error(error) {
+                    ApiError::NotFound => Ok(()),
+                    other => Err(other),
+                },
+            }
+        })
+    }
 }
 
 /// Reads cluster-scoped `node.k8s.io/v1` `RuntimeClasses`.

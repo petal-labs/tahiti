@@ -134,16 +134,23 @@ On a development cluster, add `--gvisor-development` to register the
 ## Attest and isolate sandbox nodes
 
 Each sandbox node loads the pinned nftables deny-all ruleset, and verifies it
-on a timer (ADR-018). Find the node's pod range, then load the baseline on
-that node:
+on a timer (ADR-018). Find the node's pod range, and the pod range of every
+system node the service can run on, then load the baseline on that node:
 
 ```sh
 kubectl get node <sandbox-node> -o jsonpath='{.spec.podCIDR}'
+kubectl get node <system-node> -o jsonpath='{.spec.podCIDR}'
 ```
 
 ```sh
-sudo ./deploy/node/install-sandbox-deny.sh --pod-cidr <pod-cidr> --pod-interface 'veth*' --pod-interface cni0
+sudo ./deploy/node/install-sandbox-deny.sh --pod-cidr <pod-cidr> --pod-interface 'veth*' --pod-interface cni0 \
+  --manager <system-node-pod-cidr>
 ```
+
+`--manager` admits TCP from the service's nodes to the guest helper port,
+7443, of each sandbox pod, and nothing else (ADR-058). Pass exactly the system
+nodes' pod ranges, never a range that holds another sandbox node. Without it
+the service cannot reach any guest, and exec and file operations refuse.
 
 Only after it reports `Baseline loaded and verified`, mark the node as
 attested. The production driver schedules sandboxes only on attested nodes.
@@ -168,6 +175,9 @@ only:
 - read, create, and update workspace claims, create and delete their
   checksum jobs, and list pods, in `tahiti-sandboxes` (ADR-056, ADR-057). It
   can never delete a claim;
+- create, replace, and delete each lease's guest bundle Secret, and create
+  or verify the guest ingress policy, in `tahiti-sandboxes` (ADR-058). It can
+  never read a Secret;
 - read the `kata-qemu` RuntimeClass, and read storage classes and
   persistent volumes.
 

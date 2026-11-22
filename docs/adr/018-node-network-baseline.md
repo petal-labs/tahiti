@@ -93,5 +93,5 @@ such as firewalld or ufw. After an external flush or edit, the gap lasts until
 the next re-verification, at most about 10 seconds, and a failed repair is
 reported by the check unit. Kubelet probes and any node-initiated connection
 into sandbox pods are also blocked; sandbox pods define no probes. The
-manager-to-guest ingress needed by #79 will be one explicit exception, matched
-on the manager's source address and the guest port.
+manager-to-guest ingress is one explicit exception, `--manager`, matched on
+the manager's source range and the guest port (ADR-058).

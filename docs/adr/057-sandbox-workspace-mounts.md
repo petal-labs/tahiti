@@ -203,10 +203,10 @@ After recovery:
   Sandboxes, so Jobs add no new power. An admission policy admitting only
   the hardened sandbox template and the exact reader Job, with Pod Security
   on the namespace, is a follow-up.
-- **The guest still sees nothing (B3).** No guest helper runs in a Kata
-  sandbox yet (#79). The claim reaches the sandbox pod, and through Kata its
-  VM, but the guest helper's view of `/workspace` is validated only once B3
-  lands.
+- **The guest's view is validated with B3.** The guest helper now runs in
+  each leased sandbox (ADR-058). The claim reaches the sandbox pod, and
+  through Kata its VM, but the helper's view of `/workspace` in Kata is
+  validated by #79's live conformance.
 - **AKS ships a `runc` RuntimeClass.** Its addon manager reconciles it, so
   the production install check's "no `runc` class" rule cannot hold on AKS.
   The driver always pins `kata-qemu`. Refusing a `runc` sandbox at admission

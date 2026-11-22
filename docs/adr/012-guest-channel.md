@@ -60,8 +60,9 @@ connections fail during the TLS handshake or the guest's binding check, before
 any request is parsed. A compromised guest can only present its own short-lived
 serverAuth identity.
 
-Bundle delivery into the sandbox pod (for example a per-lease Secret mounted
-read-only) is a follow-up change to the Kubernetes driver. The helper re-reads
-its bundle file every 30 seconds to pick up rotations. Network-level blocking
+ADR-058 delivers the bundle into the sandbox pod as a per-lease Secret mounted
+read-only, and also accepts the kubelet's root-owned, group-readable file for
+the helper's own group. The helper re-reads its bundle file every 30 seconds
+to pick up rotations. Network-level blocking
 of metadata endpoints is a separate egress-control deliverable. This channel
 only guarantees that the helper itself holds and needs no such access.

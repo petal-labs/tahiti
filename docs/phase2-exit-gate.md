@@ -77,16 +77,18 @@ sandbox at all. The driver needs `create` and `get` on `networkpolicies`.
 NetworkPolicy is additive, and only the cluster's CNI enforces it. The
 namespace must therefore be dedicated to Tahiti, with no other policy that
 selects its pods. Proving enforcement against UDP, DNS, IPv6, metadata, and
-direct-IP bypasses is #20. The manager-to-guest ingress rule arrives with guest
-delivery in #79.
+direct-IP bypasses is #20. A second policy, `tahiti-guest-ingress`, admits only
+the service's pods to the guest port, and is verified exactly (ADR-058).
 
 The pod contract also keeps credentials out of the sandbox: no service-account
-token, no service links, no host namespaces, and no secret or host-path volumes.
+token, no service links, no host namespaces, no host-path volumes, and no
+secret but the lease's own guest bundle (ADR-058).
 
 ## Outstanding live evidence
 
-The helper has not yet been delivered into a sandbox pod: there is no guest
-image and no bundle delivery yet. #79 adds both, plus an opt-in live suite that
+ADR-058 delivers the helper into each leased sandbox: the guest image
+(`deploy/images/guest/Containerfile`), a per-lease bundle Secret, and the
+manager-to-guest ingress. #79's remaining part is an opt-in live suite that
 runs the exec and file conformance tests and in-guest egress probes on Kata
 and records a redacted report under `runtime/evidence/`. Until then, the
 evidence for "exec and file conformance suites pass in the accepted runtime"

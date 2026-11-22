@@ -99,6 +99,5 @@ The guest egress key lives in the bundle, which commands in the guest can
 read. It authenticates only that sandbox's own lease, and the baseline lets
 it reach only the proxy, so a stolen copy grants nothing beyond what the
 guest already has. The guest-side forwarder that lets ordinary tools use the
-proxy, and the manager-side registration loop, ship with guest delivery
-(#79). Egress decisions are recorded per request. Per-workspace byte
+proxy, and the manager-side registration loop, are #177. Egress decisions are recorded per request. Per-workspace byte
 accounting and caps are #24.

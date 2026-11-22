@@ -89,16 +89,16 @@ audits, how the data plane reaches a guest, and when it reconciles.
 
 ### The data plane reaches only a delivered guest
 
-- When a sandbox is ready, the service issues a lease-bound guest bundle
-  (ADR-012) and hands it to the runtime's `GuestDelivery`, which returns the
-  guest helper's address. Exec and file operations use only that endpoint,
-  over the guest channel's mutual TLS.
-- Renewal delivers fresh credentials to a ready sandbox. This also restores
-  the endpoint after a restart, because the guest authority lives only in
-  memory.
-- On Kubernetes, no guest helper runs in the sandbox yet (B3, #79). The
-  service uses `NoGuestHelper`: every delivery fails, and exec and file
-  operations refuse with `internal`. They never reach anything else.
+- Before a sandbox is created, the service issues a lease-bound guest
+  bundle (ADR-012) and hands it to the runtime's `GuestDelivery`. Once the
+  sandbox is ready, the runtime reports the guest helper's address. Exec and
+  file operations use only that address, over the guest channel's mutual
+  TLS.
+- Renewal delivers fresh credentials. This also restores the credentials
+  after a restart, because the guest authority lives only in memory.
+- On Kubernetes, the driver is the `GuestDelivery`: each lease's bundle is
+  one Secret its sandbox mounts, and its guest is reached at the pod address
+  (ADR-058).
 - Exec is unary (ADR-009): the service accepts the command, runs it in the
   background, and keeps no output. A running command stops when its lease
   ends or the service shuts down. At most 64 run at once, and a further exec
@@ -131,10 +131,10 @@ audits, how the data plane reaches a guest, and when it reconciles.
   and dependency-failure cases are tested against it.
 - Lease state is still owned by one process (R1, #146). Two replicas would
   each accept leases.
-- On Kubernetes, the data plane stays refused until #79 delivers the guest
-  helper.
-- The egress proxy is not wired into the service: its guest forwarder
-  depends on the same delivery (B3).
+- On Kubernetes, the data plane reaches each sandbox's guest helper
+  (ADR-058). Its live conformance in Kata is #79.
+- The egress proxy is not wired into the service. Its guest forwarder and
+  deployment are #177 (B3).
 - The deployment is one `Recreate` replica on a system node under the
   restricted Pod Security Standard. Its account may only create, read, and
   delete Sandboxes, read or create the isolation policy, and read the
