@@ -32,8 +32,9 @@ When `createSandbox` provisions a new lease, the service:
 
 The rules:
 - **Concurrency.** If another lease holds the volume, the create fails as
-  `lease_conflict`. No Sandbox resource is created, and the new lease is
-  marked failed.
+  `lease_conflict`. No Sandbox resource is created, and the claim the
+  create made is released, so the next reconciliation frees the sandbox ID
+  for a retry with a new key.
 - **Uncertainty.** If identity, the key, audit, the volume API, or the
   claim's integrity is uncertain, the create fails as `internal`, with
   nothing created.
@@ -151,6 +152,20 @@ claim.
 - **Mutation testing:** each check was removed in turn, and all 13 mutants
   fail the tests.
 
+A live run on AKS (`runtime/evidence/azure-2026-11-21-workspace-mounts.json`)
+installed the service with `install-service.sh`, Kata through its pinned
+chart, and the network baseline on two amd64 sandbox nodes. Through the Rust
+client (`crates/tahiti-client/tests/live_workspace.rs`):
+- a Kata sandbox (guest kernel `6.18.56` on host `6.8.0-1073-azure`) found
+  the probe tree on its encrypted workspace disk;
+- a second sandbox in the workspace was refused as `lease_conflict`;
+- after release and reconciliation, a replacement on the other node found
+  the same tree with the same digest. An earlier sandbox of the previous
+  service image had written it, so the workspace also survived a rollout.
+
+The live run found that a refused create kept its lease, holding the
+sandbox ID until the lease expired. The claim is now released.
+
 `FAULT-STORAGE-003` (`crates/tahiti-recovery/src/workspace_mount.rs`) runs
 the real service, over the real Kubernetes driver and the real
 `AzureDiskVolumeBackend`, while the claim API fails, refuses writes, or
@@ -192,6 +207,7 @@ After recovery:
   sandbox yet (#79). The claim reaches the sandbox pod, and through Kata its
   VM, but the guest helper's view of `/workspace` is validated only once B3
   lands.
-- **Live validation on AKS with Kata is part 2 of #169.** It covers a disk
-  written in one Kata sandbox and restored identically into another on a
-  different node.
+- **AKS ships a `runc` RuntimeClass.** Its addon manager reconciles it, so
+  the production install check's "no `runc` class" rule cannot hold on AKS.
+  The driver always pins `kata-qemu`. Refusing a `runc` sandbox at admission
+  is #174.

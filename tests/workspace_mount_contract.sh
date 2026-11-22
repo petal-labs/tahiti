@@ -61,5 +61,15 @@ for adr in 028-encrypted-workspace-volumes 047-control-plane-service 056-azure-d
   assert_contains "docs/adr/${adr}.md" 'ADR-057'
 done
 assert_contains .github/workflows/ci.yml './tests/workspace_mount_contract.sh'
+assert_contains crates/tahiti/src/service.rs '.release_claim(authorization, key, &spec.sandbox_id);'
+
+# A live run on AKS with Kata passed and was torn down.
+readonly EVIDENCE=runtime/evidence/azure-2026-11-21-workspace-mounts.json
+assert_contains "${EVIDENCE}" '"passed": true'
+assert_contains "${EVIDENCE}" '"digests_identical_across_sandboxes": true'
+assert_contains "${EVIDENCE}" '"resource_group_deleted": true'
+assert_contains "${ADR}" "${EVIDENCE}"
+assert_contains crates/tahiti-client/tests/live_workspace.rs 'fn a_workspace_survives_replacement_on_another_kata_node'
+assert_contains deploy/images/workspace-probe/Containerfile 'busybox@sha256:'
 
 printf 'workspace mount contract passed\n'

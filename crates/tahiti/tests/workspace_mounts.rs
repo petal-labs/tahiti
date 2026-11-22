@@ -92,6 +92,23 @@ async fn a_second_sandbox_in_one_workspace_is_a_lease_conflict() {
         volumes.holder(&volume).as_deref(),
         Some(first.lease_id.as_str())
     );
+
+    // The refusal kept nothing: once the workspace is free, the refused
+    // sandbox ID is claimed again with a new key.
+    client
+        .release_sandbox(&key("first"), "sbx-1")
+        .await
+        .expect("release");
+    service.service.reconcile().await.expect("reconcile");
+    let retried = client
+        .create_sandbox(&key("retry"), &spec("sbx-2", &[]))
+        .await
+        .expect("the refused sandbox ID is free again");
+    assert_eq!(retried.state, SandboxState::Ready);
+    assert_eq!(
+        volumes.holder(&volume).as_deref(),
+        Some(retried.lease_id.as_str())
+    );
 }
 
 #[tokio::test]
