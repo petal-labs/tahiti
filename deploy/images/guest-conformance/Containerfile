@@ -1,0 +1,17 @@
+# The guest image with the egress probe added, for the live guest
+# conformance suite (#79, crates/tahiti-client/tests/live_guest.rs). It is
+# the base guest image (deploy/images/guest) plus
+# /usr/local/bin/tahiti-egress-probe, which the suite runs inside the guest
+# to prove every egress path is denied. Build from the repository root:
+#   docker build -f deploy/images/guest-conformance/Containerfile -t <registry>/tahiti-guest-conformance .
+FROM docker.io/library/rust:1.100.0-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea AS build
+WORKDIR /src
+COPY . .
+RUN cargo build --locked --release -p tahiti-guest-channel --bin tahiti-guest \
+  && cargo build --locked --release -p tahiti-egress-probe
+
+FROM docker.io/library/debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc
+COPY --from=build /src/target/release/tahiti-guest /usr/local/bin/tahiti-guest
+COPY --from=build /src/target/release/tahiti-egress-probe /usr/local/bin/tahiti-egress-probe
+USER 65532:65532
+ENTRYPOINT ["/usr/local/bin/tahiti-guest"]
