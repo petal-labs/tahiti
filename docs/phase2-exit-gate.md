@@ -2,8 +2,8 @@
 
 Phase 2 is complete only when the deterministic gate below passes. It runs the
 guest helper in-process on Linux over real mutual TLS, so it is reproducible
-without a cluster. Live conformance in the accepted Kata runtime is tracked in
-#79 (see [Outstanding live evidence](#outstanding-live-evidence)).
+without a cluster. The helper also passes the same conformance live in the
+accepted Kata runtime (see [Live evidence](#live-evidence)).
 
 ## Reproduction
 
@@ -84,13 +84,16 @@ The pod contract also keeps credentials out of the sandbox: no service-account
 token, no service links, no host namespaces, no host-path volumes, and no
 secret but the lease's own guest bundle (ADR-058).
 
-## Outstanding live evidence
+## Live evidence
 
 ADR-058 delivers the helper into each leased sandbox: the guest image
 (`deploy/images/guest/Containerfile`), a per-lease bundle Secret, and the
-manager-to-guest ingress. #79's remaining part is an opt-in live suite that
-runs the exec and file conformance tests and in-guest egress probes on Kata
-and records a redacted report under `runtime/evidence/`. Until then, the
-evidence for "exec and file conformance suites pass in the accepted runtime"
-is the deterministic Linux suite above, together with the Kata provisioning
-evidence of `docs/runtime-feasibility.md`.
+manager-to-guest ingress. The opt-in `crates/tahiti-client/tests/live_guest.rs`
+runs the conformance above through a deployed service against a sandbox of
+`deploy/images/guest-conformance`: exec identity, shell injection,
+cancellation of a detached tree, a fork storm, files, path escapes,
+in-guest egress probes, credentials, ingress, and bundle rotation and
+withdrawal. It passed on AKS with Kata
+(`runtime/evidence/azure-2026-11-22-guest-conformance.json`), with every
+in-guest egress attempt denied. Egress through a guest forwarder and the
+deployed proxy is #177.

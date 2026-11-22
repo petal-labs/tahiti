@@ -19,8 +19,9 @@ control-plane service is
 - the conformance and security suites.
 
 The service creates and reaps sandboxes and serves their leases. Exec and
-file operations refuse on Kubernetes until the guest helper is delivered into
-Kata sandboxes (blocker B3 in [`release-blockers.md`](release-blockers.md)).
+file operations reach the guest helper in each leased Kata sandbox, so every
+sandbox image must provide it (ADR-058). Guest egress through the proxy is
+not yet wired (blocker B3 in [`release-blockers.md`](release-blockers.md)).
 The brokers and the egress proxy are not yet part of the service; a
 deployment wires them as described in [`configuration.md`](configuration.md).
 
@@ -321,11 +322,22 @@ exercises all nine operations, a second tenant, a lease conflict, and an
 unbound identity. The variables they need are listed in
 `crates/tahiti-client/tests/live_service.rs`: the service URL and CA, three
 workload identities (two tenants and one unbound principal), a digest-pinned
-sandbox image, and a unique run suffix.
+sandbox image that provides the guest helper, and a unique run suffix. Build
+that image from `deploy/images/guest-conformance/Containerfile`.
 
 ```sh
 cargo test -p tahiti-client --test live_service -- --ignored
 (cd protocol/go && go test ./client -run TestEveryOperationAgainstTheDeployedService -v)
+```
+
+Then run the guest conformance suite in a sandbox of the same image. It also
+needs a kubeconfig for the cluster, which it uses only to read the sandbox's
+pod and bundle Secret and to start a short-lived outsider pod on the node
+named by `TAHITI_LIVE_OUTSIDER_NODE`, one of the service's nodes. The
+variables are listed in `crates/tahiti-client/tests/live_guest.rs`.
+
+```sh
+cargo test -p tahiti-client --test live_guest -- --ignored --nocapture
 ```
 
 Each check fails closed:
@@ -338,8 +350,8 @@ Each check fails closed:
    runs the runtime conformance matrix and the threat probes.
 3. **Red-team and recovery suites.** Attack the boundaries across tenants,
    and inject faults into them.
-4. **Protocol clients.** Prove the deployed service end to end, with the
-   data plane refused until B3 closes.
+4. **Protocol clients.** Prove the deployed service end to end, the guest
+   helper's data plane in Kata included.
 
 The installation is ready only when all of these checks pass.
 

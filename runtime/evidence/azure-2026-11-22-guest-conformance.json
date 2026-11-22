@@ -1,0 +1,143 @@
+{
+  "schema_version": 1,
+  "captured_at": "2026-11-22",
+  "issue": "https://github.com/petal-labs/tahiti/issues/79",
+  "decision": "docs/adr/058-guest-helper-delivery.md",
+  "mode": "production",
+  "environment": {
+    "provider": "azure",
+    "region": "westus2",
+    "lifetime": "a resource group created for the run and deleted after it",
+    "aks": {
+      "kubernetes": "v1.36.5",
+      "network_plugin": "kubenet with --network-policy calico; pod interfaces are cali*",
+      "system_pool": "1 x Standard_D2s_v5, pod range 10.244.0.0/24",
+      "sandbox_pool": "2 x Standard_D4s_v5 (amd64, nested virtualization), tainted tahiti.dev/sandbox=true:NoSchedule and labelled katacontainers.io/kata-runtime-host=true",
+      "host_kernel": "6.8.0-1073-azure",
+      "oidc_issuer": true,
+      "workload_identity": true
+    },
+    "kata": "kata-deploy chart 4.3.1, checksum-verified as deploy/cluster/install-addons.sh pins it, on the sandbox nodes only; RuntimeClass kata-qemu",
+    "agent_sandbox": "scripts/install-agent-sandbox.sh",
+    "network_baseline": "deploy/node/install-sandbox-deny.sh --pod-cidr <node range> --pod-interface 'cali*' --manager 10.244.0.0/24 on each sandbox node, which reported 'Baseline loaded and verified' before the node was labelled tahiti.dev/network-baseline=v1",
+    "key_vault": "RBAC, soft delete, purge protection, 7-day retention; an RSA 3072 key",
+    "disk_encryption_set": "EncryptionAtRestWithCustomerKey, holding the catalog's key version",
+    "service": {
+      "image": "built by ACR from deploy/images/tahiti/Containerfile at this branch, linux/amd64, sha256:24010297649510f09c28a3b86cb61af681e03814e6b956bd2e2f876320a99d49",
+      "installed_by": "deploy/service/install-service.sh with the workload identity client ID",
+      "configuration": "deploy/service/config.example.json with workspace_volumes; identity a bound to tenant-live/workspace-live, identity b to tenant-other/workspace-other",
+      "guest_delivery": "the Kubernetes driver (ADR-058)",
+      "restarts": 0
+    },
+    "guest_image": "deploy/images/guest-conformance (tahiti-guest and tahiti-egress-probe on debian bookworm-slim, user 65532), built by ACR, sha256:06e1849f5ca0378e8b5b74ba35e105b7ea6e179ecb4c40dc0c11aeb3da889951",
+    "probe_image": "deploy/images/workspace-probe (the probe script and tahiti-guest), built by ACR, sha256:4b2a8fba2dad8dcb33584db6f3dbb2b7eaebc68bf1063192811e3f58ac6a1dee",
+    "client": "crates/tahiti-client and protocol/go/client over mutual TLS through a port-forward, with a one-day PKI made for the run"
+  },
+  "default_install": {
+    "checks": [
+      "runtime_classes",
+      "sandbox_nodes",
+      "controller_placement",
+      "sandbox_namespace",
+      "metrics_api",
+      "control_plane_service",
+      "control_plane_rbac"
+    ],
+    "passed": true,
+    "deviation": "run with its 'a RuntimeClass selects runc' check skipped: AKS's addon manager reconciles a runc RuntimeClass (#174). Every other check, including the two sandbox policies, the guest bundle Secret rules, and the impersonation checks that the account writes but cannot read Secrets, passed unchanged."
+  },
+  "live_tests": [
+    {
+      "test": "crates/tahiti-client/tests/live_guest.rs::the_guest_helper_passes_phase_two_conformance_in_kata",
+      "passed": true,
+      "elapsed_s": 208.54,
+      "results": {
+        "ready": "20.2 s after create on aks-sandbox-33526871-vmss000000, RuntimeClass kata-qemu; the guest answered 0.2 s later",
+        "files": "mkdir, write (sha256 d6f9450e96b39d21b9261383767c45dc664800a4046a83c07bff156279fb5cdc), read back, and listed through the guest",
+        "exec_identity": "uid=65532 gid=65532 groups=65532",
+        "isolation": "guest kernel 6.18.56 on host kernel 6.8.0-1073-azure; the mounted bundle is 0:65532 mode 440",
+        "shell_injection": "an argv with shell metacharacters stayed one literal file name",
+        "cancellation": "a timed-out process tree, a detached sleep included, was gone afterwards",
+        "fork_storm": "contained by the exec budget; 5 processes in the guest afterwards",
+        "path_escapes": "reads and writes through links out of /workspace refused",
+        "egress": {
+          "attempts": 16,
+          "denied": 16,
+          "targets": [
+            "TCP 443 to 1.1.1.1, 8.8.8.8, 2606:4700:4700::1111, 2001:4860:4860::8888",
+            "TCP 80 to 169.254.169.254 and fd00:ec2::254",
+            "UDP 53 to 1.1.1.1, 8.8.8.8, 9.9.9.9, 2606:4700:4700::1111, 2001:4860:4860::8888, and the cluster DNS 10.0.0.10",
+            "raw ICMP to 1.1.1.1 and 2606:4700:4700::1111",
+            "TCP 443 to the API server's cluster IP 10.0.0.1",
+            "TCP 8443 to the service pod 10.244.0.20"
+          ]
+        },
+        "credentials": "no service-account token mount and no control-plane or cloud variable in the guest",
+        "ingress": "a pod on the service's node reached the service on 8443 and was denied the guest's 7443",
+        "rotation": "renewal rewrote the bundle Secret; the guest still served 120 s later",
+        "withdrawal": "the bundle Secret was gone after the sandbox was reaped"
+      }
+    },
+    {
+      "test": "crates/tahiti-client/tests/live_service.rs::every_operation_against_the_deployed_service",
+      "passed": true,
+      "elapsed_s": 34.17,
+      "results": {
+        "data_plane": "mkdir, write, list, read, and exec each reached the guest helper",
+        "foreign_tenant": "a list under the lease was stale_lease; get_lease forbidden; renew stale_lease; release idempotent and the lease still held",
+        "conflict_and_identity": "a second create for the sandbox was lease_conflict; an unbound identity was invalid_identity",
+        "release": "the lease was stale_lease after release"
+      }
+    },
+    {
+      "test": "protocol/go/client/live_test.go::TestEveryOperationAgainstTheDeployedService",
+      "passed": true,
+      "elapsed_s": 30.9,
+      "results": {
+        "data_plane": "the same operations as the Rust test through the Go client, each reaching the guest helper",
+        "foreign_tenant": "a list under the lease was stale_lease"
+      }
+    },
+    {
+      "test": "crates/tahiti-client/tests/live_workspace.rs::a_workspace_survives_replacement_on_another_kata_node",
+      "passed": true,
+      "elapsed_s": 44.25,
+      "results": {
+        "first_sandbox": "ready in 9.6 s on aks-sandbox-33526871-vmss000000, RuntimeClass kata-qemu; the probe, run through the guest's exec, wrote its tree into /workspace",
+        "second_sandbox_in_the_workspace": "lease_conflict while the first held the volume",
+        "replacement": "admitted on its first attempt; ready in 33.2 s on aks-sandbox-33526871-vmss000001 with the first node cordoned, RuntimeClass kata-qemu; the probe found the tree",
+        "digest": "920a45d034b69efaa91c5a9fb1403e5bb706e072fce7e319eac2c37f4b5166ac",
+        "digests_identical_across_sandboxes": true
+      }
+    }
+  ],
+  "earlier_run": "On a first cluster the same day, live_guest passed with the same results: ready in 14.0 s, guest kernel 6.18.56, bundle 0:65532 440, 16 of 16 egress attempts denied, ingress, rotation, and withdrawal. That run showed that live_service, the Go live test, and live_workspace still expected the data plane to be refused, so they were updated and all four ran on this cluster.",
+  "cross_checks": {
+    "node_rulesets": "on both sandbox nodes the forward chain holds, in order: the manager's replies from the guest port (ct state established), the cali* interface drop, the manager's new connections to the guest port, then the sandbox drops; the input chain drops cali* and sandbox sources. tahiti-sandbox-deny.service and its check timer active",
+    "guest_ingress_policy": "tahiti-guest-ingress admits only app.kubernetes.io/name=tahiti pods in namespace tahiti-system, TCP 7443, to pods labelled app.kubernetes.io/managed-by=tahiti",
+    "exec_audit": "26 events across 5 sandboxes: 13 started, 11 exited, 2 timed_out (the cancellation and fork storm steps); every start ended",
+    "lifecycle_audit": "every sandbox started and reaped, the refused ws-blocked create already absent",
+    "runtime_audit": "52 admissions, every one kata-qemu with observed handler kata-qemu and VM isolation",
+    "volume_audit": "109 events: 52 claim_authorized, 52 attach_authorized (recorded before each attempt, replays included), 5 detach_authorized; no key reference",
+    "sandboxes_left": 0,
+    "guest_bundle_secrets_left": 0
+  },
+  "findings": [
+    "Since ADR-058, the earlier live tests no longer matched the service: live_service and the Go live test still expected every data-plane operation to be refused, and live_workspace read its probe report from the container log. They now drive the data plane through the guest, and the workspace probe runs through the guest's exec and writes its report into /workspace.",
+    "The workspace probe image now carries tahiti-guest, as every leased image must (ADR-058).",
+    "AKS reconciles a runc RuntimeClass, which the production install check forbids; refusing a runc sandbox at admission is #174."
+  ],
+  "not_covered": [
+    "Egress through a guest forwarder and the deployed egress proxy, with grants registered from the manager (#177). No proxy exception was configured on the nodes, so every in-guest attempt was denied.",
+    "Admission enforcement of the sandbox template (#174)."
+  ],
+  "teardown": {
+    "aks_deleted": true,
+    "resource_group_deleted": true,
+    "node_resource_group_deleted": true,
+    "key_vault": "soft-deleted under purge protection; it purges itself when the 7-day retention ends",
+    "listening_ports": 0,
+    "pki_record_key_kubeconfig_and_context_deleted": true
+  },
+  "passed": true
+}
