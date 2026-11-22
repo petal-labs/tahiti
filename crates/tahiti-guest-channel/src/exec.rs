@@ -73,6 +73,9 @@ pub struct ExecConfig {
     root: Arc<OwnedFd>,
     shim: PathBuf,
     limits: ExecLimits,
+    /// The interception authority's file, named to commands while the
+    /// guest's bundle grants egress (ADR-059).
+    egress_trust: Option<PathBuf>,
 }
 
 impl ExecConfig {
@@ -100,7 +103,17 @@ impl ExecConfig {
             root: Arc::new(root),
             shim,
             limits: ExecLimits::default(),
+            egress_trust: None,
         })
+    }
+
+    /// While the bundle grants egress, commands get `HTTPS_PROXY` naming the
+    /// loopback forwarder and every common trust-store variable naming
+    /// `trust`, the interception authority's certificate file.
+    #[must_use]
+    pub fn with_egress_trust(mut self, trust: &Path) -> Self {
+        self.egress_trust = Some(trust.to_owned());
+        self
     }
 
     pub(crate) fn shared_root(&self) -> Arc<OwnedFd> {
@@ -173,12 +186,13 @@ pub(crate) async fn run<R, W>(
     request: &ExecRequest,
     version: ProtocolVersion,
     deadline: Duration,
+    egress: bool,
 ) -> Option<()>
 where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let Some(mut child) = spawn(config, request) else {
+    let Some(mut child) = spawn(config, request, egress) else {
         write_frame(&mut writer, &ExecFrame::rejected(version)).await?;
         return writer.shutdown().await.ok();
     };
@@ -190,7 +204,7 @@ where
     writer.shutdown().await.ok()
 }
 
-fn spawn(config: Option<&ExecConfig>, request: &ExecRequest) -> Option<Child> {
+fn spawn(config: Option<&ExecConfig>, request: &ExecRequest, egress: bool) -> Option<Child> {
     let config = config?;
     validate_exec_request(request).ok()?;
     if !has_exec_scope(request) || !is_executable(&request.argv[0]) {
@@ -199,17 +213,41 @@ fn spawn(config: Option<&ExecConfig>, request: &ExecRequest) -> Option<Child> {
     let cwd = resolve_cwd(&config.workspace, request.cwd.as_deref())?;
     // No `kill_on_drop`: dropping the session closes the shim's stdin, which
     // makes the shim kill the whole tree. A SIGKILLed shim could not.
-    Command::new(&config.shim)
+    let mut command = Command::new(&config.shim);
+    command
         .args(shim_args(config.limits, &request.argv))
         .current_dir(cwd)
         .env_clear()
         .env("PATH", CHILD_PATH)
-        .env("HOME", &config.workspace)
+        .env("HOME", &config.workspace);
+    if egress && let Some(trust) = &config.egress_trust {
+        command.envs(egress_environment(trust));
+    }
+    command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .ok()
+}
+
+/// What a command needs to use the guest's egress forwarder: the proxy
+/// variables most tools read, in both cases, and the trust-store variables
+/// of OpenSSL, curl, Python requests, and Node.
+fn egress_environment(trust: &Path) -> [(&'static str, std::ffi::OsString); 6] {
+    let proxy = std::ffi::OsString::from(format!(
+        "http://127.0.0.1:{}",
+        crate::forwarder::FORWARDER_PORT
+    ));
+    let trust = trust.as_os_str().to_owned();
+    [
+        ("HTTPS_PROXY", proxy.clone()),
+        ("https_proxy", proxy),
+        ("SSL_CERT_FILE", trust.clone()),
+        ("CURL_CA_BUNDLE", trust.clone()),
+        ("REQUESTS_CA_BUNDLE", trust.clone()),
+        ("NODE_EXTRA_CA_CERTS", trust),
+    ]
 }
 
 async fn stream_child<W: AsyncWrite + Unpin>(

@@ -1,4 +1,4 @@
-use std::fmt;
+use std::{fmt, net::SocketAddr, sync::Arc};
 
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, GeneralSubtree, IsCa,
@@ -109,6 +109,48 @@ impl<C: Clock> GuestCredentialIssuer<C> {
         target: &LeaseTarget,
         options: IssueOptions,
     ) -> Result<IssuedCredentials, GuestChannelError> {
+        let egress = options.egress.then_some(Egress {
+            proxy: None,
+            previous: None,
+        });
+        self.issue_inner(manager, authorization, target, egress)
+    }
+
+    /// Issues credentials with egress through the proxy at `proxy`, which
+    /// the bundle names for the guest's forwarder (ADR-059).
+    ///
+    /// A lease keeps one interception authority across its renewals: pass
+    /// the grant this lease was last issued as `previous`, and the new grant
+    /// and bundle keep its authority, so a guest still holding the earlier
+    /// bundle trusts the new grant's leaves. The authority lives until the
+    /// issuing authority expires, and only this lease's grants hold its key.
+    ///
+    /// # Errors
+    ///
+    /// `Forbidden` when `previous` is another lease's grant, and the errors
+    /// of [`GuestCredentialIssuer::issue`].
+    pub fn issue_egress<S: StateStore, M: Clock>(
+        &self,
+        manager: &LeaseManager<S, M>,
+        authorization: &AuthorizationContext,
+        target: &LeaseTarget,
+        proxy: SocketAddr,
+        previous: Option<&EgressGrant>,
+    ) -> Result<IssuedCredentials, GuestChannelError> {
+        let egress = Egress {
+            proxy: Some(proxy),
+            previous,
+        };
+        self.issue_inner(manager, authorization, target, Some(egress))
+    }
+
+    fn issue_inner<S: StateStore, M: Clock>(
+        &self,
+        manager: &LeaseManager<S, M>,
+        authorization: &AuthorizationContext,
+        target: &LeaseTarget,
+        egress: Option<Egress<'_>>,
+    ) -> Result<IssuedCredentials, GuestChannelError> {
         let now = self
             .clock
             .now_unix_ms()
@@ -158,30 +200,40 @@ impl<C: Clock> GuestCredentialIssuer<C> {
             guest_key.serialize_pem(),
             self.authority_certificate_pem.clone(),
         );
-        let egress = if options.egress {
-            let name = binding.egress_name();
-            let (certificate, key) = self.leaf(
-                &name,
-                ExtendedKeyUsagePurpose::ClientAuth,
-                now_seconds,
-                not_after_seconds,
-            )?;
-            let interception =
-                crate::egress::InterceptionAuthority::generate(now_seconds, not_after_seconds)?;
-            guest.set_egress(
-                certificate.pem(),
-                key.serialize_pem(),
-                interception.certificate_pem.clone(),
-            );
-            Some(EgressGrant {
-                name,
-                authorization: authorization.clone(),
-                target: target.clone(),
-                not_after_unix_seconds: not_after_seconds,
-                interception: std::sync::Arc::new(interception),
-            })
-        } else {
-            None
+        let egress = match egress {
+            Some(egress) => {
+                let name = binding.egress_name();
+                let interception = match egress.previous {
+                    // The name is derived from the owner and the lease, so
+                    // only this lease's own grant carries it.
+                    Some(previous) if previous.name == name => Arc::clone(&previous.interception),
+                    Some(_) => return Err(GuestChannelError::forbidden()),
+                    None => Arc::new(crate::egress::InterceptionAuthority::generate(
+                        now_seconds,
+                        self.authority_not_after_unix_seconds,
+                    )?),
+                };
+                let (certificate, key) = self.leaf(
+                    &name,
+                    ExtendedKeyUsagePurpose::ClientAuth,
+                    now_seconds,
+                    not_after_seconds,
+                )?;
+                guest.set_egress(
+                    certificate.pem(),
+                    key.serialize_pem(),
+                    interception.certificate_pem.clone(),
+                    egress.proxy,
+                );
+                Some(EgressGrant {
+                    name,
+                    authorization: authorization.clone(),
+                    target: target.clone(),
+                    not_after_unix_seconds: not_after_seconds,
+                    interception,
+                })
+            }
+            None => None,
         };
         Ok(IssuedCredentials {
             guest,
@@ -264,6 +316,14 @@ impl<C> fmt::Debug for GuestCredentialIssuer<C> {
 fn timestamp(unix_seconds: u64) -> Result<OffsetDateTime, GuestChannelError> {
     let seconds = i64::try_from(unix_seconds).map_err(|_error| GuestChannelError::internal())?;
     OffsetDateTime::from_unix_timestamp(seconds).map_err(|_error| GuestChannelError::internal())
+}
+
+/// What an issuance with egress adds: the proxy the bundle names, and the
+/// lease's earlier grant, whose interception authority it keeps.
+#[derive(Clone, Copy)]
+struct Egress<'a> {
+    proxy: Option<SocketAddr>,
+    previous: Option<&'a EgressGrant>,
 }
 
 /// Matched credentials produced by one issuance.

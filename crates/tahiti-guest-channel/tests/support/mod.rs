@@ -23,6 +23,8 @@ pub const SHIM: &str = env!("CARGO_BIN_EXE_tahiti-guest");
 
 pub struct Fixture {
     pub manager: LeaseManager<MemoryStateStore, SystemClock>,
+    pub issuer: GuestCredentialIssuer<SystemClock>,
+    pub server: GuestServer,
     pub client: GuestChannelClient<SystemClock>,
     pub owner: AuthorizationContext,
     pub target: LeaseTarget,
@@ -54,6 +56,25 @@ impl Fixture {
     }
 
     pub async fn start_in(limits: Option<ExecLimits>, workspace: Workspace) -> Self {
+        Self::build(limits, workspace, None).await
+    }
+
+    /// A guest granted egress through `proxy`, whose helper names `trust` as
+    /// its interception authority's file.
+    pub async fn with_egress(proxy: SocketAddr, trust: &Path) -> Self {
+        Self::build(
+            Some(ExecLimits::default()),
+            Workspace::new(),
+            Some((proxy, trust.to_owned())),
+        )
+        .await
+    }
+
+    async fn build(
+        limits: Option<ExecLimits>,
+        workspace: Workspace,
+        egress: Option<(SocketAddr, PathBuf)>,
+    ) -> Self {
         let manager = LeaseManager::open(MemoryStateStore::new(), SystemClock).expect("manager");
         let issuer = GuestCredentialIssuer::new(SystemClock).expect("issuer");
         let owner = IdentityBinding::new(
@@ -72,16 +93,20 @@ impl Fixture {
             )
             .expect("acquire");
         let target = LeaseTarget::new("lease-1", SANDBOX).expect("target");
-        let (bundle, credential) = issuer
-            .issue(&manager, &owner, &target)
-            .expect("issue")
-            .into_parts();
+        let credentials = match &egress {
+            Some((proxy, _trust)) => issuer.issue_egress(&manager, &owner, &target, *proxy, None),
+            None => issuer.issue(&manager, &owner, &target),
+        };
+        let (bundle, credential) = credentials.expect("issue").into_parts();
         let server = match limits {
             Some(limits) => {
-                let config = ExecConfig::new(&workspace.path, Path::new(SHIM))
+                let mut config = ExecConfig::new(&workspace.path, Path::new(SHIM))
                     .expect("exec config")
                     .with_limits(limits)
                     .expect("exec limits");
+                if let Some((_proxy, trust)) = &egress {
+                    config = config.with_egress_trust(trust);
+                }
                 GuestServer::with_exec(&bundle, config, SystemClock)
             }
             None => GuestServer::new(&bundle, SystemClock),
@@ -89,9 +114,12 @@ impl Fixture {
         .expect("guest server");
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let address = listener.local_addr().expect("address");
-        tokio::spawn(async move { server.serve(listener).await });
+        let serving = server.clone();
+        tokio::spawn(async move { serving.serve(listener).await });
         Self {
             manager,
+            issuer,
+            server,
             client: GuestChannelClient::new(SystemClock),
             owner,
             target,

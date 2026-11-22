@@ -1,4 +1,4 @@
-use std::{fmt, fs::File, io::Read, path::Path};
+use std::{fmt, fs::File, io::Read, net::SocketAddr, path::Path};
 
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject};
 use serde::{Deserialize, Serialize};
@@ -12,8 +12,10 @@ pub const MAX_BUNDLE_BYTES: usize = 16_384;
 /// Credential material delivered to exactly one guest.
 ///
 /// The closed schema can represent only the guest's own leaf certificate and
-/// key plus the public issuing CA certificate. It has no field for the CA key,
-/// workload tokens, manager credentials, or control-plane endpoints.
+/// key plus the public issuing CA certificate, and, when egress was granted,
+/// the guest's egress certificate and key, its interception authority's
+/// certificate, and the egress proxy's address. It has no field for a CA
+/// key, workload tokens, manager credentials, or control-plane endpoints.
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct GuestBundle {
@@ -30,6 +32,9 @@ pub struct GuestBundle {
     egress_private_key_pem: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     egress_interception_ca_pem: Option<String>,
+    /// Where the guest's forwarder reaches the egress proxy (ADR-059).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    egress_proxy: Option<String>,
 }
 
 pub(crate) struct ParsedBundle {
@@ -59,6 +64,7 @@ impl GuestBundle {
             egress_certificate_pem: None,
             egress_private_key_pem: None,
             egress_interception_ca_pem: None,
+            egress_proxy: None,
         }
     }
 
@@ -67,16 +73,31 @@ impl GuestBundle {
         certificate_pem: String,
         private_key_pem: String,
         interception_ca_pem: String,
+        proxy: Option<SocketAddr>,
     ) {
         self.egress_certificate_pem = Some(certificate_pem);
         self.egress_private_key_pem = Some(private_key_pem);
         self.egress_interception_ca_pem = Some(interception_ca_pem);
+        self.egress_proxy = proxy.map(|address| address.to_string());
     }
 
     /// The guest's egress proxy client identity, when egress was granted.
     #[must_use]
     pub fn egress_identity(&self) -> Option<EgressIdentity> {
         self.parse().ok()?.egress
+    }
+
+    /// The egress proxy's address, when egress was granted through one.
+    #[must_use]
+    pub fn egress_proxy(&self) -> Option<SocketAddr> {
+        self.egress_identity()?.proxy()
+    }
+
+    /// The PEM certificate of the guest's interception authority, which its
+    /// tools trust for destinations reached through the proxy (ADR-021).
+    #[must_use]
+    pub fn egress_interception_authority_pem(&self) -> Option<&str> {
+        self.egress_interception_ca_pem.as_deref()
     }
 
     /// Decodes and validates a bundle from bounded JSON.
@@ -168,12 +189,21 @@ impl GuestBundle {
                 .map_err(|_error| GuestChannelError::invalid_bundle())?,
         )
         .map_err(|_error| GuestChannelError::invalid_bundle())?;
+        let proxy = self
+            .egress_proxy
+            .as_deref()
+            .map(|address| {
+                address
+                    .parse::<SocketAddr>()
+                    .map_err(|_error| GuestChannelError::invalid_bundle())
+            })
+            .transpose()?;
         let egress = match (
             &self.egress_certificate_pem,
             &self.egress_private_key_pem,
             &self.egress_interception_ca_pem,
         ) {
-            (None, None, None) => None,
+            (None, None, None) if proxy.is_none() => None,
             (Some(certificate_pem), Some(private_key_pem), Some(interception_pem)) => {
                 let name = binding.egress_name();
                 let certificate = single_certificate(certificate_pem)?;
@@ -189,6 +219,7 @@ impl GuestBundle {
                         .map_err(|_error| GuestChannelError::invalid_bundle())?,
                     authority: ca_certificate.clone(),
                     interception_authority: single_certificate(interception_pem)?,
+                    proxy,
                 })
             }
             _ => return Err(GuestChannelError::invalid_bundle()),

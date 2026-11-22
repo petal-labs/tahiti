@@ -5,7 +5,7 @@
 //! guest helper as the manager nor be mistaken for a channel certificate. It
 //! exists only when the manager grants [`EGRESS_SCOPE`] at issue time.
 
-use std::{fmt, sync::Arc};
+use std::{fmt, net::SocketAddr, sync::Arc};
 
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
@@ -48,9 +48,11 @@ pub struct EgressGrant {
     pub(crate) interception: Arc<InterceptionAuthority>,
 }
 
-/// A per-grant certificate authority the proxy uses to terminate the guest's
-/// TLS to an allowlisted destination (ADR-021). Its key exists only in the
-/// manager and proxy; the guest trusts only its certificate.
+/// A per-lease certificate authority the proxy uses to terminate the guest's
+/// TLS to an allowlisted destination (ADR-021). Every grant of one lease
+/// shares it, so rotating a bundle never changes what the guest trusts
+/// (ADR-059). Its key exists only in the manager and proxy; the guest trusts
+/// only its certificate.
 pub(crate) struct InterceptionAuthority {
     issuer: Issuer<'static, KeyPair>,
     pub(crate) certificate_pem: String,
@@ -172,6 +174,7 @@ pub struct EgressIdentity {
     pub(crate) private_key: PrivateKeyDer<'static>,
     pub(crate) authority: CertificateDer<'static>,
     pub(crate) interception_authority: CertificateDer<'static>,
+    pub(crate) proxy: Option<SocketAddr>,
 }
 
 impl EgressIdentity {
@@ -200,6 +203,13 @@ impl EgressIdentity {
     #[must_use]
     pub const fn interception_authority(&self) -> &CertificateDer<'static> {
         &self.interception_authority
+    }
+
+    /// Where the guest's forwarder reaches the proxy, when the manager named
+    /// one (ADR-059).
+    #[must_use]
+    pub const fn proxy(&self) -> Option<SocketAddr> {
+        self.proxy
     }
 }
 
