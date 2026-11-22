@@ -7,8 +7,9 @@ package client
 //   - TAHITI_LIVE_{A,B,UNBOUND}_{CERT,KEY};
 //   - TAHITI_LIVE_IMAGE, TAHITI_LIVE_RUN.
 //
-// No guest helper runs in a Kubernetes sandbox yet (B3, #79), so every
-// data-plane operation must refuse with internal.
+// TAHITI_LIVE_IMAGE must provide the guest helper (ADR-058). Every
+// data-plane operation reaches it, and none works under the lease for
+// another tenant.
 
 import (
 	"context"
@@ -81,7 +82,7 @@ func TestEveryOperationAgainstTheDeployedService(t *testing.T) {
 		Version:   ProtocolVersion{Major: ProtocolMajor, Minor: ProtocolMinor},
 		SandboxId: sandbox,
 		Image:     liveEnv(t, "TAHITI_LIVE_IMAGE"),
-		Scopes:    []string{"fs.read", "fs.write"},
+		Scopes:    []string{"process.exec", "fs.read", "fs.write"},
 	}
 
 	// createSandbox: a replay returns the same lease until the Kata sandbox
@@ -119,30 +120,59 @@ func TestEveryOperationAgainstTheDeployedService(t *testing.T) {
 		t.Fatal("renewal shortened the lease")
 	}
 
-	// The data plane refuses: no guest helper is delivered on Kubernetes.
+	// The data plane reaches the guest helper (ADR-058), in a directory of
+	// this run's own; the guest may need a moment to answer once ready.
 	content := []byte("live")
 	digest := sha256.Sum256(content)
-	path, directory := "a", "d"
-	_, readErr := owner.ReadFile(ctx, lease, FileReadRequest{
-		Version: spec.Version, SandboxId: sandbox, Path: path, MaxBytes: 16, Scopes: []string{"fs.read"},
-	})
-	_, listErr := owner.ListFiles(ctx, lease, FileListRequest{
-		Version: spec.Version, SandboxId: sandbox, Scopes: []string{"fs.read"},
-	})
-	_, writeErr := owner.WriteFile(ctx, lease, FileWriteRequest{
+	directory := "go-" + run
+	path := directory + "/a"
+	parents := true
+	var mkdirErr error
+	for attempt := 0; attempt < 60; attempt++ {
+		_, mkdirErr = owner.CreateDirectory(ctx, lease, DirectoryCreateRequest{
+			Version: spec.Version, SandboxId: sandbox, Path: directory, Parents: &parents, Scopes: []string{"fs.write"},
+		})
+		var failure *Error
+		if mkdirErr == nil || !errors.As(mkdirErr, &failure) || failure.Status != http.StatusInternalServerError {
+			break
+		}
+		time.Sleep(2 * time.Second)
+	}
+	if mkdirErr != nil {
+		t.Fatalf("mkdir: %v", mkdirErr)
+	}
+	written, err := owner.WriteFile(ctx, lease, FileWriteRequest{
 		Version: spec.Version, SandboxId: sandbox, Path: path, Size: uint64(len(content)),
 		Sha256: hex.EncodeToString(digest[:]), Scopes: []string{"fs.write"},
 	}, content)
-	_, mkdirErr := owner.CreateDirectory(ctx, lease, DirectoryCreateRequest{
-		Version: spec.Version, SandboxId: sandbox, Path: directory, Scopes: []string{"fs.write"},
+	if err != nil || written.Sha256 != hex.EncodeToString(digest[:]) {
+		t.Fatalf("write: %v", err)
+	}
+	listing, err := owner.ListFiles(ctx, lease, FileListRequest{
+		Version: spec.Version, SandboxId: sandbox, Path: &directory, Scopes: []string{"fs.read"},
 	})
-	execErr := owner.Exec(ctx, lease, ExecRequest{
+	if err != nil || len(listing.Entries) != 1 || listing.Entries[0].Name != "a" {
+		t.Fatalf("list: %v %+v", err, listing)
+	}
+	read, err := owner.ReadFile(ctx, lease, FileReadRequest{
+		Version: spec.Version, SandboxId: sandbox, Path: path, MaxBytes: 16, Scopes: []string{"fs.read"},
+	})
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if string(read.Data) != string(content) {
+		t.Fatalf("read back %q", read.Data)
+	}
+	if err := owner.Exec(ctx, lease, ExecRequest{
 		Version: spec.Version, SandboxId: sandbox, Argv: []string{"/bin/true"}, TimeoutMs: 1000,
 		Scopes: []string{"process.exec"},
-	})
-	for _, err := range []error{execErr, readErr, listErr, writeErr, mkdirErr} {
-		refusal(t, err, http.StatusInternalServerError, api.ErrorCodeInternal)
+	}); err != nil {
+		t.Fatalf("exec: %v", err)
 	}
+	_, err = other.ListFiles(ctx, lease, FileListRequest{
+		Version: spec.Version, SandboxId: sandbox, Scopes: []string{"fs.read"},
+	})
+	refusal(t, err, http.StatusConflict, api.ErrorCodeStaleLease)
 
 	// Another tenant sees nothing and changes nothing.
 	_, err = other.GetLease(ctx, lease)

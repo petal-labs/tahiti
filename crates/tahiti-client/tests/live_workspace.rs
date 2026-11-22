@@ -11,18 +11,23 @@
 //! - `KUBECONFIG`: a kubeconfig for the cluster, which the test uses only to
 //!   observe sandbox pods and to cordon the first sandbox's node.
 //!
-//! The first sandbox writes the probe's tree into its workspace, or finds
-//! it there from an earlier run, since the volume outlives sandboxes. A second
-//! sandbox in the same workspace is refused while the first holds the
-//! volume. Once the first is released and reaped, a replacement, kept off
-//! the first node, must find exactly the same tree.
+//! Each sandbox runs the probe through its guest helper's exec (ADR-058),
+//! so the tree and its digest are what the guest itself sees in
+//! `/workspace`. The first sandbox writes the probe's tree into its
+//! workspace, or finds it there from an earlier run, since the volume
+//! outlives sandboxes. A second sandbox in the same workspace is refused
+//! while the first holds the volume. Once the first is released and reaped,
+//! a replacement, kept off the first node, must find exactly the same tree.
 
 use std::{process::Command, time::Duration};
 
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject as _};
 use serde_json::Value;
 use tahiti_client::{Client, ClientError, ClientErrorKind, ClientIdentity, IdempotencyKey};
-use tahiti_protocol::{ErrorCode, ProtocolVersion, SandboxClaim, SandboxSpec, SandboxState};
+use tahiti_protocol::{
+    ErrorCode, ExecRequest, FileReadRequest, MAX_READ_BYTES, ProtocolVersion, SandboxClaim,
+    SandboxSpec, SandboxState,
+};
 
 const NAMESPACE: &str = "tahiti-sandboxes";
 
@@ -51,7 +56,7 @@ fn spec(sandbox: &str) -> SandboxSpec {
         version: ProtocolVersion::current(),
         sandbox_id: sandbox.to_owned(),
         image: env("TAHITI_LIVE_PROBE_IMAGE"),
-        scopes: Vec::new(),
+        scopes: vec!["process.exec".to_owned(), "fs.read".to_owned()],
     }
 }
 
@@ -99,37 +104,78 @@ async fn ready(client: &Client, key: &IdempotencyKey, sandbox: &str) -> SandboxC
     claim
 }
 
-/// The sandbox pod's node, runtime class, and probe report, once it prints.
-async fn observed(sandbox: &str) -> (String, String, String) {
+/// The sandbox pod's node and runtime class, and the probe's report, which
+/// the probe writes into the workspace when the guest runs it.
+async fn observed(client: &Client, claim: &SandboxClaim) -> (String, String, String) {
+    let pods: Value = serde_json::from_str(&kubectl(&[
+        "-n",
+        NAMESPACE,
+        "get",
+        "pods",
+        "-l",
+        &format!("tahiti.dev/sandbox={}", claim.sandbox_id),
+        "-o",
+        "json",
+    ]))
+    .expect("pod list");
+    let pod = &pods["items"][0];
+    let report = format!(".tahiti-probe-report-{}", claim.lease_id);
+    let probe = ExecRequest {
+        version: ProtocolVersion::current(),
+        sandbox_id: claim.sandbox_id.clone(),
+        argv: vec![
+            "/bin/bash".to_owned(),
+            "/usr/local/bin/tahiti-workspace-probe".to_owned(),
+            report.clone(),
+        ],
+        cwd: None,
+        timeout_ms: 120_000,
+        scopes: vec!["process.exec".to_owned()],
+    };
+    // The guest may take a moment to answer once the sandbox is ready.
+    let mut started = false;
+    for _attempt in 0..60 {
+        match client.exec(&claim.lease_id, &probe).await {
+            Ok(()) => {
+                started = true;
+                break;
+            }
+            Err(error) if refused(&error) == (500, ErrorCode::Internal) => {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            Err(error) => panic!("probe exec: {error:?}"),
+        }
+    }
+    assert!(started, "{} never ran the probe", claim.sandbox_id);
+    let read = FileReadRequest {
+        version: ProtocolVersion::current(),
+        sandbox_id: claim.sandbox_id.clone(),
+        path: report,
+        offset: 0,
+        max_bytes: MAX_READ_BYTES,
+        scopes: vec!["fs.read".to_owned()],
+    };
     for _attempt in 0..120 {
-        let pods: Value = serde_json::from_str(&kubectl(&[
-            "-n",
-            NAMESPACE,
-            "get",
-            "pods",
-            "-l",
-            &format!("tahiti.dev/sandbox={sandbox}"),
-            "-o",
-            "json",
-        ]))
-        .expect("pod list");
-        if let Some(pod) = pods["items"].as_array().and_then(|items| items.first()) {
-            let name = pod["metadata"]["name"].as_str().expect("pod name");
-            let logs = kubectl(&["-n", NAMESPACE, "logs", name]);
-            if let Some(report) = logs.lines().find(|line| line.starts_with("tahiti-probe ")) {
+        match client.read_file(&claim.lease_id, &read).await {
+            Ok(result) => {
+                let text = String::from_utf8(result.decoded_data().expect("decoded"))
+                    .expect("utf-8 report");
                 return (
                     pod["spec"]["nodeName"].as_str().expect("node").to_owned(),
                     pod["spec"]["runtimeClassName"]
                         .as_str()
                         .unwrap_or_default()
                         .to_owned(),
-                    report.to_owned(),
+                    text.trim().to_owned(),
                 );
             }
+            Err(error) if refused(&error) == (400, ErrorCode::InvalidRequest) => {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            Err(error) => panic!("probe report: {error:?}"),
         }
-        tokio::time::sleep(Duration::from_secs(2)).await;
     }
-    panic!("{sandbox} never reported");
+    panic!("{} never reported", claim.sandbox_id);
 }
 
 fn field<'a>(report: &'a str, name: &str) -> &'a str {
@@ -154,7 +200,7 @@ async fn a_workspace_survives_replacement_on_another_kata_node() {
 
     let started = std::time::Instant::now();
     let claim = ready(&owner, &first_key, &first).await;
-    let (node, runtime, report) = observed(&first).await;
+    let (node, runtime, report) = observed(&owner, &claim).await;
     println!(
         "first sandbox ready in {:?} on {node} ({runtime}): {report}",
         started.elapsed()
@@ -209,7 +255,7 @@ async fn a_workspace_survives_replacement_on_another_kata_node() {
     assert_ne!(replacement.lease_id, claim.lease_id);
     let ready_replacement = ready(&owner, &second_key, &second).await;
     assert_eq!(ready_replacement.lease_id, replacement.lease_id);
-    let (moved_to, runtime, report) = observed(&second).await;
+    let (moved_to, runtime, report) = observed(&owner, &ready_replacement).await;
     println!(
         "replacement ready in {:?} on {moved_to} ({runtime}): {report}",
         started.elapsed()

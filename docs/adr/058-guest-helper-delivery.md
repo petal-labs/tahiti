@@ -118,12 +118,40 @@ namespace only guest bundle Secrets and pods mounting no other Secret. It
 proves by impersonation that the account can write Secrets but cannot read
 them.
 
+## Evidence
+
+A live run on AKS with Kata
+(`runtime/evidence/azure-2026-11-22-guest-conformance.json`) installed the
+service with `install-service.sh`, Kata through its pinned chart, and the
+node baseline with `--pod-interface 'cali*' --manager` the system node's pod
+range. The install verifier passed with only its `runc` check skipped
+(#174). In a sandbox of `deploy/images/guest-conformance`,
+`crates/tahiti-client/tests/live_guest.rs` proved through the deployed
+service:
+- the guest answered 0.2 s after its sandbox was ready, under its own
+  kernel (`6.18.56` on host `6.8.0-1073-azure`), as uid 65532, with the
+  bundle mounted `0:65532` mode 440;
+- files were created, written, read back, and listed; shell metacharacters
+  stayed literal; a timed-out tree, a detached process included, was
+  killed; a fork storm stayed within the exec budget; links out of
+  `/workspace` were refused;
+- all 16 in-guest egress attempts were denied: public IPv4 and IPv6, cloud
+  metadata, DNS, ICMP, the API server, and the service pod;
+- the guest had no token mount and no control-plane or cloud variable;
+- a pod on the service's node reached the service but not the guest port;
+- a renewal rewrote the bundle and the guest still served 120 s later, and
+  the bundle was gone once the sandbox was reaped.
+
+`live_service.rs`, the Go client's live test, and `live_workspace.rs` passed
+on the same cluster with every data-plane operation reaching the guest. The
+workspace probe ran through the guest's exec, and a replacement sandbox on
+the other node found the same tree in `/workspace`.
+
 ## Consequences
 
 - With the Kubernetes driver as its guest delivery, the deployed service's
-  exec and file operations reach a real helper. Live conformance in Kata
-  (exec, cancellation, files, path escapes, in-guest egress probes) is the
-  second part of #79.
+  exec and file operations reach a real helper, proven live in Kata (see
+  Evidence).
 - A workload image must contain the helper. Images built for Tahiti start
   `FROM` the guest image. Arbitrary public images do not run as leased
   sandboxes.

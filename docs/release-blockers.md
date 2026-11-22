@@ -12,7 +12,7 @@ the same change.
 
 | ID | Blocker | Impact | Tracking | Owner | Status |
 | --- | --- | --- | --- | --- | --- |
-| B3 | Guest helper not proven live in Kata | The helper, its per-lease bundle, and the manager-to-guest ingress are delivered into each leased sandbox (ADR-058). Phase 2 exec and file conformance in Kata, and live egress through a guest forwarder and the deployed proxy, are not yet proven. | [#79](https://github.com/petal-labs/tahiti/issues/79), [#177](https://github.com/petal-labs/tahiti/issues/177) | Project maintainer | Open |
+| B3 | Guest egress not proven live in Kata | The guest helper passes Phase 2 exec and file conformance in Kata (ADR-058, #79), and every in-guest egress attempt is denied. Egress through a guest forwarder and the deployed proxy, with grants registered from the manager, is not yet built or proven. | [#177](https://github.com/petal-labs/tahiti/issues/177) | Project maintainer | Open |
 | B4 | Release artifacts not admissible or published | Release images carry no signed attestations for admission, and the Go client module is unpublished. | [#144](https://github.com/petal-labs/tahiti/issues/144) | Project maintainer | Open |
 | B5 | Fail-closed states have no operator command | Exhausted cleanup, volume deletion and key destruction, and abandoned-volume recovery need a manual, reviewed state edit. | [#145](https://github.com/petal-labs/tahiti/issues/145) | Project maintainer | Open |
 | B6 | Atomic write follow-ups | Temporary files orphaned by a helper crash, and the other ADR-016 limitations. | [#77](https://github.com/petal-labs/tahiti/issues/77) | Project maintainer | Open |
@@ -39,6 +39,11 @@ These items closed with published evidence:
   `runtime/evidence/azure-2026-11-21-workspace-mounts.json`). Admission
   enforcement of the sandbox templates (#174) is defense in depth, not a
   blocker.
+- The guest helper in Kata, B3's first part: #79. Each leased sandbox runs
+  the helper from a per-lease bundle (ADR-058), and on AKS with Kata it passed
+  exec, cancellation, file, path-escape, credential, ingress, and bundle
+  rotation checks, with every in-guest egress attempt denied
+  (`runtime/evidence/azure-2026-11-22-guest-conformance.json`).
 
 The release documentation and fresh-cluster validation (#56) close with this
 register.

@@ -70,7 +70,8 @@ assert_contains "${EVIDENCE}" '"digests_identical_across_sandboxes": true'
 assert_contains "${EVIDENCE}" '"resource_group_deleted": true'
 assert_contains "${ADR}" "${EVIDENCE}"
 assert_contains crates/tahiti-client/tests/live_workspace.rs 'fn a_workspace_survives_replacement_on_another_kata_node'
-assert_contains deploy/images/workspace-probe/Containerfile 'busybox@sha256:'
+assert_contains deploy/images/workspace-probe/Containerfile 'debian:bookworm-slim@sha256:'
+assert_contains deploy/images/workspace-probe/Containerfile 'COPY --from=build /src/target/release/tahiti-guest /usr/local/bin/tahiti-guest'
 
 # The mount was the last production adapter gap, so B2 is closed.
 if grep -Fq '| B2 |' "${ROOT_DIR}/docs/release-blockers.md"; then
