@@ -21,7 +21,7 @@ mod resolver;
 pub use address::is_public;
 pub use audit::{
     EgressAuditError, EgressAuditEvent, EgressAuditSink, EgressDecision, EgressSubject,
-    MemoryEgressAuditSink, ProtocolDenial, RedirectDenial, RequestSummary,
+    FileEgressAuditSink, MemoryEgressAuditSink, ProtocolDenial, RedirectDenial, RequestSummary,
 };
 pub use client::{EgressClient, EgressTunnel};
 pub use destination::{Destination, DestinationHost, InvalidDestination};
