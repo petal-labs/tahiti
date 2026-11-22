@@ -355,48 +355,117 @@ impl SandboxBackend for TestBackend {
     }
 }
 
-/// Starts one real guest helper per lease, with its own workspace, and
-/// rotates its credentials on later deliveries. The current executable is
-/// the exec shim, so only a test binary that answers the shim flag can run
+/// Starts one real guest helper per lease, with its own workspace, when its
+/// bundle is delivered, and rotates its credentials on later deliveries, as
+/// a sandbox's guest reads its mounted bundle. The current executable is the
+/// exec shim, so only a test binary that answers the shim flag can run
 /// commands.
 #[derive(Default)]
 pub struct InProcessGuests {
     servers: Mutex<HashMap<String, (GuestServer, SocketAddr)>>,
     workspaces: Mutex<Vec<TempDir>>,
+    deliveries: Mutex<Vec<String>>,
+    withdrawals: Mutex<Vec<String>>,
+    fail_deliveries: AtomicBool,
+    fail_withdrawals: AtomicBool,
+}
+
+impl InProcessGuests {
+    /// The lease of every delivery, in order.
+    pub fn deliveries(&self) -> Vec<String> {
+        self.deliveries.lock().expect("deliveries").clone()
+    }
+
+    /// The lease of every successful withdrawal, in order.
+    pub fn withdrawals(&self) -> Vec<String> {
+        self.withdrawals.lock().expect("withdrawals").clone()
+    }
+
+    pub fn fail_deliveries(&self, fail: bool) {
+        self.fail_deliveries.store(fail, Ordering::SeqCst);
+    }
+
+    pub fn fail_withdrawals(&self, fail: bool) {
+        self.fail_withdrawals.store(fail, Ordering::SeqCst);
+    }
+
+    async fn start(&self, target: &LeaseTarget, bundle: &GuestBundle) -> Result<(), DeliveryError> {
+        if let Some((server, _address)) = self
+            .servers
+            .lock()
+            .map_err(|_error| DeliveryError)?
+            .get(target.lease_id())
+        {
+            return server.rotate(bundle).map_err(|_error| DeliveryError);
+        }
+        let workspace = TempDir::new("workspace");
+        let shim = std::env::current_exe().map_err(|_error| DeliveryError)?;
+        let config = ExecConfig::new(&workspace.path, &shim).map_err(|_error| DeliveryError)?;
+        let server =
+            GuestServer::with_exec(bundle, config, SystemClock).map_err(|_error| DeliveryError)?;
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|_error| DeliveryError)?;
+        let address = listener.local_addr().map_err(|_error| DeliveryError)?;
+        let serving = server.clone();
+        tokio::spawn(async move { serving.serve(listener).await });
+        self.servers
+            .lock()
+            .map_err(|_error| DeliveryError)?
+            .insert(target.lease_id().to_owned(), (server, address));
+        self.workspaces
+            .lock()
+            .map_err(|_error| DeliveryError)?
+            .push(workspace);
+        Ok(())
+    }
 }
 
 impl GuestDelivery for InProcessGuests {
-    fn deliver<'a>(&'a self, target: &'a LeaseTarget, bundle: GuestBundle) -> DeliveryFuture<'a> {
+    fn deliver<'a>(
+        &'a self,
+        _authorization: &'a AuthorizationContext,
+        target: &'a LeaseTarget,
+        bundle: GuestBundle,
+    ) -> DeliveryFuture<'a> {
         Box::pin(async move {
-            if let Some((server, address)) = self
-                .servers
+            if self.fail_deliveries.load(Ordering::SeqCst) {
+                return Err(DeliveryError);
+            }
+            self.start(target, &bundle).await?;
+            self.deliveries
                 .lock()
                 .map_err(|_error| DeliveryError)?
-                .get(target.lease_id())
-            {
-                server.rotate(&bundle).map_err(|_error| DeliveryError)?;
-                return Ok(*address);
-            }
-            let workspace = TempDir::new("workspace");
-            let shim = std::env::current_exe().map_err(|_error| DeliveryError)?;
-            let config = ExecConfig::new(&workspace.path, &shim).map_err(|_error| DeliveryError)?;
-            let server = GuestServer::with_exec(&bundle, config, SystemClock)
-                .map_err(|_error| DeliveryError)?;
-            let listener = TcpListener::bind("127.0.0.1:0")
-                .await
-                .map_err(|_error| DeliveryError)?;
-            let address = listener.local_addr().map_err(|_error| DeliveryError)?;
-            let serving = server.clone();
-            tokio::spawn(async move { serving.serve(listener).await });
+                .push(target.lease_id().to_owned());
+            Ok(())
+        })
+    }
+
+    fn locate<'a>(
+        &'a self,
+        _authorization: &'a AuthorizationContext,
+        target: &'a LeaseTarget,
+    ) -> DeliveryFuture<'a, SocketAddr> {
+        Box::pin(async move {
             self.servers
                 .lock()
                 .map_err(|_error| DeliveryError)?
-                .insert(target.lease_id().to_owned(), (server, address));
-            self.workspaces
+                .get(target.lease_id())
+                .map(|(_server, address)| *address)
+                .ok_or(DeliveryError)
+        })
+    }
+
+    fn withdraw<'a>(&'a self, target: &'a ReconcileTarget) -> DeliveryFuture<'a> {
+        Box::pin(async move {
+            if self.fail_withdrawals.load(Ordering::SeqCst) {
+                return Err(DeliveryError);
+            }
+            self.withdrawals
                 .lock()
                 .map_err(|_error| DeliveryError)?
-                .push(workspace);
-            Ok(address)
+                .push(target.lease_id().to_owned());
+            Ok(())
         })
     }
 }
@@ -434,6 +503,8 @@ pub struct TestService {
     pub pki: Pki,
     pub service: Arc<Service<MemoryStateStore, SystemClock>>,
     pub backend: Arc<TestBackend>,
+    /// The in-process guests, unused under [`Guests::None`].
+    pub guests: Arc<InProcessGuests>,
     pub control_audit: Arc<MemoryControlAuditSink>,
     pub lifecycle_audit: Arc<MemoryLifecycleAuditSink>,
     pub exec_audit: Arc<MemoryExecAuditSink>,
@@ -468,8 +539,9 @@ impl TestService {
         let control_audit = Arc::new(MemoryControlAuditSink::new());
         let lifecycle_audit = Arc::new(MemoryLifecycleAuditSink::new());
         let exec_audit = Arc::new(MemoryExecAuditSink::new());
+        let in_process = Arc::new(InProcessGuests::default());
         let guests: Arc<dyn GuestDelivery> = match options.guests {
-            Guests::InProcess => Arc::new(InProcessGuests::default()),
+            Guests::InProcess => Arc::clone(&in_process) as _,
             Guests::None => Arc::new(NoGuestHelper),
         };
         let service = Arc::new(
@@ -510,6 +582,7 @@ impl TestService {
             pki,
             service,
             backend,
+            guests: in_process,
             control_audit,
             lifecycle_audit,
             exec_audit,

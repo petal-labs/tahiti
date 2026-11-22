@@ -4,8 +4,8 @@ use std::{ffi::OsString, io::Write as _, path::PathBuf, process::ExitCode, sync:
 
 use rustls_pki_types::{CertificateDer, pem::PemObject as _};
 use tahiti::{
-    FileRuntimeAuditSink, ManagedVolumes, NoGuestHelper, ServiceConfig, StartupError,
-    WorkspaceVolumePaths, WorkspaceVolumes, prepare,
+    FileRuntimeAuditSink, ManagedVolumes, ServiceConfig, StartupError, WorkspaceVolumePaths,
+    WorkspaceVolumes, prepare,
 };
 use tahiti_azure::{
     KEY_VAULT_SCOPE, KeyCatalog, KeyVaultClient, KeyVaultKeyProvider, WorkloadIdentity,
@@ -89,9 +89,10 @@ async fn run(path: PathBuf) -> Result<(), Failure> {
         None if driver.runtime_profile().is_production() => return Err(Failure::Volumes),
         None => None,
     };
-    // No guest helper runs in a Kubernetes sandbox yet (B3, #79), so exec
-    // and file operations refuse instead of reaching anything.
-    let prepared = prepare(config, Arc::new(driver), Arc::new(NoGuestHelper), volumes)
+    // Each leased sandbox runs its guest helper, which the driver delivers
+    // credentials to and finds (ADR-058).
+    let driver = Arc::new(driver);
+    let prepared = prepare(config, Arc::clone(&driver) as _, driver, volumes)
         .await
         .map_err(Failure::Startup)?;
     let listener = TcpListener::bind(prepared.listen)

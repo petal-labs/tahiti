@@ -38,7 +38,7 @@ use tokio::sync::{Semaphore, watch};
 use crate::{
     ServiceError, ServiceErrorKind,
     audit::{ControlAuditEvent, ControlAuditSink, ControlOperation},
-    guest::GuestDelivery,
+    guest::{DeliveryError, GuestDelivery},
     identity::IdentityPolicy,
     volumes::{VolumeMountError, WorkspaceVolumes},
 };
@@ -81,12 +81,20 @@ pub struct ServiceParts<S, C> {
     pub volumes: Option<Arc<dyn WorkspaceVolumes>>,
 }
 
+/// A lease's guest credentials, and the guest's address once its sandbox
+/// is ready.
 #[derive(Clone)]
 struct Endpoint {
     authorization: AuthorizationContext,
     target: LeaseTarget,
-    address: SocketAddr,
+    address: Option<SocketAddr>,
     credential: Arc<ManagerCredential>,
+}
+
+/// A guest whose address the service has found.
+struct Located {
+    endpoint: Endpoint,
+    address: SocketAddr,
 }
 
 pub struct Service<S, C> {
@@ -102,9 +110,9 @@ pub struct Service<S, C> {
     volumes: Option<Arc<dyn WorkspaceVolumes>>,
     issuer: GuestCredentialIssuer<C>,
     guest_client: GuestChannelClient<C>,
-    /// Delivered guest endpoints, by lease ID. The guest authority lives only
-    /// in this process, so a restart forgets them and the next renewal
-    /// delivers fresh credentials.
+    /// Delivered guest credentials and found guests, by lease ID. The guest
+    /// authority lives only in this process, so a restart forgets them and
+    /// the next create replay or renewal delivers fresh credentials.
     endpoints: Mutex<HashMap<String, Endpoint>>,
     execs: Arc<Semaphore>,
     shutdown: watch::Sender<bool>,
@@ -166,16 +174,17 @@ impl<S: StateStore + 'static, C: Clock + Clone + 'static> Service<S, C> {
         self.shutdown.send_replace(true);
     }
 
-    /// `createSandbox`: claims `spec.sandbox_id` under `key`, creates the
-    /// sandbox once, and delivers its guest credentials when it is ready. A
-    /// replay returns the same lease; a replay of a claim that has ended
-    /// reports `stopped` and creates nothing.
+    /// `createSandbox`: claims `spec.sandbox_id` under `key`, delivers its
+    /// guest credentials, creates the sandbox once, and finds its guest when
+    /// it is ready. A replay returns the same lease; a replay of a claim that
+    /// has ended reports `stopped` and creates nothing.
     ///
     /// # Errors
     ///
     /// `LeaseConflict` when another claim holds the sandbox or the key named
-    /// another request, and `Internal` when audit, state, or the runtime
-    /// fails. A runtime failure marks the sandbox `failed`.
+    /// another request, and `Internal` when audit, state, guest delivery, or
+    /// the runtime fails. A runtime failure marks the sandbox `failed`; a
+    /// failed delivery creates nothing and releases the claim.
     pub async fn create_sandbox(
         &self,
         authorization: &AuthorizationContext,
@@ -224,37 +233,40 @@ impl<S: StateStore + 'static, C: Clock + Clone + 'static> Service<S, C> {
         target: &LeaseTarget,
     ) -> Result<SandboxState, ServiceError> {
         let cancellation = CancellationToken::new();
-        let created = match &self.volumes {
-            Some(volumes) => {
-                // The workspace volume is attached to this lease before any
-                // sandbox exists, so a sandbox never starts on a volume
-                // another lease holds.
-                let mount = match volumes
-                    .attach(authorization, target.lease_id(), &cancellation)
-                    .await
-                {
-                    Ok(mount) => mount,
-                    Err(error) => {
-                        // Nothing was created, so nothing is kept: the claim
-                        // this key made is released, and the next
-                        // reconciliation frees the sandbox ID for a retry.
-                        let _released =
-                            self.manager
-                                .release_claim(authorization, key, &spec.sandbox_id);
-                        return Err(match error {
-                            VolumeMountError::Conflict => {
-                                ServiceError::new(ServiceErrorKind::LeaseConflict)
-                            }
-                            VolumeMountError::Unavailable => ServiceError::internal(),
-                        });
-                    }
-                };
+        // The workspace volume is attached to this lease before any sandbox
+        // exists, so a sandbox never starts on a volume another lease holds.
+        let mount = match &self.volumes {
+            Some(volumes) => match volumes
+                .attach(authorization, target.lease_id(), &cancellation)
+                .await
+            {
+                Ok(mount) => Some(mount),
+                Err(error) => {
+                    self.refuse(authorization, key, spec);
+                    return Err(match error {
+                        VolumeMountError::Conflict => {
+                            ServiceError::new(ServiceErrorKind::LeaseConflict)
+                        }
+                        VolumeMountError::Unavailable => ServiceError::internal(),
+                    });
+                }
+            },
+            None => None,
+        };
+        // The guest's bundle exists before its sandbox does: the sandbox's
+        // pod cannot start without it.
+        if self.prepare_guest(authorization, target).await.is_err() {
+            self.refuse(authorization, key, spec);
+            return Err(ServiceError::internal());
+        }
+        let created = match &mount {
+            Some(mount) => {
                 self.backend
                     .create_leased_with_workspace(
                         authorization,
                         spec,
                         target.lease_id(),
-                        &mount,
+                        mount,
                         &cancellation,
                     )
                     .await
@@ -290,9 +302,18 @@ impl<S: StateStore + 'static, C: Clock + Clone + 'static> Service<S, C> {
             return Err(lease_error(&error));
         }
         if status.state == SandboxState::Ready {
-            self.deliver(authorization, target).await;
+            self.locate_guest(authorization, target).await;
         }
         Ok(status.state)
+    }
+
+    /// Nothing was created, so nothing is kept: the claim this key made is
+    /// released, and the next reconciliation frees the sandbox ID for a
+    /// retry and releases anything the lease was given.
+    fn refuse(&self, authorization: &AuthorizationContext, key: &str, spec: &SandboxSpec) {
+        let _released = self
+            .manager
+            .release_claim(authorization, key, &spec.sandbox_id);
     }
 
     /// Reaps the sandbox an ended lease's create left behind, and releases
@@ -320,32 +341,68 @@ impl<S: StateStore + 'static, C: Clock + Clone + 'static> Service<S, C> {
         let backend = Backend {
             driver: self.backend.as_ref(),
             volumes: self.volumes.as_deref(),
+            guests: self.guests.as_ref(),
         };
         if let Ok(Some(observation)) = backend.observe(&reconcile, cancellation).await {
             let _reaped = backend.reap(&reconcile, &observation, cancellation).await;
         }
     }
 
-    /// Issues guest credentials for the lease and hands them to the runtime.
-    /// A failed delivery leaves the lease without a guest endpoint, so its
-    /// exec and file operations refuse.
-    async fn deliver(&self, authorization: &AuthorizationContext, target: &LeaseTarget) {
-        let Ok(issued) = self.issuer.issue(&self.manager, authorization, target) else {
-            return;
-        };
+    /// Delivers the lease's guest credentials unless this process already
+    /// did, as on a replay of a create that is still pending.
+    async fn prepare_guest(
+        &self,
+        authorization: &AuthorizationContext,
+        target: &LeaseTarget,
+    ) -> Result<(), DeliveryError> {
+        if self.endpoint_for(target.lease_id()).is_some() {
+            return Ok(());
+        }
+        self.deliver(authorization, target).await
+    }
+
+    /// Issues fresh guest credentials for the lease and hands them to the
+    /// runtime. On success the service uses them from then on; a guest
+    /// already found keeps its address, since the guest helper accepts the
+    /// rotated bundle for the same binding.
+    async fn deliver(
+        &self,
+        authorization: &AuthorizationContext,
+        target: &LeaseTarget,
+    ) -> Result<(), DeliveryError> {
+        let issued = self
+            .issuer
+            .issue(&self.manager, authorization, target)
+            .map_err(|_error| DeliveryError)?;
         let (bundle, credential) = issued.into_parts();
-        if let Ok(address) = self.guests.deliver(target, bundle).await
+        self.guests.deliver(authorization, target, bundle).await?;
+        let mut endpoints = self.endpoints.lock().map_err(|_error| DeliveryError)?;
+        let address = endpoints
+            .get(target.lease_id())
+            .and_then(|endpoint| endpoint.address);
+        endpoints.insert(
+            target.lease_id().to_owned(),
+            Endpoint {
+                authorization: authorization.clone(),
+                target: target.clone(),
+                address,
+                credential: Arc::new(credential),
+            },
+        );
+        Ok(())
+    }
+
+    /// Records where the ready sandbox's guest listens. Until it is found,
+    /// the lease's exec and file operations refuse.
+    async fn locate_guest(&self, authorization: &AuthorizationContext, target: &LeaseTarget) {
+        if self.endpoint_for(target.lease_id()).is_none() {
+            return;
+        }
+        if let Ok(address) = self.guests.locate(authorization, target).await
             && let Ok(mut endpoints) = self.endpoints.lock()
+            && let Some(endpoint) = endpoints.get_mut(target.lease_id())
         {
-            endpoints.insert(
-                target.lease_id().to_owned(),
-                Endpoint {
-                    authorization: authorization.clone(),
-                    target: target.clone(),
-                    address,
-                    credential: Arc::new(credential),
-                },
-            );
+            endpoint.address = Some(address);
         }
     }
 
@@ -408,7 +465,7 @@ impl<S: StateStore + 'static, C: Clock + Clone + 'static> Service<S, C> {
     }
 
     /// `renewLease`: extends the caller's active lease by the configured
-    /// duration and delivers fresh guest credentials to a ready sandbox.
+    /// duration and delivers fresh guest credentials to its sandbox.
     ///
     /// # Errors
     ///
@@ -432,13 +489,17 @@ impl<S: StateStore + 'static, C: Clock + Clone + 'static> Service<S, C> {
             .renew(authorization, &target, self.lease_duration_ms)
             .map_err(|error| lease_error(&error))?;
         // Rotate the guest's credentials, or deliver fresh ones after a
-        // restart forgot the endpoint.
-        let ready = self
+        // restart forgot them. A failed rotation keeps the current ones,
+        // which still work until their own expiry.
+        let state = self
             .manager
             .status(authorization, &target)
-            .is_ok_and(|status| status.state == SandboxState::Ready);
-        if ready {
-            self.deliver(authorization, &target).await;
+            .map(|status| status.state);
+        if matches!(state, Ok(SandboxState::Pending | SandboxState::Ready)) {
+            let _delivered = self.deliver(authorization, &target).await;
+        }
+        if state == Ok(SandboxState::Ready) {
+            self.locate_guest(authorization, &target).await;
         }
         Ok(lease)
     }
@@ -464,7 +525,7 @@ impl<S: StateStore + 'static, C: Clock + Clone + 'static> Service<S, C> {
             Some(&request.sandbox_id),
             Some(lease_id),
         )?;
-        let endpoint = self.endpoint(authorization, lease_id, &request.sandbox_id)?;
+        let located = self.endpoint(authorization, lease_id, &request.sandbox_id)?;
         if !request.scopes.iter().any(|scope| scope == EXEC_SCOPE) {
             return Err(ServiceError::new(ServiceErrorKind::Forbidden));
         }
@@ -477,10 +538,10 @@ impl<S: StateStore + 'static, C: Clock + Clone + 'static> Service<S, C> {
             let _permit = permit;
             let session = ExecSession {
                 manager: &service.manager,
-                authorization: &endpoint.authorization,
-                target: &endpoint.target,
-                credential: &endpoint.credential,
-                address: endpoint.address,
+                authorization: &located.endpoint.authorization,
+                target: &located.endpoint.target,
+                credential: &located.endpoint.credential,
+                address: located.address,
                 audit: service.exec_audit.as_ref(),
             };
             let cancel = async move {
@@ -610,6 +671,7 @@ impl<S: StateStore + 'static, C: Clock + Clone + 'static> Service<S, C> {
         let backend = Backend {
             driver: self.backend.as_ref(),
             volumes: self.volumes.as_deref(),
+            guests: self.guests.as_ref(),
         };
         let audit = Lifecycle(self.lifecycle_audit.as_ref());
         let mut reaped = 0;
@@ -655,7 +717,7 @@ impl<S: StateStore + 'static, C: Clock + Clone + 'static> Service<S, C> {
         authorization: &AuthorizationContext,
         lease_id: &str,
         sandbox_id: &str,
-    ) -> Result<Endpoint, ServiceError> {
+    ) -> Result<Located, ServiceError> {
         let target = LeaseTarget::new(lease_id, sandbox_id)
             .map_err(|_error| ServiceError::invalid_request())?;
         self.manager
@@ -663,16 +725,21 @@ impl<S: StateStore + 'static, C: Clock + Clone + 'static> Service<S, C> {
             .map_err(|error| lease_error(&error))?;
         self.endpoint_for(lease_id)
             .filter(|endpoint| endpoint.target == target)
+            .and_then(|endpoint| {
+                endpoint
+                    .address
+                    .map(|address| Located { endpoint, address })
+            })
             .ok_or(ServiceError::new(ServiceErrorKind::GuestUnavailable))
     }
 
-    fn session<'a>(&'a self, endpoint: &'a Endpoint) -> FileSession<'a, S, C> {
+    fn session<'a>(&'a self, located: &'a Located) -> FileSession<'a, S, C> {
         FileSession {
             manager: &self.manager,
-            authorization: &endpoint.authorization,
-            target: &endpoint.target,
-            credential: &endpoint.credential,
-            address: endpoint.address,
+            authorization: &located.endpoint.authorization,
+            target: &located.endpoint.target,
+            credential: &located.endpoint.credential,
+            address: located.address,
         }
     }
 
@@ -765,8 +832,8 @@ fn guest_error(error: &GuestChannelError) -> ServiceError {
 }
 
 /// Lends the backend to the manager's reconciliation, which takes a sized
-/// driver, and releases an ended lease's workspace volume once its sandbox
-/// is gone (ADR-057).
+/// driver, and, once an ended lease's sandbox is gone, withdraws its guest
+/// credentials (ADR-058) and releases its workspace volume (ADR-057).
 ///
 /// The release is part of the manager's cleanup step: if it fails, the step
 /// fails and the manager retries it from its durable state, so no release
@@ -774,6 +841,7 @@ fn guest_error(error: &GuestChannelError) -> ServiceError {
 struct Backend<'a> {
     driver: &'a dyn SandboxBackend,
     volumes: Option<&'a dyn WorkspaceVolumes>,
+    guests: &'a dyn GuestDelivery,
 }
 
 impl Backend<'_> {
@@ -782,6 +850,12 @@ impl Backend<'_> {
         target: &ReconcileTarget,
         cancellation: &CancellationToken,
     ) -> Result<(), DriverError> {
+        // Withdrawal is idempotent, so it goes first: a retry after a failed
+        // volume release withdraws again and moves on.
+        self.guests
+            .withdraw(target)
+            .await
+            .map_err(|_error| DriverError::internal())?;
         match self.volumes {
             Some(volumes) => volumes
                 .release(
