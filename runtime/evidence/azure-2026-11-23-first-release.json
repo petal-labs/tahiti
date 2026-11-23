@@ -1,0 +1,83 @@
+{
+  "schema_version": 1,
+  "captured_at": "2026-11-23",
+  "issue": "https://github.com/petal-labs/tahiti/issues/144",
+  "decision": "docs/adr/061-release-images-and-go-module.md",
+  "mode": "production",
+  "passed": true,
+  "environment": {
+    "provider": "azure",
+    "registry": {
+      "service": "Azure Container Registry",
+      "sku": "Basic",
+      "region": "westus2",
+      "admin_user": "disabled",
+      "lifetime": "long-lived; the release registry the release trust policy names",
+      "push_identity": "the release operator, with AcrPush on the registry only, through az acr login --expose-token"
+    },
+    "release_key": {
+      "store": "Azure Key Vault in westus2, RBAC authorization, purge protection, 90-day soft-delete retention",
+      "secret": "tahiti-release-signing-key",
+      "access": "Key Vault Secrets Officer for the release operator on the vault only",
+      "verified": "the vault copy is byte-identical to the generated seed, and signs attestations admitted under security/release/release-signing-key.json",
+      "per_release": "downloaded to a mode-600 file in a mode-700 directory, deleted when the run ends"
+    },
+    "host": "macOS on arm64, Docker Desktop 28.0.1; linux/amd64 built under emulation"
+  },
+  "release": {
+    "command": "scripts/release-images.sh release <registry> 1 <out> --waive tahiti-guest:CVE-2023-45853@2027-02-20",
+    "commit": "b1025faf9a5e37e159d622ccb19aa9a4a06fcafa",
+    "source_date_epoch": 1795462694,
+    "platform": "linux/amd64",
+    "policy_revision": 1,
+    "elapsed_s": 550,
+    "images": [
+      {
+        "name": "tahiti",
+        "digest": "sha256:a84e2cdcddf4df04916f663d95d75e3370e214a73a956edb5b3007456dda0926",
+        "scanned_at": "2026-11-23T20:01:22Z",
+        "scan": {"critical": 0, "high": 2, "medium": 47, "low": 26, "unknown": 7},
+        "referrers": 3
+      },
+      {
+        "name": "tahiti-guest",
+        "digest": "sha256:f5f8ca39fe39c311041b06dd38f2f8700425f76db9a21d87c57647a56b3c235e",
+        "scanned_at": "2026-11-23T20:01:29Z",
+        "scan": {"critical": 1, "high": 37, "medium": 100, "low": 89, "unknown": 19},
+        "referrers": 3,
+        "waiver": {"vulnerability_id": "CVE-2023-45853", "expires_unix_ms": 1803081600000, "expires": "2027-02-20T00:00:00Z"}
+      }
+    ]
+  },
+  "checks": [
+    {
+      "check": "reproducible_build",
+      "outcome": "passed",
+      "detail": "Each image's two clean linux/amd64 builds, one to an OCI layout and one pushed, had the same digest."
+    },
+    {
+      "check": "admitted_from_registry",
+      "outcome": "passed",
+      "detail": "The release script read back 3 DSSE referrers per image from the registry and admitted each image under policy revision 1, signed by tahiti-release."
+    },
+    {
+      "check": "production_admission_path",
+      "outcome": "passed",
+      "detail": "crates/tahiti-oci/tests/live_oci.rs, run against each image with an Entra token for ACR_SCOPE and the release trust policy: OciAttestationSource exchanged the token for a pull token, fetched the 3 envelopes, and AdmittedSandboxDriver admitted the image (1.55 s each), signers [tahiti-release], policy revision 1. A refused identity failed closed."
+    },
+    {
+      "check": "service_runs_on_amd64",
+      "outcome": "passed",
+      "detail": "The pulled linux/amd64 service image ran /usr/local/bin/tahiti as 65532:65532 and exited 2 with: service configuration is invalid, as expected with no configuration mounted."
+    },
+    {
+      "check": "go_module_published",
+      "outcome": "passed",
+      "detail": "The annotated tag protocol/go/v1.7.0 names commit b1025faf9a5e37e159d622ccb19aa9a4a06fcafa, pushed after main's CI passed there. tests/go_module_release_contract.sh passed at that commit. An outside module with GOPRIVATE=github.com/petal-labs/* ran go get github.com/petal-labs/tahiti/protocol/go@v1.7.0 from GitHub, built, and ran, with no replace directive."
+    }
+  ],
+  "operator_follow_up": [
+    "Re-attest each running release image before its scan is seven days old (by 2026-11-30): scripts/release-images.sh attest <image@digest> b1025faf9a5e37e159d622ccb19aa9a4a06fcafa <higher revision> <out> --waive tahiti-guest:CVE-2023-45853@<date>.",
+    "Renew or drop the guest's CVE-2023-45853 waiver before 2027-02-20."
+  ]
+}
