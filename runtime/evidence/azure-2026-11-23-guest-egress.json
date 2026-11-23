@@ -1,0 +1,113 @@
+{
+  "schema_version": 1,
+  "captured_at": "2026-11-23",
+  "issue": "https://github.com/petal-labs/tahiti/issues/177",
+  "decision": "docs/adr/059-guest-egress-delivery.md",
+  "mode": "production",
+  "environment": {
+    "provider": "azure",
+    "region": "westus2",
+    "lifetime": "a resource group created for the run and deleted after it",
+    "aks": {
+      "kubernetes": "v1.36.5",
+      "network_plugin": "kubenet with --network-policy calico; pod interfaces are cali*",
+      "system_pool": "1 x Standard_D2s_v5, pod range 10.244.0.0/24",
+      "sandbox_pool": "2 x Standard_D4s_v5 (amd64, nested virtualization), tainted tahiti.dev/sandbox=true:NoSchedule and labelled katacontainers.io/kata-runtime-host=true",
+      "host_kernel": "6.8.0-1073-azure",
+      "oidc_issuer": true,
+      "workload_identity": true
+    },
+    "kata": "kata-deploy chart 4.3.1, checksum-verified as deploy/cluster/install-addons.sh pins it, on the sandbox nodes only; RuntimeClass kata-qemu",
+    "agent_sandbox": "scripts/install-agent-sandbox.sh",
+    "network_baseline": "deploy/node/install-sandbox-deny.sh --pod-cidr <node range> --pod-interface 'cali*' --manager 10.244.0.0/24 --proxy 10.244.0.0/24:8444 on each sandbox node, which reported 'Baseline loaded and verified' before the node was labelled tahiti.dev/network-baseline=v1",
+    "key_vault": "RBAC, soft delete, purge protection, 7-day retention; an RSA 3072 key",
+    "disk_encryption_set": "EncryptionAtRestWithCustomerKey, holding the catalog's key version",
+    "service": {
+      "image": "built by ACR from deploy/images/tahiti/Containerfile at this branch, linux/amd64, sha256:0cc8f00dff3f137452b6511b1c0115d5dce620b9251caded8da05f73732c0239",
+      "installed_by": "deploy/service/install-service.sh with the workload identity client ID, at pod address 10.244.0.20",
+      "configuration": "deploy/service/config.example.json, its egress section unchanged (proxy on 0.0.0.0:8444, the volumes' roots, audit /var/lib/tahiti/egress.jsonl); identity a bound to tenant-live/workspace-live with one egress rule, api.github.com port 443; identity b bound to tenant-other/workspace-other with none",
+      "restarts": 0
+    },
+    "guest_image": "deploy/images/guest-conformance (tahiti-guest, tahiti-egress-probe, and curl 7.88.1-10+deb12u15 from the Debian snapshot 20261101T000000Z, on debian bookworm-slim, user 65532), built by ACR, sha256:08224c167fb8a49c92fdb550ddba3964981809ce48ed89a39a04b644e15c6fdc",
+    "client": "crates/tahiti-client over mutual TLS through a port-forward to the service, and a second port-forward to the pod's proxy port for the replay, with a one-day PKI made for the run"
+  },
+  "default_install": {
+    "checks": [
+      "runtime_classes",
+      "sandbox_nodes",
+      "controller_placement",
+      "sandbox_namespace",
+      "metrics_api",
+      "control_plane_service",
+      "control_plane_rbac"
+    ],
+    "passed": true,
+    "runs": "once after installation and again after the live tests, when the driver had created tahiti-guest-egress and the verifier checked it exactly",
+    "deviation": "run with its 'a RuntimeClass selects runc' check skipped: AKS's addon manager reconciles a runc RuntimeClass (#174). Every other check passed unchanged."
+  },
+  "live_tests": [
+    {
+      "test": "crates/tahiti-client/tests/live_egress.rs::a_kata_guest_reaches_only_its_allowed_destination_through_the_proxy",
+      "passed": true,
+      "elapsed_s": 229.7,
+      "results": {
+        "refused": "identity b, without egress rules, asking for network.egress: 403 forbidden, and no sandbox or pod created",
+        "ready": "21.5 s after create on aks-sandbox-59459820-vmss000000, RuntimeClass kata-qemu; the bundle Secret carries a non-empty interception-ca.pem; tahiti-guest-egress admits TCP 8444",
+        "environment": "commands see HTTPS_PROXY and https_proxy as http://127.0.0.1:3128, and SSL_CERT_FILE, CURL_CA_BUNDLE, REQUESTS_CA_BUNDLE, and NODE_EXTRA_CA_CERTS as /run/tahiti/guest/interception-ca.pem",
+        "allowed": "curl https://api.github.com/zen, configured only by the environment: CONNECT 200, HTTP 200, a 26-byte body, and a server certificate issued by CN=Tahiti egress interception authority",
+        "denied": "curl https://example.com/: the proxy's CONNECT 403, curl exit 56",
+        "bypass": {
+          "direct_address": "curl --noproxy '*' https://1.1.1.1/: exit 28 (timed out), nothing reached",
+          "direct_name": "curl --noproxy '*' https://api.github.com/zen: exit 6 (no name resolution), nothing reached",
+          "proxy_without_identity": "curl through https://10.244.0.20:8444 with no client certificate: exit 56, refused in the TLS handshake"
+        },
+        "rotation": "renewal rewrote the bundle Secret and kept interception-ca.pem byte for byte; the allowed destination still answered CONNECT 200, HTTP 200, 120 s later",
+        "release": "the bundle Secret and the pod were gone after release",
+        "after_release": "the lease's own egress identity, read from its bundle and replayed to the proxy over mutual TLS 1.3 as the forwarder speaks: 'HTTP/1.1 200 Connection Established' before release, 'HTTP/1.1 403 Forbidden' after",
+        "ungranted": "a sandbox of the same workspace without network.egress: an empty interception-ca.pem, none of the egress variables, and the forwarder's CONNECT 503 (curl exit 56)"
+      }
+    },
+    {
+      "test": "crates/tahiti-client/tests/live_guest.rs::the_guest_helper_passes_phase_two_conformance_in_kata",
+      "passed": true,
+      "elapsed_s": 196.96,
+      "purpose": "regression: with the proxy exception in the node baseline and the egress policy present, a sandbox without egress still reaches nothing",
+      "results": {
+        "ready": "8.1 s after create on aks-sandbox-59459820-vmss000000, RuntimeClass kata-qemu",
+        "isolation": "guest kernel 6.18.56 on host kernel 6.8.0-1073-azure; the mounted bundle is 0:65532 mode 440",
+        "egress": {
+          "attempts": 16,
+          "denied": 16
+        },
+        "files_exec_injection_cancellation_fork_storm_path_escapes_credentials_ingress_rotation_withdrawal": "each passed as in runtime/evidence/azure-2026-11-22-guest-conformance.json; 4 processes in the guest after the fork storm"
+      }
+    }
+  ],
+  "earlier_attempt": "On the same cluster, a first live_egress run passed every step up to release, and then checked release from inside the guest: a curl loop that marked attempts made after a marker written just before release. It recorded only one such attempt, made before the release took effect, because the guest was stopped within about a second of release. The proxy's audit agrees: that lease's last tunnel opened before release and no record of it follows. The test now replays the lease's identity from outside the guest instead, which does not depend on how long a stopping guest lives. The no-egress sandbox that attempt left was reaped when its lease expired.",
+  "cross_checks": {
+    "egress_audit": "30 records in /var/lib/tahiti/egress.jsonl across both attempts. The passing run: 3 allowed tunnels to api.github.com:443, each resolved and pinned by the proxy to 20.29.134.17:443; 2 request_started and 2 request_completed (GET /zen, 200) for curl; 1 denied_by_policy for example.com:443, never resolved; 1 protocol_denied tls_handshake for the replay's control tunnel, which sends only CONNECT; and, after release, 1 unknown_identity for the replayed identity. Every subject names tenant-live/workspace-live/run-live and the egress sandbox. live_guest's sandbox produced no record",
+    "node_ruleset": "on the sandbox nodes the forward chain holds, before the sandbox drops: sandbox sources to 10.244.0.0/24, never to another sandbox, TCP dport 8444 accept; its established replies; and the manager's guest-port rules as in ADR-058",
+    "guest_egress_policy": "tahiti-guest-egress selects pods labelled app.kubernetes.io/managed-by=tahiti, policy type Egress, and admits only TCP 8444 to app.kubernetes.io/name=tahiti pods in namespace tahiti-system",
+    "service_ingress_policy": "tahiti-ingress admits TCP 8443 from anywhere and TCP 8444 only from app.kubernetes.io/managed-by=tahiti pods in namespace tahiti-sandboxes",
+    "sandboxes_left": 0,
+    "guest_bundle_secrets_left": 0
+  },
+  "findings": [
+    "deploy/service/install-service.sh refused every installation since ADR-059: its unrendered-placeholder check matched any TAHITI_ text, and the manifest now names the TAHITI_POD_IP variable. The check now matches only the three placeholders, and tests/control_plane_contract.sh renders both manifests and runs the installer's own pattern against them.",
+    "A guest's own record of what happens after its release is unreliable: the guest stops within about a second. Replaying the lease's egress identity is the reliable check, and also the stronger one, since it is what a stolen bundle would do.",
+    "AKS reconciles a runc RuntimeClass, which the production install check forbids; refusing a runc sandbox at admission is #174."
+  ],
+  "not_covered": [
+    "Admission enforcement of the sandbox template (#174).",
+    "Tools that ignore HTTPS_PROXY or pin certificates, which cannot use egress by design (ADR-059)."
+  ],
+  "teardown": {
+    "aks_deleted": true,
+    "resource_group_deleted": true,
+    "node_resource_group_deleted": true,
+    "key_vault": "soft-deleted under purge protection; it purges itself when the 7-day retention ends",
+    "listening_ports": 0,
+    "pki_record_key_kubeconfig_and_context_deleted": true
+  },
+  "passed": true
+}

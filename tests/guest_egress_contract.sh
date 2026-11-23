@@ -89,6 +89,35 @@ assert_contains crates/tahiti-guest-channel/tests/guest_exec.rs \
 assert_contains crates/tahiti-driver-k8s/src/tests.rs \
   'fn sandboxes_are_created_only_while_guest_egress_reaches_only_the_proxy'
 assert_contains crates/tahiti/tests/startup.rs 'fn the_egress_proxy_starts_only_with_its_address_roots_and_audit'
+# The live run in Kata uses an ordinary tool, reaches only the allowed
+# destination, and is refused around the forwarder and after release.
+assert_contains crates/tahiti-client/tests/live_egress.rs \
+  'fn a_kata_guest_reaches_only_its_allowed_destination_through_the_proxy'
+for step in refused allowed denied bypass rotation ungranted after_release; do
+  grep -Eq "report\(\"${step}\"|^ +\"${step}\",$" "${ROOT_DIR}/crates/tahiti-client/tests/live_egress.rs" ||
+    fail "live_egress.rs does not report ${step}"
+done
+assert_contains deploy/images/guest-conformance/Containerfile 'apt-get install -y --no-install-recommends curl'
+evidence=runtime/evidence/azure-2026-11-23-guest-egress.json
+[[ -f "${ROOT_DIR}/${evidence}" ]] || fail "missing ${evidence}"
+jq -e '.passed == true and ([.live_tests[] | select(.passed != true)] | length == 0)
+    and (.live_tests[0].test | endswith("live_egress.rs::a_kata_guest_reaches_only_its_allowed_destination_through_the_proxy"))
+    and (.live_tests[0].results.allowed | test("CONNECT 200, HTTP 200"))
+    and (.live_tests[0].results.denied | test("CONNECT 403"))
+    and (.live_tests[0].results.after_release | test("200 Connection Established.*403 Forbidden"))
+    and (.live_tests[0].results.refused | test("403 forbidden"))
+    and (.live_tests[1].test | endswith("live_guest.rs::the_guest_helper_passes_phase_two_conformance_in_kata"))
+    and .live_tests[1].results.egress.attempts > 0
+    and .live_tests[1].results.egress.attempts == .live_tests[1].results.egress.denied
+    and (.teardown | .aks_deleted and .resource_group_deleted and .node_resource_group_deleted)' \
+  "${ROOT_DIR}/${evidence}" >/dev/null || fail 'the live guest egress evidence does not show every check passing'
+for doc in docs/adr/059-guest-egress-delivery.md docs/release-blockers.md docs/release-checklist.md \
+  docs/phase3-exit-gate.md docs/security/threat-model.md docs/install.md; do
+  assert_contains "${doc}" "${evidence}"
+done
+if grep -Fq '| B3 |' "${ROOT_DIR}/docs/release-blockers.md"; then
+  fail 'B3 is still an open blocker'
+fi
 
 # The install runs the proxy in the service pod, reachable only from Tahiti
 # sandboxes, and the verifier allows nothing more.

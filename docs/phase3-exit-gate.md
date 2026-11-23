@@ -100,6 +100,9 @@ The fixtures run the shipped ruleset and the real proxy in Linux network
 namespaces, not on a Kubernetes node with a CNI and Kata. The live
 counterparts are the opt-in `live_egress` test (#20), guest live conformance
 (`live_guest.rs`, #79), which found every in-guest egress attempt denied, and
-live guest egress (#177). The guest forwarder, the interception authority
-beside the bundle, the proxy in the service, and grant registration are
-ADR-059; #177's second part proves them live in Kata.
+live guest egress (`live_egress.rs` in `tahiti-client`, #177). The guest
+forwarder, the interception authority beside the bundle, the proxy in the
+service, and grant registration are ADR-059. On AKS with Kata, curl in the
+guest reached only its identity's allowed destination through them, and
+every other path, the lease's identity replayed after release included, was
+refused (`runtime/evidence/azure-2026-11-23-guest-egress.json`).
