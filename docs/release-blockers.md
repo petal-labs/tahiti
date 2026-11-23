@@ -12,7 +12,6 @@ the same change.
 
 | ID | Blocker | Impact | Tracking | Owner | Status |
 | --- | --- | --- | --- | --- | --- |
-| B4 | Release artifacts not yet published | `scripts/release-images.sh` builds the service and guest images reproducibly and publishes them with signed attestations that admission accepts under the release trust policy, and the Go client is importable as `protocol/go/v1.7.0` (ADR-061). The first release has not been published to the production registry, and the tag is not pushed. | [#144](https://github.com/petal-labs/tahiti/issues/144) | Project maintainer | Open: publish the first release and push the tag |
 | B5 | Fail-closed states have no operator command | Exhausted cleanup, volume deletion and key destruction, and abandoned-volume recovery need a manual, reviewed state edit. | [#145](https://github.com/petal-labs/tahiti/issues/145) | Project maintainer | Open |
 | B6 | Atomic write follow-ups | Temporary files orphaned by a helper crash, and the other ADR-016 limitations. | [#77](https://github.com/petal-labs/tahiti/issues/77) | Project maintainer | Open |
 | B7 | Browser profile volume not measured on Kata | The browser-beta performance evidence for the encrypted profile volume is missing (ADR-032 DG-03). | [#108](https://github.com/petal-labs/tahiti/issues/108) | Project maintainer | Open |
@@ -53,6 +52,12 @@ These items closed with published evidence:
   guest's identity, an identity without rules, and the lease's identity
   replayed after release were each refused, and a sandbox without egress
   still reached nothing (`runtime/evidence/azure-2026-11-23-guest-egress.json`).
+- Release artifacts (B4): [#144](https://github.com/petal-labs/tahiti/issues/144).
+  The service and guest images are built reproducibly and published with
+  signed provenance, SBOM, and scan attestations, which admission accepts
+  through the production OCI source under the release trust policy. The Go
+  client is the tag `protocol/go/v1.7.0`, importable with no `replace`
+  (ADR-061, `runtime/evidence/azure-2026-11-23-first-release.json`).
 - Sandbox IDs scoped to the owning workspace (B8): [#150](https://github.com/petal-labs/tahiti/issues/150).
   The manager keys each sandbox by owning tenant, workspace, and ID, so a
   claim never reveals or is blocked by another tenant's sandbox. State
