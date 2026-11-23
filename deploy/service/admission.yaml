@@ -1,0 +1,320 @@
+# Admission for the tahiti service account in the sandbox namespace
+# (ADR-060). From that account, the cluster admits only Tahiti's hardened,
+# leased Sandboxes (ADR-047, ADR-057, ADR-058), the read-only checksum Job
+# (ADR-056), and the three exact NetworkPolicies (ADR-017, ADR-058,
+# ADR-059), so a compromised control-plane identity cannot run anything
+# else there. Each field the API server or a schema default adds is listed
+# explicitly; any other field is refused.
+#
+# Other identities are not matched. deploy/service/install-service.sh
+# applies these before the service, and scripts/verify-default-install.sh
+# requires them exactly as here. tests/admission evaluates them, with the
+# API server's own compiler, against the driver's and the backend's
+# rendered manifests.
+---
+# Sandboxes: exactly the driver's leased, Kata-pinned template. The image
+# is the caller's; everything else is fixed.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: tahiti-sandboxes
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    matchPolicy: Equivalent
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: tahiti-sandboxes
+    resourceRules:
+      - apiGroups: ["agents.x-k8s.io"]
+        apiVersions: ["v1beta1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["sandboxes"]
+  matchConditions:
+    - name: tahiti-service-account
+      expression: "request.userInfo.username == 'system:serviceaccount:tahiti-system:tahiti'"
+  variables:
+    - name: labels
+      expression: >-
+        object.metadata.?labels.orValue({})
+    - name: podLabels
+      expression: >-
+        object.spec.podTemplate.?metadata.?labels.orValue({})
+    - name: pod
+      expression: >-
+        object.spec.podTemplate.spec
+    - name: container
+      expression: >-
+        variables.pod.containers[0]
+    - name: lease
+      expression: >-
+        variables.labels[?'tahiti.dev/lease'].orValue('')
+    - name: claim
+      expression: >-
+        variables.labels[?'tahiti.dev/workspace-claim'].orValue('')
+  validations:
+    - expression: |-
+        dyn(object.spec).all(field, field in ['service', 'failedPodPolicy', 'operatingMode', 'shutdownPolicy', 'podTemplate'])
+        && object.spec.service == false
+        && object.spec.?failedPodPolicy.orValue('Retain') == 'Retain'
+        && object.spec.?operatingMode.orValue('Running') == 'Running'
+        && object.spec.?shutdownPolicy.orValue('Retain') == 'Retain'
+      message: "a Tahiti sandbox has only the driver's spec fields, and no service"
+      reason: Forbidden
+    - expression: |-
+        variables.lease != ''
+        && variables.podLabels[?'tahiti.dev/lease'].orValue('') == variables.lease
+        && variables.labels[?'app.kubernetes.io/managed-by'].orValue('') == 'tahiti'
+        && variables.podLabels[?'app.kubernetes.io/managed-by'].orValue('') == 'tahiti'
+      message: "a Tahiti sandbox is leased, and the isolation policy selects its pod"
+      reason: Forbidden
+    - expression: |-
+        variables.pod.all(field, field in ['runtimeClassName', 'nodeSelector', 'tolerations', 'automountServiceAccountToken', 'enableServiceLinks', 'hostNetwork', 'hostPID', 'hostIPC', 'restartPolicy', 'securityContext', 'containers', 'volumes'])
+      message: "a Tahiti sandbox's pod has only the driver's fields"
+      reason: Forbidden
+    - expression: |-
+        variables.pod.?runtimeClassName.orValue('') == 'kata-qemu'
+      message: "a Tahiti sandbox runs in the kata-qemu RuntimeClass"
+      reason: Forbidden
+    - expression: |-
+        variables.pod.?nodeSelector.orValue({}) == {'tahiti.dev/network-baseline': 'v1'}
+        && variables.pod.?tolerations.orValue([]) == [{'key': 'tahiti.dev/sandbox', 'operator': 'Equal', 'value': 'true', 'effect': 'NoSchedule'}]
+      message: "a Tahiti sandbox runs only on attested sandbox nodes"
+      reason: Forbidden
+    - expression: |-
+        variables.pod.?automountServiceAccountToken.orValue(true) == false
+        && variables.pod.?enableServiceLinks.orValue(true) == false
+        && variables.pod.?hostNetwork.orValue(false) == false
+        && variables.pod.?hostPID.orValue(false) == false
+        && variables.pod.?hostIPC.orValue(false) == false
+        && variables.pod.?restartPolicy.orValue('') == 'Never'
+      message: "a Tahiti sandbox has no service-account token or host namespace"
+      reason: Forbidden
+    - expression: |-
+        variables.pod.?securityContext.orValue({}) == {'runAsNonRoot': dyn(true), 'runAsUser': dyn(65532), 'runAsGroup': dyn(65532), 'fsGroup': dyn(65532), 'fsGroupChangePolicy': dyn('OnRootMismatch'), 'seccompProfile': dyn({'type': 'RuntimeDefault'})}
+      message: "a Tahiti sandbox runs as the guest user under the runtime's seccomp profile"
+      reason: Forbidden
+    - expression: |-
+        size(variables.pod.?containers.orValue([])) == 1
+        && variables.container.all(field, field in ['name', 'image', 'command', 'ports', 'securityContext', 'resources', 'volumeMounts'])
+        && variables.container.?name.orValue('') == 'workload'
+      message: "a Tahiti sandbox has one container with only the driver's fields"
+      reason: Forbidden
+    - expression: |-
+        variables.container.?securityContext.orValue({}) == {'privileged': dyn(false), 'allowPrivilegeEscalation': dyn(false), 'readOnlyRootFilesystem': dyn(true), 'runAsNonRoot': dyn(true), 'capabilities': dyn({'drop': ['ALL']})}
+      message: "a Tahiti sandbox is unprivileged, read-only, and drops every capability"
+      reason: Forbidden
+    - expression: |-
+        variables.container.?command.orValue([]) == ['/usr/local/bin/tahiti-guest', '--bundle', '/run/tahiti/guest/bundle.json', '--workspace', '/workspace', '--listen', '0.0.0.0:7443']
+        && variables.container.?ports.orValue([]) == [{'name': dyn('guest'), 'containerPort': dyn(7443), 'protocol': dyn('TCP')}]
+      message: "a Tahiti sandbox runs the guest helper on the guest port only"
+      reason: Forbidden
+    - expression: |-
+        variables.container.?resources.orValue({}) == {'requests': {'cpu': '100m', 'memory': '128Mi'}, 'limits': {'cpu': '1', 'memory': '1Gi'}}
+      message: "a Tahiti sandbox has the driver's resources"
+      reason: Forbidden
+    - expression: |-
+        variables.container.?volumeMounts.orValue([]) == [dyn({'name': 'workspace', 'mountPath': '/workspace'}), dyn({'name': 'tmp', 'mountPath': '/tmp'}), dyn({'name': dyn('guest-bundle'), 'mountPath': dyn('/run/tahiti/guest'), 'readOnly': dyn(true)})]
+      message: "a Tahiti sandbox mounts only its workspace, tmp, and its bundle read-only"
+      reason: Forbidden
+    - expression: |-
+        size(variables.pod.?volumes.orValue([])) == 3
+        && (variables.claim == ''
+            ? variables.pod.volumes[0] == {'name': dyn('workspace'), 'emptyDir': dyn({'sizeLimit': '1Gi'})}
+            : variables.claim.matches('^tahiti-ws-[0-9a-f]{32}$')
+              && variables.pod.volumes[0] == {'name': dyn('workspace'), 'persistentVolumeClaim': dyn({'claimName': variables.claim})})
+        && variables.pod.volumes[1] == {'name': dyn('tmp'), 'emptyDir': dyn({'sizeLimit': '256Mi'})}
+        && variables.pod.volumes[2].?secret.?secretName.orValue('').matches('^tahiti-guest-[0-9a-f]{32}$')
+        && variables.pod.volumes[2] == {'name': dyn('guest-bundle'), 'secret': dyn({'secretName': dyn(variables.pod.volumes[2].secret.secretName), 'defaultMode': dyn(256), 'items': dyn([{'key': 'bundle.json', 'path': 'bundle.json'}, {'key': 'interception-ca.pem', 'path': 'interception-ca.pem'}])})}
+      message: "a Tahiti sandbox's volumes are exactly its workspace, tmp, and one bundle Secret"
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: tahiti-sandboxes
+spec:
+  policyName: tahiti-sandboxes
+  validationActions: ["Deny"]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: tahiti-sandboxes
+---
+# Jobs: exactly the read-only checksum reader (ADR-056, ADR-060). It runs as
+# root with only DAC_OVERRIDE, which the namespace's baseline Pod Security
+# level admits, on one claim mounted read-only.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: tahiti-checksum-jobs
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    matchPolicy: Equivalent
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: tahiti-sandboxes
+    resourceRules:
+      - apiGroups: ["batch"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["jobs"]
+  matchConditions:
+    - name: tahiti-service-account
+      expression: "request.userInfo.username == 'system:serviceaccount:tahiti-system:tahiti'"
+  variables:
+    - name: spec
+      expression: >-
+        object.spec
+    - name: pod
+      expression: >-
+        object.spec.template.spec
+    - name: container
+      expression: >-
+        variables.pod.containers[0]
+  validations:
+    - expression: |-
+        object.metadata.name.matches('^tahiti-sum-[0-9a-f]{16}$')
+        && object.metadata.?labels.orValue({})[?'tahiti.dev/component'].orValue('') == 'volume-checksum'
+        && object.spec.template.?metadata.?labels.orValue({})[?'tahiti.dev/component'].orValue('') == 'volume-checksum'
+      message: "a Tahiti job is a checksum job"
+      reason: Forbidden
+    - expression: |-
+        variables.spec.?backoffLimit.orValue(6) == 0
+        && variables.spec.?parallelism.orValue(1) == 1
+        && variables.spec.?completions.orValue(1) == 1
+        && variables.spec.?completionMode.orValue('NonIndexed') == 'NonIndexed'
+        && variables.spec.?suspend.orValue(false) == false
+        && variables.spec.?ttlSecondsAfterFinished.orValue(0) == 300
+        && variables.spec.?activeDeadlineSeconds.orValue(0) >= 1
+        && variables.spec.?activeDeadlineSeconds.orValue(0) <= 1800
+        && !has(variables.spec.podFailurePolicy) && !has(variables.spec.successPolicy)
+        && !has(variables.spec.backoffLimitPerIndex) && !has(variables.spec.maxFailedIndexes)
+        && !has(variables.spec.managedBy)
+      message: "a checksum job runs once, within its deadline, and expires"
+      reason: Forbidden
+    - expression: |-
+        variables.pod.all(field, field in ['restartPolicy', 'automountServiceAccountToken', 'enableServiceLinks', 'hostNetwork', 'hostPID', 'hostIPC', 'securityContext', 'containers', 'volumes', 'dnsPolicy', 'schedulerName', 'terminationGracePeriodSeconds'])
+        && variables.pod.?dnsPolicy.orValue('ClusterFirst') == 'ClusterFirst'
+        && variables.pod.?schedulerName.orValue('default-scheduler') == 'default-scheduler'
+      message: "a checksum job's pod has only the reader's fields"
+      reason: Forbidden
+    - expression: |-
+        variables.pod.?restartPolicy.orValue('') == 'Never'
+        && variables.pod.?automountServiceAccountToken.orValue(true) == false
+        && variables.pod.?enableServiceLinks.orValue(true) == false
+        && variables.pod.?hostNetwork.orValue(false) == false
+        && variables.pod.?hostPID.orValue(false) == false
+        && variables.pod.?hostIPC.orValue(false) == false
+        && variables.pod.?securityContext.orValue({}) == {'runAsUser': dyn(0), 'runAsGroup': dyn(0), 'seccompProfile': dyn({'type': 'RuntimeDefault'})}
+      message: "a checksum job has no service-account token or host namespace"
+      reason: Forbidden
+    - expression: |-
+        size(variables.pod.?containers.orValue([])) == 1
+        && variables.container.all(field, field in ['name', 'image', 'imagePullPolicy', 'command', 'terminationMessagePolicy', 'terminationMessagePath', 'securityContext', 'resources', 'volumeMounts'])
+        && variables.container.?name.orValue('') == 'checksum'
+        && variables.container.?imagePullPolicy.orValue('') == 'IfNotPresent'
+        && variables.container.?terminationMessagePolicy.orValue('') == 'File'
+        && variables.container.?terminationMessagePath.orValue('/dev/termination-log') == '/dev/termination-log'
+      message: "a checksum job has one container with only the reader's fields"
+      reason: Forbidden
+    - expression: |-
+        variables.container.?image.orValue('') == 'docker.io/library/busybox@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec'
+      message: "a checksum job runs the pinned reader image"
+      reason: Forbidden
+    - expression: |-
+        variables.container.?command.orValue([]) == ['/bin/sh', '-c', r"""set -euo pipefail
+        cd /volume
+        hex() { printf '%s' "$1" | od -An -v -tx1 | tr -d ' \n'; }
+        if [ -n "$(find . -name '*
+        *' | head -n 1)" ]; then exit 3; fi
+        find . -mindepth 1 | LC_ALL=C sort | while IFS= read -r path; do
+          if [ -L "$path" ]; then kind=l; size=-; content=$(hex "$(readlink "$path")")
+          elif [ -f "$path" ]; then kind=f; size=$(stat -c %s "$path"); content=$(sha256sum < "$path" | cut -c1-64)
+          elif [ -d "$path" ]; then kind=d; size=-; content=-
+          else kind=o; size=-; content=-
+          fi
+          printf '%s %s %s %s %s\n' "$(hex "$path")" "$kind" "$(stat -c '%a %u %g' "$path")" "$size" "$content"
+        done | sha256sum | cut -c1-64 > /dev/termination-log
+        """]
+      message: "a checksum job runs exactly the reader script"
+      reason: Forbidden
+    - expression: |-
+        variables.container.?securityContext.orValue({}) == {'privileged': dyn(false), 'allowPrivilegeEscalation': dyn(false), 'readOnlyRootFilesystem': dyn(true), 'capabilities': dyn({'drop': ['ALL'], 'add': ['DAC_OVERRIDE']})}
+      message: "a checksum job adds only DAC_OVERRIDE, read-only and unprivileged"
+      reason: Forbidden
+    - expression: |-
+        variables.container.?resources.orValue({}) == {'requests': {'cpu': '100m', 'memory': '64Mi'}, 'limits': {'cpu': '1', 'memory': '128Mi'}}
+      message: "a checksum job has the reader's resources"
+      reason: Forbidden
+    - expression: |-
+        variables.container.?volumeMounts.orValue([]) == [{'name': dyn('workspace'), 'mountPath': dyn('/volume'), 'readOnly': dyn(true)}]
+        && size(variables.pod.?volumes.orValue([])) == 1
+        && variables.pod.volumes[0].?persistentVolumeClaim.?claimName.orValue('').matches('^tahiti-ws-[0-9a-f]{32}$')
+        && variables.pod.volumes[0] == {'name': dyn('workspace'), 'persistentVolumeClaim': dyn({'claimName': dyn(variables.pod.volumes[0].persistentVolumeClaim.claimName), 'readOnly': dyn(true)})}
+      message: "a checksum job mounts exactly one workspace claim, read-only"
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: tahiti-checksum-jobs
+spec:
+  policyName: tahiti-checksum-jobs
+  validationActions: ["Deny"]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: tahiti-sandboxes
+---
+# NetworkPolicies: exactly the isolation baseline and the two guest paths.
+# Policies are additive, so any other policy could only widen what a
+# sandbox reaches. The egress policy admits the shipped proxy port, 8444.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: tahiti-network-policies
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    matchPolicy: Equivalent
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: tahiti-sandboxes
+    resourceRules:
+      - apiGroups: ["networking.k8s.io"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["networkpolicies"]
+  matchConditions:
+    - name: tahiti-service-account
+      expression: "request.userInfo.username == 'system:serviceaccount:tahiti-system:tahiti'"
+  variables:
+    - name: name
+      expression: >-
+        object.metadata.name
+  validations:
+    - expression: |-
+        object.metadata.?labels.orValue({}) == {'app.kubernetes.io/managed-by': 'tahiti'}
+      message: "a Tahiti network policy carries only its own label"
+      reason: Forbidden
+    - expression: |-
+        variables.name in ['tahiti-sandbox-isolation', 'tahiti-guest-ingress', 'tahiti-guest-egress']
+        && (variables.name != 'tahiti-sandbox-isolation' || dyn(object.spec) == {'podSelector': dyn({'matchLabels': {'app.kubernetes.io/managed-by': 'tahiti'}}), 'policyTypes': dyn(['Ingress', 'Egress'])})
+        && (variables.name != 'tahiti-guest-ingress' || dyn(object.spec) == {'podSelector': dyn({'matchLabels': {'app.kubernetes.io/managed-by': 'tahiti'}}), 'policyTypes': dyn(['Ingress']), 'ingress': dyn([{'from': dyn([{'namespaceSelector': {'matchLabels': {'kubernetes.io/metadata.name': 'tahiti-system'}}, 'podSelector': {'matchLabels': {'app.kubernetes.io/name': 'tahiti'}}}]), 'ports': dyn([{'protocol': dyn('TCP'), 'port': dyn(7443)}])}])})
+        && (variables.name != 'tahiti-guest-egress' || dyn(object.spec) == {'podSelector': dyn({'matchLabels': {'app.kubernetes.io/managed-by': 'tahiti'}}), 'policyTypes': dyn(['Egress']), 'egress': dyn([{'to': dyn([{'namespaceSelector': {'matchLabels': {'kubernetes.io/metadata.name': 'tahiti-system'}}, 'podSelector': {'matchLabels': {'app.kubernetes.io/name': 'tahiti'}}}]), 'ports': dyn([{'protocol': dyn('TCP'), 'port': dyn(8444)}])}])})
+      message: "a Tahiti network policy is exactly the isolation, guest ingress, or guest egress policy"
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: tahiti-network-policies
+spec:
+  policyName: tahiti-network-policies
+  validationActions: ["Deny"]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: tahiti-sandboxes

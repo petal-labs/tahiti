@@ -1,0 +1,161 @@
+{
+  "apiVersion": "agents.x-k8s.io/v1beta1",
+  "kind": "Sandbox",
+  "metadata": {
+    "labels": {
+      "app.kubernetes.io/managed-by": "tahiti",
+      "tahiti.dev/lease": "lease_0123456789abcdef0123456789abcdef",
+      "tahiti.dev/owner": "6ed48f2ba9beedd89dea91eb8f5b68c7",
+      "tahiti.dev/run": "run-a",
+      "tahiti.dev/runtime-class": "kata-qemu",
+      "tahiti.dev/runtime-profile": "production",
+      "tahiti.dev/sandbox": "sandbox-1",
+      "tahiti.dev/spec": "755cc47707baa383299fb8c84c2537d6",
+      "tahiti.dev/tenant": "tenant-a",
+      "tahiti.dev/workspace": "workspace-a",
+      "tahiti.dev/workspace-claim": "tahiti-ws-0123456789abcdef0123456789abcdef"
+    },
+    "name": "tahiti-0d949e4c3607af7a6f7c3d813b8efb7c"
+  },
+  "spec": {
+    "failedPodPolicy": "Retain",
+    "operatingMode": "Running",
+    "podTemplate": {
+      "metadata": {
+        "labels": {
+          "app.kubernetes.io/managed-by": "tahiti",
+          "tahiti.dev/lease": "lease_0123456789abcdef0123456789abcdef",
+          "tahiti.dev/owner": "6ed48f2ba9beedd89dea91eb8f5b68c7",
+          "tahiti.dev/run": "run-a",
+          "tahiti.dev/runtime-class": "kata-qemu",
+          "tahiti.dev/runtime-profile": "production",
+          "tahiti.dev/sandbox": "sandbox-1",
+          "tahiti.dev/spec": "755cc47707baa383299fb8c84c2537d6",
+          "tahiti.dev/tenant": "tenant-a",
+          "tahiti.dev/workspace": "workspace-a",
+          "tahiti.dev/workspace-claim": "tahiti-ws-0123456789abcdef0123456789abcdef"
+        }
+      },
+      "spec": {
+        "automountServiceAccountToken": false,
+        "containers": [
+          {
+            "command": [
+              "/usr/local/bin/tahiti-guest",
+              "--bundle",
+              "/run/tahiti/guest/bundle.json",
+              "--workspace",
+              "/workspace",
+              "--listen",
+              "0.0.0.0:7443"
+            ],
+            "image": "registry.test/workload@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+            "name": "workload",
+            "ports": [
+              {
+                "containerPort": 7443,
+                "name": "guest",
+                "protocol": "TCP"
+              }
+            ],
+            "resources": {
+              "limits": {
+                "cpu": "1",
+                "memory": "1Gi"
+              },
+              "requests": {
+                "cpu": "100m",
+                "memory": "128Mi"
+              }
+            },
+            "securityContext": {
+              "allowPrivilegeEscalation": false,
+              "capabilities": {
+                "drop": [
+                  "ALL"
+                ]
+              },
+              "privileged": false,
+              "readOnlyRootFilesystem": true,
+              "runAsNonRoot": true
+            },
+            "volumeMounts": [
+              {
+                "mountPath": "/workspace",
+                "name": "workspace"
+              },
+              {
+                "mountPath": "/tmp",
+                "name": "tmp"
+              },
+              {
+                "mountPath": "/run/tahiti/guest",
+                "name": "guest-bundle",
+                "readOnly": true
+              }
+            ]
+          }
+        ],
+        "enableServiceLinks": false,
+        "hostIPC": false,
+        "hostNetwork": false,
+        "hostPID": false,
+        "nodeSelector": {
+          "tahiti.dev/network-baseline": "v1"
+        },
+        "restartPolicy": "Never",
+        "runtimeClassName": "kata-qemu",
+        "securityContext": {
+          "fsGroup": 65532,
+          "fsGroupChangePolicy": "OnRootMismatch",
+          "runAsGroup": 65532,
+          "runAsNonRoot": true,
+          "runAsUser": 65532,
+          "seccompProfile": {
+            "type": "RuntimeDefault"
+          }
+        },
+        "tolerations": [
+          {
+            "effect": "NoSchedule",
+            "key": "tahiti.dev/sandbox",
+            "operator": "Equal",
+            "value": "true"
+          }
+        ],
+        "volumes": [
+          {
+            "name": "workspace",
+            "persistentVolumeClaim": {
+              "claimName": "tahiti-ws-0123456789abcdef0123456789abcdef"
+            }
+          },
+          {
+            "emptyDir": {
+              "sizeLimit": "256Mi"
+            },
+            "name": "tmp"
+          },
+          {
+            "name": "guest-bundle",
+            "secret": {
+              "defaultMode": 256,
+              "items": [
+                {
+                  "key": "bundle.json",
+                  "path": "bundle.json"
+                },
+                {
+                  "key": "interception-ca.pem",
+                  "path": "interception-ca.pem"
+                }
+              ],
+              "secretName": "tahiti-guest-1908a708a0258d065b923bc5c1c1d806"
+            }
+          }
+        ]
+      }
+    },
+    "service": false
+  }
+}

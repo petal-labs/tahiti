@@ -3,7 +3,8 @@
 #
 #   install-service.sh <exact-kube-context> <image@sha256:...> <state-node> <workload-identity-client-id>
 #
-# Before running it, apply namespace.yaml, then create in tahiti-system:
+# Before running it, apply namespace.yaml and sandbox-namespace.yaml, then
+# create in tahiti-system:
 # - Secret tahiti-tls with tls.crt, tls.key, and client-ca.crt;
 # - ConfigMap tahiti-config with config.json;
 # - ConfigMap tahiti-volumes with disk-catalog.json, key-catalog.json, and
@@ -47,7 +48,9 @@ if jq -e '(.metadata.labels["tahiti.dev/network-baseline"] != null)
   fail "node ${NODE} is a sandbox node"
 fi
 
-kubectl get namespace "${SANDBOX_NAMESPACE}" >/dev/null || fail "namespace ${SANDBOX_NAMESPACE} does not exist"
+kubectl get namespace "${SANDBOX_NAMESPACE}" -o json |
+  jq -e '.metadata.labels["pod-security.kubernetes.io/enforce"] == "baseline"' >/dev/null ||
+  fail "namespace ${SANDBOX_NAMESPACE} does not exist or does not enforce baseline; apply deploy/service/sandbox-namespace.yaml"
 kubectl get namespace "${SERVICE_NAMESPACE}" >/dev/null || fail 'apply deploy/service/namespace.yaml first'
 tls="$(kubectl -n "${SERVICE_NAMESPACE}" get secret tahiti-tls -o json)" || fail 'Secret tahiti-tls is missing'
 jq -e '.data | has("tls.crt") and has("tls.key") and has("client-ca.crt")' <<<"${tls}" >/dev/null ||
@@ -68,6 +71,10 @@ readonly PLACEHOLDERS='TAHITI_(STATE_NODE|IMAGE_DIGEST_REFERENCE|WORKLOAD_IDENTI
 if grep -Eq "${PLACEHOLDERS}" "${work}/state-volume.yaml" "${work}/tahiti.yaml"; then
   fail 'a manifest was not fully rendered'
 fi
+# The cluster admits only Tahiti's own Sandboxes, checksum Jobs, and
+# network policies from the service's account before the account exists
+# (ADR-060).
+kubectl apply -f "${ROOT_DIR}/deploy/service/admission.yaml"
 kubectl apply -f "${work}/state-volume.yaml"
 kubectl apply -f "${work}/tahiti.yaml"
 kubectl -n "${SERVICE_NAMESPACE}" rollout status deployment/tahiti --timeout=180s ||

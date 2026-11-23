@@ -1996,3 +1996,59 @@ async fn a_granted_guests_interception_authority_is_mounted_beside_its_bundle() 
         .expect_err("an oversized authority");
     assert_eq!(error.code(), DriverErrorCode::InvalidRequest);
 }
+
+/// The admission policy (ADR-060) is tested against the driver's own
+/// manifests, kept in `tests/admission/fixtures`, so the policy and the
+/// templates cannot drift apart. `TAHITI_UPDATE_ADMISSION_FIXTURES=1`
+/// rewrites them.
+#[test]
+fn the_admission_fixtures_are_the_drivers_own_manifests() {
+    let image = format!("registry.test/workload@sha256:{}", "1".repeat(64));
+    let leased = |workspace: Option<&WorkspaceMount>| {
+        crate::manifest::render_leased_sandbox(
+            &authorization(),
+            &spec(&image),
+            LEASE,
+            workspace,
+            RuntimeProfile::Production,
+        )
+        .expect("leased sandbox")
+    };
+    let fixtures = [
+        ("sandbox-ephemeral.json", leased(None)),
+        (
+            "sandbox-claim.json",
+            leased(Some(&mount("tahiti-ws-0123456789abcdef0123456789abcdef"))),
+        ),
+        ("networkpolicy-isolation.json", render_isolation_policy()),
+        (
+            "networkpolicy-guest-ingress.json",
+            crate::guest::render_guest_ingress_policy(crate::config::DEFAULT_MANAGER_NAMESPACE),
+        ),
+        (
+            "networkpolicy-guest-egress.json",
+            crate::guest::render_guest_egress_policy(
+                crate::config::DEFAULT_MANAGER_NAMESPACE,
+                8444,
+            ),
+        ),
+    ];
+    let directory =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/admission/fixtures");
+    for (name, manifest) in fixtures {
+        let rendered = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&manifest).expect("json")
+        );
+        let path = directory.join(name);
+        if std::env::var_os("TAHITI_UPDATE_ADMISSION_FIXTURES").is_some() {
+            std::fs::create_dir_all(&directory).expect("fixture directory");
+            std::fs::write(&path, &rendered).expect("fixture written");
+        }
+        let kept = std::fs::read_to_string(&path).unwrap_or_default();
+        assert_eq!(
+            kept, rendered,
+            "{name} differs from the driver's manifest; rerun with TAHITI_UPDATE_ADMISSION_FIXTURES=1"
+        );
+    }
+}

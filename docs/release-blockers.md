@@ -35,9 +35,11 @@ These items closed with published evidence:
   adapter with live evidence and a recorded outage scenario (ADR-048 to
   ADR-056), and each sandbox mounts its workspace's encrypted, persistent
   volume, proven on AKS with Kata across compute replacement (ADR-057,
-  `runtime/evidence/azure-2026-11-21-workspace-mounts.json`). Admission
-  enforcement of the sandbox templates (#174) is defense in depth, not a
-  blocker.
+  `runtime/evidence/azure-2026-11-21-workspace-mounts.json`). Its defense in
+  depth, admission of only the service's own Sandboxes, checksum Jobs, and
+  network policies with baseline Pod Security on the namespace, is ADR-060
+  ([#174](https://github.com/petal-labs/tahiti/issues/174)), proven on AKS
+  (`runtime/evidence/azure-2026-11-23-sandbox-admission.json`).
 - The guest helper in Kata, B3's first part: #79. Each leased sandbox runs
   the helper from a per-lease bundle (ADR-058), and on AKS with Kata it passed
   exec, cancellation, file, path-escape, credential, ingress, and bundle

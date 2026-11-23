@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 # Verifies that a fresh Tahiti installation grants nothing by default. See
-# docs/install.md. It reads the cluster and changes nothing.
+# docs/install.md. It reads the cluster and changes nothing: it probes
+# admission with server-side dry runs.
 #
 #   verify-default-install.sh <exact-kube-context> <namespace> <production|development>
 #
 # It fails when the cluster has:
-# - a runtime class Tahiti could fall back to;
+# - no Kata runtime class, or no admission policy that refuses, from the
+#   service's account, any Sandbox, Job, or network policy but Tahiti's own
+#   (ADR-060), or a sandbox namespace below baseline Pod Security;
 # - an unattested or untainted sandbox node;
 # - any other workload on a sandbox node;
 # - an egress allowance, credential, or Kubernetes API entitlement in the
@@ -39,15 +42,14 @@ pass() {
   checks="$(jq -c --arg check "$1" '. + [$check]' <<<"${checks}")"
 }
 
-# Runtimes: Kata is genuine, and nothing weaker is selectable in production.
+# Runtimes: Kata is genuine. A cluster may ship other classes, such as the
+# runc class AKS reconciles; the admission check below proves that no
+# Tahiti sandbox can select one.
 classes="$(kubectl get runtimeclass -o json)"
 [[ "$(jq -r '.items[] | select(.metadata.name == "kata-qemu") | .handler' <<<"${classes}")" == kata-qemu ]] ||
   fail 'RuntimeClass kata-qemu is missing or backed by another handler'
 jq -e '.items[] | select(.metadata.name == "kata-qemu") | .overhead.podFixed.cpu and .overhead.podFixed.memory' \
   <<<"${classes}" >/dev/null || fail 'RuntimeClass kata-qemu declares no pod overhead'
-if jq -e '.items[] | select(.handler == "runc")' <<<"${classes}" >/dev/null; then
-  fail 'a RuntimeClass selects runc'
-fi
 if [[ "${MODE}" == production ]] && jq -e '.items[] | select(.handler == "runsc")' <<<"${classes}" >/dev/null; then
   fail 'the gVisor development tier is installed on a production cluster'
 fi
@@ -225,5 +227,88 @@ for denied in "get secrets -n ${NAMESPACE}" "get secrets -n ${SERVICE_NS}" "crea
   fi
 done
 pass control_plane_rbac
+
+# Admission (ADR-060): the sandbox namespace enforces baseline Pod Security,
+# and the cluster admits from the service's account only the driver's and
+# the backend's own manifests, as tests/admission evaluates them.
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+readonly ROOT_DIR FIXTURES="${ROOT_DIR}/tests/admission/fixtures"
+kubectl get namespace "${NAMESPACE}" -o json |
+  jq -e '.metadata.labels["pod-security.kubernetes.io/enforce"] == "baseline"' >/dev/null ||
+  fail "namespace ${NAMESPACE} does not enforce the baseline Pod Security Standard"
+expected="$(kubectl create --dry-run=client -o json -f "${ROOT_DIR}/deploy/service/admission.yaml")"
+policy_shape='.spec | {failurePolicy, paramKind, matchConditions, variables, validations,
+    auditAnnotations, namespaces: .matchConstraints.namespaceSelector,
+    rules: [.matchConstraints.resourceRules[] | {apiGroups, apiVersions, operations, resources}]}'
+binding_shape='.spec | {policyName, paramRef, validationActions, namespaces: .matchResources.namespaceSelector,
+    objects: (.matchResources.objectSelector // {})}'
+shape() {
+  jq -c --arg kind "$1" --arg name "$2" "(.items // [.])[] | select(.kind == \$kind and .metadata.name == \$name) | $3"
+}
+same() {
+  local kind="$1" name="$2" filter="$3" live want
+  live="$(kubectl get "$(tr '[:upper:]' '[:lower:]' <<<"${kind}")" "${name}" -o json)" ||
+    fail "the ${kind} ${name} is missing"
+  want="$(shape "${kind}" "${name}" "${filter}" <<<"${expected}")"
+  [[ "${want}" == "{"* && "$(shape "${kind}" "${name}" "${filter}" <<<"${live}")" == "${want}" ]] ||
+    fail "the ${kind} ${name} differs from deploy/service/admission.yaml"
+}
+for name in tahiti-sandboxes tahiti-checksum-jobs tahiti-network-policies; do
+  same ValidatingAdmissionPolicy "${name}" "${policy_shape}"
+  same ValidatingAdmissionPolicyBinding "${name}" "${binding_shape}"
+  # The API server type-checks each expression against the schema of the
+  # objects it admits; a warning there is an expression that holds only
+  # while objects reach admission untyped.
+  checked=false
+  for _ in $(seq 1 30); do
+    status="$(kubectl get validatingadmissionpolicy "${name}" -o json)"
+    if jq -e '.status.observedGeneration == .metadata.generation' <<<"${status}" >/dev/null; then
+      checked=true
+      break
+    fi
+    sleep 2
+  done
+  [[ "${checked}" == true ]] || fail "the API server has not type-checked the admission policy ${name}"
+  jq -e '(.status.typeChecking.expressionWarnings // []) == []' <<<"${status}" >/dev/null ||
+    fail "the API server reports type-checking warnings for the admission policy ${name}"
+done
+# Server-side dry runs, as the service's account: its own manifests pass
+# admission (a network policy that already exists passed admission before
+# storage refused it), and each weakened one is refused by its policy.
+dry_run() {
+  kubectl -n "${NAMESPACE}" create --dry-run=server --as "${ACCOUNT}" -o name -f - 2>&1
+}
+for fixture in sandbox-ephemeral sandbox-claim job-checksum networkpolicy-isolation \
+  networkpolicy-guest-ingress networkpolicy-guest-egress; do
+  if ! answer="$(dry_run <"${FIXTURES}/${fixture}.json")" && [[ "${answer}" != *"already exists"* ]]; then
+    fail "the service's own ${fixture} is not admitted: ${answer}"
+  fi
+done
+refused() {
+  local policy="$1" fixture="$2" change="$3" answer
+  if answer="$(jq "${change}" "${FIXTURES}/${fixture}.json" | dry_run)"; then
+    fail "a ${fixture} with ${change} was admitted"
+  fi
+  [[ "${answer}" == *"ValidatingAdmissionPolicy '${policy}'"* ]] ||
+    fail "a ${fixture} with ${change} was not refused by ${policy}: ${answer}"
+}
+refused tahiti-sandboxes sandbox-claim '.spec.podTemplate.spec.runtimeClassName = "runc"'
+refused tahiti-sandboxes sandbox-claim '.spec.podTemplate.spec.containers[0].securityContext.privileged = true'
+refused tahiti-sandboxes sandbox-claim '.spec.podTemplate.spec.volumes += [{name: "host", hostPath: {path: "/"}}]'
+refused tahiti-checksum-jobs job-checksum '.spec.template.spec.containers[0].image = "docker.io/library/busybox:latest"'
+refused tahiti-checksum-jobs job-checksum \
+  '.spec.template.spec.volumes = [{name: "workspace", secret: {secretName: "tahiti-tls"}}]'
+refused tahiti-network-policies networkpolicy-isolation '.metadata.name = "allow-all" | .spec.egress = [{}]'
+# Pod Security refuses, for anyone, a pod that baseline forbids: one adding
+# SYS_ADMIN, which is otherwise valid.
+if answer="$(jq -n '{apiVersion: "v1", kind: "Pod", metadata: {name: "tahiti-pod-security-probe"},
+    spec: {containers: [{name: "probe", image: ("registry.test/probe@sha256:" + ("0" * 64)),
+      securityContext: {capabilities: {add: ["SYS_ADMIN"]}}}]}}' |
+  kubectl -n "${NAMESPACE}" create --dry-run=server -o name -f - 2>&1)"; then
+  fail "namespace ${NAMESPACE} admitted a pod adding SYS_ADMIN"
+fi
+[[ "${answer}" == *"violates PodSecurity"* ]] ||
+  fail "a pod adding SYS_ADMIN in ${NAMESPACE} was not refused by Pod Security: ${answer}"
+pass sandbox_admission
 
 jq -cn --arg mode "${MODE}" --argjson checks "${checks}" '{schema_version: 1, mode: $mode, checks: $checks, passed: true}'

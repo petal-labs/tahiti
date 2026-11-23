@@ -123,8 +123,9 @@ claim read-only.
 The pod runs as follows:
 - no service account token and no service links;
 - a read-only root filesystem;
-- every capability dropped except `DAC_READ_SEARCH`, so root can read every
-  file but change nothing;
+- every capability dropped except `DAC_OVERRIDE` (`DAC_READ_SEARCH` until
+  ADR-060), so root can read every file. Its claim and root filesystem are
+  mounted read-only, so it can change nothing;
 - `backoffLimit: 0` and a deadline;
 - the BusyBox image pinned by its index digest
   (`DEFAULT_READER_IMAGE`, overridable only with another digest-pinned
@@ -194,8 +195,8 @@ in-process Kubernetes API. It mirrors the memory backend's contract tests
 Mutation testing removed each check in turn. All 22 mutants fail the tests.
 
 `crates/tahiti-azure-disk/tests/reader_script.rs` runs `READER_SCRIPT` in
-the pinned image, as root with only `DAC_READ_SEARCH`, read-only, without
-network:
+the pinned image, as root with only `DAC_OVERRIDE` (ADR-060), read-only,
+without network:
 - it matches the fake cluster's reference encoding over files, directories,
   links, a FIFO, setuid and private files, and non-ASCII and whitespace
   names;

@@ -116,8 +116,11 @@ for file in "${OPERATOR_FILES[@]}"; do
     fail "${file} shows an insecure command"
   fi
 done
+# The install verifier's `refused` lines are probes the cluster must refuse
+# at admission (ADR-060), not shortcuts, so only they are exempt.
 for file in "${DEPLOY_SCRIPTS[@]}"; do
-  if grep -n -E -- "${insecure}" "${ROOT_DIR}/${file}"; then
+  if grep -n -E -- "${insecure}" "${ROOT_DIR}/${file}" |
+    grep -v -E '^[0-9]+:refused tahiti-[a-z-]+ [a-z-]+ '"'"; then
     fail "${file} takes an insecure shortcut"
   fi
 done

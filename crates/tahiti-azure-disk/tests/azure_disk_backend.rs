@@ -710,7 +710,7 @@ fn a_detached_disk_snapshot_restores_onto_replacement_compute() {
         );
         assert_eq!(
             container["securityContext"]["capabilities"],
-            json!({"drop": ["ALL"], "add": ["DAC_READ_SEARCH"]})
+            json!({"drop": ["ALL"], "add": ["DAC_OVERRIDE"]})
         );
         assert_eq!(job["spec"]["backoffLimit"], 0);
     }

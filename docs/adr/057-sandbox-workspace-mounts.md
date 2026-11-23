@@ -192,17 +192,16 @@ After recovery:
   - the `tahiti-volume-key` Secret (record key);
   - the workload identity federation for the `tahiti` service account,
     whose client ID `install-service.sh` takes.
-- **Pod security.** The sandbox namespace must admit the checksum job's
-  `DAC_READ_SEARCH` capability (ADR-056), so it cannot enforce the
-  `baseline` or `restricted` Pod Security Standard.
-- **Residual risk: no admission policy yet.** The service account can create
+- **Pod security.** The sandbox namespace enforces `baseline`, which admits
+  the checksum job's `DAC_OVERRIDE` (ADR-060).
+- **Residual risk, closed by ADR-060: no admission policy.** The service account can create
   Sandboxes, and now the checksum Jobs, in the sandbox namespace. Neither is
   restricted at admission to Tahiti's hardened templates: the driver and
   the backend render them, and the driver re-verifies Sandboxes on every
   read. A compromised control plane could already run pods there through
   Sandboxes, so Jobs add no new power. An admission policy admitting only
   the hardened sandbox template and the exact reader Job, with Pod Security
-  on the namespace, is a follow-up.
+  on the namespace, is ADR-060.
 - **The guest's view is validated live.** The guest helper runs in each
   leased sandbox (ADR-058). On AKS with Kata, the workspace probe ran
   through the helper's exec, and a replacement sandbox on another node found
@@ -210,5 +209,5 @@ After recovery:
   (`runtime/evidence/azure-2026-11-22-guest-conformance.json`).
 - **AKS ships a `runc` RuntimeClass.** Its addon manager reconciles it, so
   the production install check's "no `runc` class" rule cannot hold on AKS.
-  The driver always pins `kata-qemu`. Refusing a `runc` sandbox at admission
-  is #174.
+  The driver always pins `kata-qemu`, and the admission policy refuses a
+  `runc` sandbox, which the install check now requires instead (ADR-060).

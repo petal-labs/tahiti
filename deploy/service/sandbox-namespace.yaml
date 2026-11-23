@@ -1,0 +1,12 @@
+# The sandbox namespace (ADR-060). Pods there must meet the baseline Pod
+# Security Standard: no privilege, host namespaces, host paths, or added
+# capability outside baseline's list. Sandboxes meet restricted, and the
+# admission policies in admission.yaml pin them further; baseline is the
+# level the checksum reader's DAC_OVERRIDE needs.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: tahiti-sandboxes
+  labels:
+    pod-security.kubernetes.io/enforce: baseline
+    pod-security.kubernetes.io/enforce-version: v1.34

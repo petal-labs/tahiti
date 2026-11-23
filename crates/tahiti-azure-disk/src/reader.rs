@@ -73,8 +73,10 @@ pub(crate) fn job(name: &str, claim: &str, image: &str, deadline: Duration) -> R
                             "allowPrivilegeEscalation": false,
                             "readOnlyRootFilesystem": true,
                             // Root reads every file only through
-                            // DAC_READ_SEARCH; it can change nothing.
-                            "capabilities": {"drop": ["ALL"], "add": ["DAC_READ_SEARCH"]},
+                            // DAC_OVERRIDE, which the namespace's baseline
+                            // Pod Security level admits (ADR-060). On the
+                            // read-only claim and root, it can change nothing.
+                            "capabilities": {"drop": ["ALL"], "add": ["DAC_OVERRIDE"]},
                         },
                         "resources": {
                             "requests": {"cpu": "100m", "memory": "64Mi"},
@@ -132,5 +134,37 @@ pub(crate) fn outcome(pods: &[Pod]) -> Outcome {
         Outcome::Checksum(digest.to_owned())
     } else {
         Outcome::Failed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{DEFAULT_CHECKSUM_TIMEOUT, DEFAULT_READER_IMAGE};
+
+    /// The admission policy (ADR-060) is tested against the backend's own
+    /// checksum job, kept in `tests/admission/fixtures`, so the policy and
+    /// the template cannot drift apart. `TAHITI_UPDATE_ADMISSION_FIXTURES=1`
+    /// rewrites it.
+    #[test]
+    fn the_admission_fixture_is_the_backends_own_checksum_job() {
+        let job = super::job(
+            "tahiti-sum-0123456789abcdef",
+            "tahiti-ws-0123456789abcdef0123456789abcdef",
+            DEFAULT_READER_IMAGE,
+            DEFAULT_CHECKSUM_TIMEOUT,
+        )
+        .expect("job");
+        let rendered = format!("{}\n", serde_json::to_string_pretty(&job).expect("json"));
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/admission/fixtures/job-checksum.json");
+        if std::env::var_os("TAHITI_UPDATE_ADMISSION_FIXTURES").is_some() {
+            std::fs::create_dir_all(path.parent().expect("directory")).expect("directory");
+            std::fs::write(&path, &rendered).expect("fixture written");
+        }
+        let kept = std::fs::read_to_string(&path).unwrap_or_default();
+        assert_eq!(
+            kept, rendered,
+            "job-checksum.json differs from the backend's job; rerun with TAHITI_UPDATE_ADMISSION_FIXTURES=1"
+        );
     }
 }

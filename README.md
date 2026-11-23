@@ -60,6 +60,8 @@ cargo test -p tahiti --all-targets
 ./tests/control_plane_contract.sh
 ./tests/guest_delivery_contract.sh
 ./tests/guest_egress_contract.sh
+./tests/admission_policy_contract.sh
+(cd tests/admission && go vet ./... && go test ./...)
 cargo test -p tahiti-auth --all-targets
 cargo test -p tahiti-driver --all-targets
 cargo test -p tahiti-manager --all-targets
