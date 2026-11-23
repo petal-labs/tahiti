@@ -165,4 +165,4 @@ the other node found the same tree in `/workspace`.
   pods, and admission enforcement of the sandbox template is #174.
 - The guest forwarder, the proxy in the service, and grant registration
   are ADR-059. The bundle Secret also carries the interception authority's
-  certificate, empty without egress. Live egress in Kata is #177.
+  certificate, empty without egress. Egress passed live in Kata in #177.

@@ -187,12 +187,31 @@ exactly the two keys, and checks the service's ingress.
   admits only its port.
 - **Mutation testing:** 11 mutants of the forwarder and the service's
   egress rules each fail the tests.
+- **Live on AKS with Kata (`crates/tahiti-client/tests/live_egress.rs`,
+  `runtime/evidence/azure-2026-11-23-guest-egress.json`):**
+  - an identity without rules is refused, and nothing is created;
+  - with the shipped install, curl in the guest, configured only by the
+    environment, reached the allowed destination through the forwarder,
+    under a certificate from the lease's interception authority;
+  - a destination no rule names got the proxy's 403;
+  - by address, by name, and to the proxy without the guest's identity,
+    nothing was reached;
+  - renewal rewrote the bundle and kept its authority, and the destination
+    still answered once the rotated bundle had arrived;
+  - the lease's egress identity, replayed to the proxy, was admitted
+    before release and refused after it;
+  - a sandbox without egress had no variables and a refusing forwarder,
+    and `live_guest.rs` still found every in-guest attempt denied;
+  - the proxy's audit records each decision under the lease's subject.
 
 ## Consequences
 
 - With a proxy and rules, a sandbox that asks for `network.egress` reaches
-  its identity's allowlisted HTTPS destinations through ordinary tools.
-  Live proof on Kata is the second part of #177.
+  its identity's allowlisted HTTPS destinations through ordinary tools, as
+  proven live on Kata.
+- A guest stops within about a second of its release, so what it records
+  after release proves little. The live proof replays the lease's identity
+  instead, as a stolen bundle would.
 - ADR-021's per-grant authority becomes per lease, as above.
 - The service process now also terminates guest TLS and connects to the
   internet. Its pod reaches the network directly; its egress is not limited

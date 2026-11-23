@@ -22,8 +22,8 @@ The service creates and reaps sandboxes and serves their leases. Exec and
 file operations reach the guest helper in each leased Kata sandbox, so every
 sandbox image must provide it (ADR-058). The service also runs the egress
 proxy: a sandbox that asks for `network.egress`, of an identity with egress
-rules, reaches those destinations through it (ADR-059). Live egress in Kata
-is not yet proven (blocker B3 in [`release-blockers.md`](release-blockers.md)).
+rules, reaches those destinations through it (ADR-059), as proven on AKS
+with Kata (`runtime/evidence/azure-2026-11-23-guest-egress.json`).
 The brokers are not yet part of the service; a deployment wires them as
 described in [`configuration.md`](configuration.md).
 

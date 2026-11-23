@@ -95,5 +95,6 @@ cancellation of a detached tree, a fork storm, files, path escapes,
 in-guest egress probes, credentials, ingress, and bundle rotation and
 withdrawal. It passed on AKS with Kata
 (`runtime/evidence/azure-2026-11-22-guest-conformance.json`), with every
-in-guest egress attempt denied. Egress through a guest forwarder and the
-deployed proxy is #177.
+in-guest egress attempt denied. Egress through the guest forwarder and the
+deployed proxy passed on AKS with Kata in #177
+(`runtime/evidence/azure-2026-11-23-guest-egress.json`).
