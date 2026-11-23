@@ -106,6 +106,19 @@ assert_contains "${MANIFEST}" 'resourceNames: ["kata-qemu"]'
 assert_contains "${MANIFEST}" 'azure.workload.identity/client-id: TAHITI_WORKLOAD_IDENTITY_CLIENT_ID'
 assert_contains deploy/service/install-service.sh 'TAHITI_WORKLOAD_IDENTITY_CLIENT_ID'
 assert_contains deploy/service/config.example.json '"workspace_volumes"'
+# The installer's render leaves no placeholder in either manifest, and its
+# placeholder check does not mistake the manifest's TAHITI_ variables for one.
+placeholders="$(sed -n "s/^readonly PLACEHOLDERS='\(.*\)'$/\1/p" "${ROOT_DIR}/deploy/service/install-service.sh")"
+[[ -n "${placeholders}" ]] || fail 'install-service.sh names no placeholder pattern'
+for placeholder in TAHITI_STATE_NODE TAHITI_IMAGE_DIGEST_REFERENCE TAHITI_WORKLOAD_IDENTITY_CLIENT_ID; do
+  grep -Eq "${placeholders}" <<<"${placeholder}" || fail "the placeholder pattern misses ${placeholder}"
+done
+rendered="$(sed -e 's|TAHITI_STATE_NODE|system-node|' "${ROOT_DIR}/deploy/service/state-volume.yaml"
+  sed -e 's|TAHITI_IMAGE_DIGEST_REFERENCE|registry.test/tahiti@sha256:0|' \
+    -e 's|TAHITI_WORKLOAD_IDENTITY_CLIENT_ID|00000000-0000-0000-0000-000000000000|' "${ROOT_DIR}/${MANIFEST}")"
+if grep -Eq "${placeholders}" <<<"${rendered}"; then
+  fail 'a rendered manifest still holds a placeholder'
+fi
 # shellcheck disable=SC2016 # the pattern is the script's own text
 assert_contains deploy/service/install-service.sh '@sha256:[0-9a-f]{64}$ ]]'
 assert_contains scripts/verify-default-install.sh 'pass control_plane_rbac'

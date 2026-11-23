@@ -63,7 +63,9 @@ kubectl -n "${SERVICE_NAMESPACE}" get secret tahiti-volume-key -o json |
 sed "s|TAHITI_STATE_NODE|${NODE}|" "${ROOT_DIR}/deploy/service/state-volume.yaml" >"${work}/state-volume.yaml"
 sed -e "s|TAHITI_IMAGE_DIGEST_REFERENCE|${IMAGE}|" -e "s|TAHITI_WORKLOAD_IDENTITY_CLIENT_ID|${CLIENT_ID}|" \
   "${ROOT_DIR}/deploy/service/tahiti.yaml" >"${work}/tahiti.yaml"
-if grep -q 'TAHITI_' "${work}/state-volume.yaml" "${work}/tahiti.yaml"; then
+# Only these are placeholders: the manifest also names TAHITI_ variables.
+readonly PLACEHOLDERS='TAHITI_(STATE_NODE|IMAGE_DIGEST_REFERENCE|WORKLOAD_IDENTITY_CLIENT_ID)'
+if grep -Eq "${PLACEHOLDERS}" "${work}/state-volume.yaml" "${work}/tahiti.yaml"; then
   fail 'a manifest was not fully rendered'
 fi
 kubectl apply -f "${work}/state-volume.yaml"
