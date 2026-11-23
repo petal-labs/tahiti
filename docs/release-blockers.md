@@ -12,7 +12,7 @@ the same change.
 
 | ID | Blocker | Impact | Tracking | Owner | Status |
 | --- | --- | --- | --- | --- | --- |
-| B3 | Guest egress not proven live in Kata | The guest helper passes Phase 2 exec and file conformance in Kata (ADR-058, #79), and every in-guest egress attempt is denied. Egress through a guest forwarder and the deployed proxy, with grants registered from the manager, is not yet built or proven. | [#177](https://github.com/petal-labs/tahiti/issues/177) | Project maintainer | Open |
+| B3 | Guest egress not proven live in Kata | The guest helper passes Phase 2 exec and file conformance in Kata (ADR-058, #79). The guest forwarder, the proxy in the service, and grant registration are built and proven in process (ADR-059), but egress through them in Kata is not yet proven live. | [#177](https://github.com/petal-labs/tahiti/issues/177) | Project maintainer | Open |
 | B4 | Release artifacts not admissible or published | Release images carry no signed attestations for admission, and the Go client module is unpublished. | [#144](https://github.com/petal-labs/tahiti/issues/144) | Project maintainer | Open |
 | B5 | Fail-closed states have no operator command | Exhausted cleanup, volume deletion and key destruction, and abandoned-volume recovery need a manual, reviewed state edit. | [#145](https://github.com/petal-labs/tahiti/issues/145) | Project maintainer | Open |
 | B6 | Atomic write follow-ups | Temporary files orphaned by a helper crash, and the other ADR-016 limitations. | [#77](https://github.com/petal-labs/tahiti/issues/77) | Project maintainer | Open |

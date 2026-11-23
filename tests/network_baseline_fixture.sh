@@ -244,7 +244,7 @@ lateral --expect denied || fail 'a pod reached its bridged peer through the rule
 for peer in a b; do ip netns delete "tahiti-pod-${peer}"; done
 ip link delete tahiti-br0
 
-echo '== proxy exception: guests reach only the proxy address and port'
+echo '== proxy exception: guests reach only the proxy range or address and port'
 # An off-node proxy, routed through the host like any other destination.
 ip netns add tahiti-proxy
 ip link add tahiti-x0 type veth peer name eth0 netns tahiti-proxy
@@ -291,14 +291,14 @@ nft delete table bridge tahiti_sandbox_deny 2>/dev/null || true
 probe --expect reachable "${PROXY_OPEN[@]}" "${PROXY_CLOSED[@]}" ||
   fail 'proxy control targets are unreachable'
 for bad in '10.250.0.2' '10.250.0.2:0' '10.250.0.2:70000' '[fd00:fa::2]' 'proxy.test:3128' \
-  '10.250.0.2:3128;accept'; do
+  '10.250.0.2:3128;accept' '10.250.0.0/0:3128' '10.250.0.2/33:3128' '[fd00:fa::/0]:3128'; do
   if "${ROOT_DIR}/deploy/node/render-sandbox-deny.sh" --pod-cidr "${POD_V4}" \
     --proxy "${bad}" >/dev/null 2>&1; then
     fail "renderer accepted proxy ${bad}"
   fi
 done
 "${ROOT_DIR}/deploy/node/render-sandbox-deny.sh" --pod-cidr "${POD_V4}" --pod-cidr "${POD_V6}" \
-  --pod-interface 'tahiti-h*' --proxy 10.250.0.2:3128 --proxy '[fd00:fa::2]:3128' >"${RULESET}"
+  --pod-interface 'tahiti-h*' --proxy 10.250.0.0/30:3128 --proxy '[fd00:fa::2]:3128' >"${RULESET}"
 nft -f "${RULESET}"
 "${VERIFY}" || fail 'verifier rejected the ruleset with a proxy exception'
 probe --expect reachable "${PROXY_OPEN[@]}" || fail 'the guest cannot reach its proxy'

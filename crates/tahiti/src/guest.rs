@@ -93,12 +93,15 @@ impl GuestDelivery for KubernetesSandboxDriver {
         bundle: GuestBundle,
     ) -> DeliveryFuture<'a> {
         Box::pin(async move {
-            let bundle = bundle.to_json().map_err(|_error| DeliveryError)?;
-            self.deliver_guest_bundle(
+            let encoded = bundle.to_json().map_err(|_error| DeliveryError)?;
+            self.deliver_guest_credentials(
                 authorization,
                 target.lease_id(),
                 target.sandbox_id(),
-                &bundle,
+                &encoded,
+                bundle
+                    .egress_interception_authority_pem()
+                    .map(str::as_bytes),
                 &CancellationToken::new(),
             )
             .await

@@ -54,6 +54,8 @@ struct Active {
     binding: GuestBinding,
     not_after_unix_seconds: u64,
     config: Arc<ServerConfig>,
+    /// Whether the bundle grants egress through a proxy (ADR-059).
+    egress: bool,
 }
 
 impl GuestServer {
@@ -160,6 +162,11 @@ impl Inner {
             .filter(|remaining| *remaining > 0)
             .map(Duration::from_millis)
     }
+
+    /// Whether the current bundle grants egress.
+    fn egress(&self) -> bool {
+        self.active.read().is_ok_and(|active| active.egress)
+    }
 }
 
 impl fmt::Debug for GuestServer {
@@ -198,6 +205,9 @@ fn activate(bundle: &GuestBundle, clock: &Arc<dyn Clock>) -> Result<Active, Gues
         binding: parsed.binding,
         not_after_unix_seconds: parsed.not_after_unix_seconds,
         config: Arc::new(config),
+        egress: parsed
+            .egress
+            .is_some_and(|identity| identity.proxy().is_some()),
     })
 }
 
@@ -235,6 +245,7 @@ async fn handle(inner: &Inner, stream: TcpStream) -> Option<()> {
                     &exec,
                     version,
                     deadline,
+                    inner.egress(),
                 ),
             )
             .await

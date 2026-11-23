@@ -142,6 +142,52 @@ async fn environment_is_cleared_for_commands() {
     assert_eq!(names, ["HOME", "PATH"]);
 }
 
+/// The sorted `NAME=value` lines a command sees.
+async fn environment(fixture: &Fixture) -> Vec<String> {
+    let (termination, output) = fixture
+        .run(&request(&["/usr/bin/env"], None))
+        .await
+        .expect("run env");
+    assert_eq!(termination, ExecTermination::Exited { code: 0 });
+    let mut lines: Vec<String> = output.stdout().lines().map(str::to_owned).collect();
+    lines.sort_unstable();
+    lines
+}
+
+#[tokio::test]
+async fn commands_of_a_guest_granted_egress_find_the_forwarder_and_its_authority() {
+    let trust = std::path::Path::new("/run/tahiti/guest/interception-ca.pem");
+    let fixture = Fixture::with_egress("10.244.0.20:8444".parse().expect("proxy"), trust).await;
+    let lines = environment(&fixture).await;
+    let workspace = fixture.workspace.path.canonicalize().expect("workspace");
+    let mut expected = vec![
+        "CURL_CA_BUNDLE=/run/tahiti/guest/interception-ca.pem".to_owned(),
+        "HOME=".to_owned() + workspace.to_str().expect("utf-8"),
+        "HTTPS_PROXY=http://127.0.0.1:3128".to_owned(),
+        "NODE_EXTRA_CA_CERTS=/run/tahiti/guest/interception-ca.pem".to_owned(),
+        "PATH=/usr/local/bin:/usr/bin:/bin".to_owned(),
+        "REQUESTS_CA_BUNDLE=/run/tahiti/guest/interception-ca.pem".to_owned(),
+        "SSL_CERT_FILE=/run/tahiti/guest/interception-ca.pem".to_owned(),
+        "https_proxy=http://127.0.0.1:3128".to_owned(),
+    ];
+    expected.sort_unstable();
+    assert_eq!(lines, expected);
+
+    // A rotated bundle without egress withdraws the variables with it.
+    let (plain, _credential) = fixture
+        .issuer
+        .issue(&fixture.manager, &fixture.owner, &fixture.target)
+        .expect("issue")
+        .into_parts();
+    fixture.server.rotate(&plain).expect("rotate");
+    let names: Vec<String> = environment(&fixture)
+        .await
+        .iter()
+        .filter_map(|line| line.split_once('=').map(|(name, _value)| name.to_owned()))
+        .collect();
+    assert_eq!(names, ["HOME", "PATH"]);
+}
+
 #[tokio::test]
 async fn malformed_argv_is_rejected() {
     let fixture = Fixture::new().await;

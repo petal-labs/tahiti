@@ -352,3 +352,46 @@ fn rules_are_validated_and_bounded() {
         .collect();
     assert!(ResolvingPolicy::new(many_rules, Arc::new(StaticResolver::default())).is_err());
 }
+
+#[tokio::test]
+async fn a_run_scoped_rule_admits_only_that_run() {
+    let resolver = StaticResolver::default().with("api.example.com", &[PUBLIC_V4]);
+    let policy = ResolvingPolicy::new(
+        vec![
+            AllowRule::new("api.example.com", &[443])
+                .expect("rule")
+                .for_run("tenant-a", "workspace-a", "run-a")
+                .expect("scope"),
+        ],
+        Arc::new(resolver),
+    )
+    .expect("policy");
+    let destination = Destination::parse("api.example.com:443").expect("destination");
+    let decide = |tenant: &'static str, workspace: &'static str, run: &'static str| {
+        let subject = EgressSubject::new(tenant, workspace, run, "sandbox-1", "lease-1");
+        let policy = &policy;
+        let destination = &destination;
+        async move { policy.decide(&subject, destination).await.decision() }
+    };
+    assert!(matches!(
+        decide("tenant-a", "workspace-a", "run-a").await,
+        PolicyDecision::Allow(_)
+    ));
+    for (tenant, workspace, run) in [
+        ("tenant-a", "workspace-a", "run-b"),
+        ("tenant-a", "workspace-b", "run-a"),
+        ("tenant-b", "workspace-a", "run-a"),
+    ] {
+        assert_eq!(
+            decide(tenant, workspace, run).await,
+            PolicyDecision::Deny(DenyReason::NotAllowed),
+            "{tenant}/{workspace}/{run}"
+        );
+    }
+    assert!(
+        AllowRule::new("api.example.com", &[443])
+            .expect("rule")
+            .for_run("tenant-a", "workspace-a", "")
+            .is_err()
+    );
+}

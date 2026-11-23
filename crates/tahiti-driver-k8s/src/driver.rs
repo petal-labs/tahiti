@@ -17,8 +17,10 @@ use crate::{
     },
     config::KubernetesDriverConfig,
     guest::{
-        GUEST_INGRESS_POLICY_NAME, MAX_GUEST_BUNDLE_BYTES, bundle_labels, bundle_secret_for_lease,
-        guest_address, is_guest_ingress, render_bundle_secret, render_guest_ingress_policy,
+        GUEST_EGRESS_POLICY_NAME, GUEST_INGRESS_POLICY_NAME, MAX_GUEST_BUNDLE_BYTES,
+        MAX_INTERCEPTION_AUTHORITY_BYTES, bundle_labels, bundle_secret_for_lease, guest_address,
+        is_guest_egress, is_guest_ingress, render_bundle_secret, render_guest_egress_policy,
+        render_guest_ingress_policy,
     },
     manifest::{
         ISOLATION_POLICY_NAME, LEASE_LABEL, is_hardened, is_isolating, label_value, owner_labels,
@@ -41,6 +43,8 @@ pub struct KubernetesSandboxDriver {
     audit: Arc<dyn RuntimeAuditSink>,
     profile: RuntimeProfile,
     manager_namespace: String,
+    /// The egress proxy's port on the service's pods, when it runs one.
+    guest_egress_port: Option<u16>,
 }
 
 impl KubernetesSandboxDriver {
@@ -71,6 +75,7 @@ impl KubernetesSandboxDriver {
             audit,
             profile: config.runtime_profile(),
             manager_namespace: config.manager_namespace().to_owned(),
+            guest_egress_port: config.guest_egress_port(),
         }
     }
 
@@ -126,7 +131,14 @@ impl KubernetesSandboxDriver {
             audit,
             profile,
             manager_namespace: crate::config::DEFAULT_MANAGER_NAMESPACE.to_owned(),
+            guest_egress_port: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn with_guest_egress_port(mut self, port: u16) -> Self {
+        self.guest_egress_port = Some(port);
+        self
     }
 
     #[cfg(test)]
@@ -148,7 +160,8 @@ impl KubernetesSandboxDriver {
     pub async fn preflight(&self) -> Result<(), DriverError> {
         self.verify_runtime(PREFLIGHT_RESOURCE).await?;
         self.ensure_isolation().await?;
-        self.ensure_guest_ingress().await
+        self.ensure_guest_ingress().await?;
+        self.ensure_guest_egress().await
     }
 
     /// Proves the profile's `RuntimeClass` is backed by its handler and
@@ -205,6 +218,39 @@ impl KubernetesSandboxDriver {
         }
     }
 
+    /// With an egress proxy, creates its guest egress policy if it is
+    /// missing and verifies it exactly; a weakened one is never repaired.
+    async fn ensure_guest_egress(&self) -> Result<(), DriverError> {
+        let Some(port) = self.guest_egress_port else {
+            return Ok(());
+        };
+        match self
+            .policies
+            .create(render_guest_egress_policy(&self.manager_namespace, port))
+            .await
+        {
+            Ok(_created) => Ok(()),
+            Err(ApiError::AlreadyExists) => self.verify_guest_egress().await,
+            Err(error) => Err(map_isolation_error(error)),
+        }
+    }
+
+    async fn verify_guest_egress(&self) -> Result<(), DriverError> {
+        let Some(port) = self.guest_egress_port else {
+            return Ok(());
+        };
+        let policy = self
+            .policies
+            .get(GUEST_EGRESS_POLICY_NAME)
+            .await
+            .map_err(map_isolation_error)?;
+        if is_guest_egress(&policy, &self.manager_namespace, port) {
+            Ok(())
+        } else {
+            Err(DriverError::internal())
+        }
+    }
+
     async fn verify_guest_ingress(&self) -> Result<(), DriverError> {
         let policy = self
             .policies
@@ -234,14 +280,46 @@ impl KubernetesSandboxDriver {
         bundle: &[u8],
         cancellation: &CancellationToken,
     ) -> Result<(), DriverError> {
+        self.deliver_guest_credentials(
+            authorization,
+            lease_id,
+            sandbox_id,
+            bundle,
+            None,
+            cancellation,
+        )
+        .await
+    }
+
+    /// Like [`KubernetesSandboxDriver::deliver_guest_bundle`], and with egress
+    /// also writes the interception authority's certificate beside the
+    /// bundle, where the guest's tools are told to trust it (ADR-059).
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`KubernetesSandboxDriver::deliver_guest_bundle`], and
+    /// invalid-request for an oversized authority.
+    pub async fn deliver_guest_credentials(
+        &self,
+        authorization: &AuthorizationContext,
+        lease_id: &str,
+        sandbox_id: &str,
+        bundle: &[u8],
+        interception_authority: Option<&[u8]>,
+        cancellation: &CancellationToken,
+    ) -> Result<(), DriverError> {
         check_cancelled(cancellation)?;
-        if bundle.is_empty() || bundle.len() > MAX_GUEST_BUNDLE_BYTES {
+        let authority = interception_authority.unwrap_or_default();
+        if bundle.is_empty()
+            || bundle.len() > MAX_GUEST_BUNDLE_BYTES
+            || authority.len() > MAX_INTERCEPTION_AUTHORITY_BYTES
+        {
             return Err(DriverError::invalid_request());
         }
         let target = leased_target(authorization, lease_id, sandbox_id)?;
         let labels = bundle_labels(&owner_labels(&target), lease_id);
         self.secrets
-            .put(render_bundle_secret(&labels, lease_id, bundle))
+            .put(render_bundle_secret(&labels, lease_id, bundle, authority))
             .await
             .map_err(map_api_error)
     }
@@ -278,6 +356,7 @@ impl KubernetesSandboxDriver {
         }
         self.verify_isolation().await?;
         self.verify_guest_ingress().await?;
+        self.verify_guest_egress().await?;
         guest_address(&resource).ok_or_else(DriverError::internal)
     }
 
@@ -370,6 +449,7 @@ impl KubernetesSandboxDriver {
         self.verify_runtime(&reconciliation_name(&target)).await?;
         self.ensure_isolation().await?;
         self.ensure_guest_ingress().await?;
+        self.ensure_guest_egress().await?;
         check_cancelled(cancellation)?;
         let result = self.api.create(manifest).await;
         check_cancelled(cancellation)?;

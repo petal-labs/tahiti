@@ -30,5 +30,10 @@
     "record_key": "/etc/tahiti-volume-key/record.key",
     "roots": "/etc/tahiti-volumes/roots.pem",
     "audit": "/var/lib/tahiti/volume.jsonl"
+  },
+  "egress": {
+    "listen": "0.0.0.0:8444",
+    "roots": "/etc/tahiti-volumes/roots.pem",
+    "audit": "/var/lib/tahiti/egress.jsonl"
   }
 }

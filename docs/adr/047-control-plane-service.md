@@ -133,8 +133,8 @@ audits, how the data plane reaches a guest, and when it reconciles.
   each accept leases.
 - On Kubernetes, the data plane reaches each sandbox's guest helper
   (ADR-058). Its live conformance in Kata is #79.
-- The egress proxy is not wired into the service. Its guest forwarder and
-  deployment are #177 (B3).
+- The service runs the egress proxy and registers each lease's grant with
+  it (ADR-059). Live egress in Kata is #177 (B3).
 - The deployment is one `Recreate` replica on a system node under the
   restricted Pod Security Standard. Its account may only create, read, and
   delete Sandboxes, read or create the isolation policy, and read the

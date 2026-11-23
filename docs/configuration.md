@@ -34,13 +34,14 @@ document.
 | `listen` | A socket address, such as `0.0.0.0:8443` |
 | `tls.certificate_chain`, `tls.private_key` | PEM files for the server's TLS 1.3 identity |
 | `tls.client_ca` | PEM CA that issues workload certificates. Every caller needs a certificate under it: mutual TLS is not optional. |
-| `identities` | 1 to `MAX_IDENTITIES` (10,000) bindings of `principal` (a SPIFFE ID, the workload certificate's only URI SAN) to `tenant`, `workspace`, and `run` identifiers. Principals are unique. |
+| `identities` | 1 to `MAX_IDENTITIES` (10,000) bindings of `principal` (a SPIFFE ID, the workload certificate's only URI SAN) to `tenant`, `workspace`, and `run` identifiers. Principals are unique. Each binding may list `egress` rules, `{"host", "ports"}`: an exact name or `*.suffix` and 1 to 16 ports, at most `MAX_EGRESS_RULES_PER_IDENTITY` (32) per binding and 256 in all, applying only to that binding's tenant, workspace, and run. Only a binding with rules gets egress, and only for a sandbox that asks for `network.egress` (ADR-059). |
 | `leases.duration_ms` | `MIN_LEASE_DURATION_MS` (1 second) to 24 hours. Every grant and renewal lasts exactly this long. Suggested: 900,000 (15 minutes). |
 | `reconcile.interval_ms` | `MIN_RECONCILE_INTERVAL_MS` (100 ms) to `MAX_RECONCILE_INTERVAL_MS` (60 s). Suggested: 5,000. |
 | `state.path` | The `FileStateStore` file |
 | `audit.control`, `audit.lifecycle`, `audit.exec`, `audit.runtime` | Four distinct append-only, owner-only JSONL files |
 | `kubernetes.namespace` | The sandbox namespace, a DNS label. The runtime is always the production Kata profile; no field selects another. |
 | `workspace_volumes` | Required in production (ADR-057). Five absolute paths: `disk_catalog` (the `DiskCatalog`, whose `namespace` must equal `kubernetes.namespace`), `key_catalog` (the `KeyCatalog`), `record_key` (the `RecordKey` file), `roots` (a PEM bundle trusted for Key Vault and Entra), and `audit` (a fifth append-only JSONL stream for volume decisions). Keys resolve through AKS workload identity. Without the section, sandboxes get an ephemeral workspace, which production refuses. |
+| `egress` | The in-process egress proxy (ADR-059): `listen`, a socket address with a non-zero port, such as `0.0.0.0:8444`; `roots`, a PEM bundle the proxy verifies destinations against; and `audit`, a distinct append-only JSONL stream of egress decisions. Guests reach it at the pod address in `TAHITI_POD_IP`, without which it does not start. Rules without this section are refused. |
 
 Every path is absolute, with no `.` or `..` component, and no two paths name
 the same file. At startup the service proves its TLS material, its identity
@@ -87,12 +88,13 @@ has reaped it ([`recovery.md`](recovery.md)).
 
 | Setting | Bounds |
 | --- | --- |
-| `AllowRule::new(pattern, ports)` | An exact name, or a `*.suffix` pattern, with up to `MAX_RULE_PORTS` (16) ports. Scope it with `for_tenant` or `for_workspace`. An unscoped rule applies to every tenant. |
+| `AllowRule::new(pattern, ports)` | An exact name, or a `*.suffix` pattern, with up to `MAX_RULE_PORTS` (16) ports. Scope it with `for_tenant`, `for_workspace`, or `for_run`. An unscoped rule applies to every tenant. The service scopes each identity's rules with `for_run`. |
 | Rules per policy | `MAX_RULES` (256) |
 | Resolution | On the proxy only. `DEFAULT_RESOLVE_TIMEOUT` (2 s). At most `MAX_RESOLVED_ADDRESSES` (32). One non-public address denies the whole answer. IP literals are never allowed. |
 | Redirects | Up to `MAX_REDIRECTS` (10), each re-authorized. Locations up to `MAX_LOCATION_BYTES` (2,048). |
 | `EgressLimits` default, per workspace | 1,000 requests and 1 GiB per hour; 16 concurrent tunnels; each tunnel open at most 10 minutes. Windows up to `MAX_QUOTA_WINDOW` (7 days), tunnels up to `MAX_TUNNEL_DURATION` (24 hours), up to `MAX_WORKSPACE_OVERRIDES` (1,024). |
-| Proxy | Up to `MAX_PROXY_CONNECTIONS` (256). Request heads up to `MAX_HEAD_BYTES` (8 KiB) and `MAX_HEADERS` (64). Every request needs a guest identity bound to a live lease (ADR-019). |
+| Proxy | Up to `MAX_PROXY_CONNECTIONS` (256). Request heads up to `MAX_HEAD_BYTES` (8 KiB) and `MAX_HEADERS` (64). Every request needs a guest identity bound to a live lease (ADR-019). Its server certificate is rotated every `PROXY_ROTATION_INTERVAL` (5 minutes). |
+| Guest forwarder | `127.0.0.1:FORWARDER_PORT` (3128) in every guest. Up to `MAX_FORWARDED_CONNECTIONS` (64). `CONNECT` heads up to `MAX_FORWARDED_HEAD_BYTES` (8 KiB) and 64 lines, within `FORWARD_TIMEOUT` (5 s), which also bounds reaching the proxy. |
 
 Scope every rule to a workspace unless the destination is intended for every
 tenant. The red-team probe `RT-NET-001` fails on tenant-blind rules.

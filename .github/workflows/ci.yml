@@ -89,6 +89,8 @@ jobs:
         run: ./tests/workspace_mount_contract.sh
       - name: Verify guest helper delivery contract
         run: ./tests/guest_delivery_contract.sh
+      - name: Verify guest egress contract
+        run: ./tests/guest_egress_contract.sh
 
   format:
     name: Format

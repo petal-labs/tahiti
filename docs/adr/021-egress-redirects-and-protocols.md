@@ -38,7 +38,9 @@ work unchanged. The proxy never relays raw bytes, however. For an approved
 ### Interception authority
 
 Each egress grant gets its own CA, generated at issue time and valid no longer
-than the grant. Its key lives only in manager and proxy memory. The guest's
+than the grant. ADR-059 amends this: a lease keeps one CA across its
+renewals, valid until the issuing authority expires, so a rotated bundle
+never changes what the guest trusts. Leaves still end with their grant. Its key lives only in manager and proxy memory. The guest's
 bundle carries only its certificate (`EgressIdentity::interception_authority`),
 for the guest's trust store. Another lease's CA never vouches for this
 lease's leaves.
@@ -111,9 +113,9 @@ test.
 
 ## Consequences
 
-Guests must trust their interception authority, for example with
-`SSL_CERT_FILE` or the system store in the guest image. The guest forwarder
-work in #177 installs it. Certificate pinning in guest tools fails
+Guests must trust their interception authority. Since ADR-059 the bundle
+Secret mounts it at `/run/tahiti/guest/interception-ca.pem`, and exec names
+it in `SSL_CERT_FILE` and the other common trust variables. Certificate pinning in guest tools fails
 by design, and HTTP/2 and WebSockets are unavailable. Because every request
 and response passes through the proxy, request-level accounting (#24) can be
 added there.

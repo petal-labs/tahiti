@@ -93,7 +93,7 @@ others="$(kubectl -n "${NAMESPACE}" get secrets -o json | jq '[.items[] | select
     .type == "Opaque"
     and (.metadata.name | test("^tahiti-guest-[0-9a-f]{32}$"))
     and .metadata.labels["app.kubernetes.io/managed-by"] == "tahiti"
-    and ((.data // {}) | keys) == ["bundle.json"]) | not)] | length')"
+    and ((.data // {}) | keys) == ["bundle.json", "interception-ca.pem"]) | not)] | length')"
 [[ "${others}" -eq 0 ]] || fail "namespace ${NAMESPACE} holds ${others} secret(s) that are not guest bundles"
 bindings="$(
   {
@@ -117,7 +117,16 @@ jq -e 'all(.items[];
         from: [{
           namespaceSelector: {matchLabels: {"kubernetes.io/metadata.name": "tahiti-system"}},
           podSelector: {matchLabels: {"app.kubernetes.io/name": "tahiti"}}}],
-        ports: [{protocol: "TCP", port: 7443}]}]))' <<<"${policies}" >/dev/null ||
+        ports: [{protocol: "TCP", port: 7443}]}])
+    or (.metadata.name == "tahiti-guest-egress"
+      and .spec.podSelector == {matchLabels: {"app.kubernetes.io/managed-by": "tahiti"}}
+      and .spec.policyTypes == ["Egress"]
+      and ((.spec.ingress // []) | length) == 0
+      and .spec.egress == [{
+        to: [{
+          namespaceSelector: {matchLabels: {"kubernetes.io/metadata.name": "tahiti-system"}},
+          podSelector: {matchLabels: {"app.kubernetes.io/name": "tahiti"}}}],
+        ports: [{protocol: "TCP", port: 8444}]}]))' <<<"${policies}" >/dev/null ||
   fail "namespace ${NAMESPACE} has a network policy that allows other traffic"
 # A pod mounts no secret but the guest bundle named by its own lease.
 if jq -e '[.items[] | select(.spec.hostNetwork == true or any(.spec.volumes[]?; has("hostPath"))
@@ -165,6 +174,18 @@ for node in ${service_nodes}; do
     fail 'the tahiti service runs on a sandbox node'
   fi
 done
+# Callers reach only the protocol port, and only Tahiti sandboxes reach the
+# egress proxy's (ADR-059).
+kubectl -n "${SERVICE_NS}" get networkpolicy tahiti-ingress -o json | jq -e '
+    .spec.podSelector == {matchLabels: {"app.kubernetes.io/name": "tahiti"}}
+    and .spec.policyTypes == ["Ingress"]
+    and .spec.ingress == [
+      {ports: [{protocol: "TCP", port: 8443}]},
+      {from: [{
+          namespaceSelector: {matchLabels: {"kubernetes.io/metadata.name": "tahiti-sandboxes"}},
+          podSelector: {matchLabels: {"app.kubernetes.io/managed-by": "tahiti"}}}],
+        ports: [{protocol: "TCP", port: 8444}]}]' >/dev/null ||
+  fail 'the tahiti service is reachable on another port or from other pods'
 pass control_plane_service
 
 # Its API entitlements are exactly the driver's and the workspace volumes':

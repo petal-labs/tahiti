@@ -259,6 +259,43 @@ fn retention_overflow_does_not_commit_the_acquisition() {
     assert_eq!(status.code(), ManagerErrorCode::NotFound);
 }
 
+#[test]
+fn a_leases_spec_is_found_only_by_its_owner_while_it_is_active() {
+    let clock = FakeClock::new(1_000);
+    let manager = LeaseManager::open(MemoryStateStore::new(), clock.clone()).expect("open manager");
+    let owner = authorization_until("tenant-a", "workspace-a", "run-a", 100_000);
+    let other = authorization_until("tenant-b", "workspace-b", "run-b", 100_000);
+    let mut scoped = spec("sandbox-1", "image@sha256:111");
+    scoped.scopes = vec!["network.egress".to_owned()];
+    manager
+        .acquire_idempotent(
+            &owner,
+            &IdempotentAcquireRequest::new("key-1", "lease-1", scoped.clone(), 500)
+                .expect("request"),
+        )
+        .expect("acquire");
+    let target = LeaseTarget::new("lease-1", "sandbox-1").expect("target");
+
+    assert_eq!(
+        manager.lease_spec(&owner, &target).expect("spec"),
+        Some(scoped)
+    );
+    assert_eq!(manager.lease_spec(&other, &target).expect("foreign"), None);
+    let elsewhere = LeaseTarget::new("lease-2", "sandbox-1").expect("target");
+    assert_eq!(
+        manager.lease_spec(&owner, &elsewhere).expect("other lease"),
+        None
+    );
+
+    // A renewal keeps it; an ended lease has none.
+    clock.set(1_400);
+    manager.renew(&owner, &target, 500).expect("renew");
+    clock.set(1_800);
+    assert!(manager.lease_spec(&owner, &target).expect("spec").is_some());
+    manager.release(&owner, &target).expect("release");
+    assert_eq!(manager.lease_spec(&owner, &target).expect("released"), None);
+}
+
 fn request(
     key: &str,
     lease_id: &str,

@@ -11,6 +11,7 @@ mod egress;
 mod error;
 mod exec;
 mod files;
+mod forwarder;
 mod issuer;
 mod server;
 mod shim;
@@ -37,6 +38,10 @@ pub use exec::{
     EXEC_SCOPE, ExecConfig, ExecLimits, ExecTermination, MAX_OUTPUT_BYTES, OutputStream,
 };
 pub use files::{FS_READ_SCOPE, FS_WRITE_SCOPE};
+pub use forwarder::{
+    EgressForwarder, FORWARD_TIMEOUT, FORWARDER_PORT, MAX_FORWARDED_CONNECTIONS,
+    MAX_FORWARDED_HEAD_BYTES,
+};
 pub use issuer::{
     GuestCredentialIssuer, IssuedCredentials, MAX_AUTHORITY_LIFETIME_MS,
     MAX_CREDENTIAL_LIFETIME_MS, ManagerCredential,

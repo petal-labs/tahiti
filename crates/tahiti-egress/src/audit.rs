@@ -1,7 +1,10 @@
 use std::{
     error::Error,
     fmt,
+    fs::OpenOptions,
+    io::Write as _,
     net::{IpAddr, SocketAddr},
+    path::{Path, PathBuf},
     sync::{Mutex, PoisonError},
 };
 
@@ -337,9 +340,121 @@ impl EgressAuditSink for MemoryEgressAuditSink {
     }
 }
 
+/// Largest encoded egress record a file sink writes.
+const MAX_FILE_EVENT_BYTES: usize = 16_384;
+
+/// Append-only JSON Lines sink that flushes each decision to an owner-only
+/// file, as the service's other audit streams do.
+pub struct FileEgressAuditSink {
+    path: PathBuf,
+    write_lock: Mutex<()>,
+}
+
+impl FileEgressAuditSink {
+    #[must_use]
+    pub fn new(path: impl AsRef<Path>) -> Self {
+        Self {
+            path: path.as_ref().to_owned(),
+            write_lock: Mutex::new(()),
+        }
+    }
+}
+
+impl EgressAuditSink for FileEgressAuditSink {
+    fn record(&self, event: &EgressAuditEvent) -> Result<(), EgressAuditError> {
+        let mut encoded = serde_json::to_vec(event).map_err(|_error| EgressAuditError)?;
+        if encoded.len() > MAX_FILE_EVENT_BYTES {
+            return Err(EgressAuditError);
+        }
+        encoded.push(b'\n');
+        let _guard = self.write_lock.lock().map_err(|_error| EgressAuditError)?;
+        let mut options = OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&self.path)
+            .map_err(|_error| EgressAuditError)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(|_error| EgressAuditError)?;
+        }
+        file.write_all(&encoded)
+            .map_err(|_error| EgressAuditError)?;
+        file.sync_all().map_err(|_error| EgressAuditError)
+    }
+}
+
+impl fmt::Debug for FileEgressAuditSink {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("FileEgressAuditSink { path: redacted }")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn denied_at(at_unix_ms: u64) -> EgressAuditEvent {
+        EgressAuditEvent {
+            decision: EgressDecision::DeniedByPolicy,
+            subject: None,
+            destination: Some("blocked.example.test:443".to_owned()),
+            resolved: Vec::new(),
+            pinned: None,
+            redirect_denial: None,
+            protocol_denial: None,
+            tunnel: None,
+            request: None,
+            quota: None,
+            at_unix_ms,
+        }
+    }
+
+    #[test]
+    fn the_file_sink_appends_one_owner_only_line_per_decision() {
+        let directory = std::env::temp_dir().join(format!(
+            "tahiti-egress-audit-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        std::fs::create_dir_all(&directory).expect("directory");
+        let path = directory.join("egress.jsonl");
+        let sink = FileEgressAuditSink::new(&path);
+        sink.record(&denied_at(1)).expect("first");
+        sink.record(&denied_at(2)).expect("second");
+        let text = std::fs::read_to_string(&path).expect("read");
+        let lines: Vec<serde_json::Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("json line"))
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["at_unix_ms"], 1);
+        assert_eq!(lines[1]["decision"], "denied_by_policy");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path)
+                .expect("metadata")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        assert_eq!(
+            format!("{sink:?}"),
+            "FileEgressAuditSink { path: redacted }"
+        );
+
+        // A stream that cannot be written refuses, so the request fails closed.
+        let unwritable = FileEgressAuditSink::new(directory.join("missing").join("egress.jsonl"));
+        assert_eq!(unwritable.record(&denied_at(3)), Err(EgressAuditError));
+        std::fs::remove_dir_all(&directory).expect("clean up");
+    }
 
     /// The external audit record schema (ADR-049). A request carries its
     /// redacted path only: no query, header, or body.

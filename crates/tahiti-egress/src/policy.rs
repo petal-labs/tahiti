@@ -117,13 +117,15 @@ enum HostPattern {
 }
 
 /// One allowlisted destination: an exact host or `*.suffix`, explicit
-/// ports, and optionally a tenant or tenant and workspace scope.
+/// ports, and optionally a tenant, a tenant and workspace, or a tenant,
+/// workspace, and run scope.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AllowRule {
     pattern: HostPattern,
     ports: Vec<u16>,
     tenant: Option<String>,
     workspace: Option<String>,
+    run: Option<String>,
 }
 
 impl AllowRule {
@@ -155,6 +157,7 @@ impl AllowRule {
             ports: ports.to_vec(),
             tenant: None,
             workspace: None,
+            run: None,
         })
     }
 
@@ -179,6 +182,24 @@ impl AllowRule {
         Ok(self)
     }
 
+    /// Restricts the rule to one run of one workspace, the scope of one
+    /// workload identity binding (ADR-059).
+    ///
+    /// # Errors
+    ///
+    /// Rejects an empty or oversized tenant, workspace, or run.
+    pub fn for_run(
+        mut self,
+        tenant: &str,
+        workspace: &str,
+        run: &str,
+    ) -> Result<Self, InvalidRule> {
+        self.tenant = Some(scope(tenant)?);
+        self.workspace = Some(scope(workspace)?);
+        self.run = Some(scope(run)?);
+        Ok(self)
+    }
+
     fn matches(&self, subject: &EgressSubject, name: &str, port: u16) -> bool {
         let host = match &self.pattern {
             HostPattern::Exact(exact) => exact == name,
@@ -193,6 +214,7 @@ impl AllowRule {
                 .workspace
                 .as_deref()
                 .is_none_or(|workspace| workspace == subject.workspace())
+            && self.run.as_deref().is_none_or(|run| run == subject.run())
     }
 }
 

@@ -1,19 +1,27 @@
 //! Unprivileged guest helper serving the authenticated manager channel.
 
 use std::{
-    ffi::OsString, fmt, io::Write as _, net::SocketAddr, path::PathBuf, process::ExitCode,
+    ffi::OsString,
+    fmt,
+    io::Write as _,
+    net::{Ipv4Addr, SocketAddr},
+    path::PathBuf,
+    process::ExitCode,
     time::Duration,
 };
 
 use tahiti_guest_channel::{
-    ExecConfig, GuestBundle, GuestChannelError, GuestServer, SHIM_FLAG, StartupEnvironment,
-    exec_shim_main,
+    EgressForwarder, ExecConfig, FORWARDER_PORT, GuestBundle, GuestChannelError, GuestServer,
+    SHIM_FLAG, StartupEnvironment, exec_shim_main,
 };
 use tahiti_manager::SystemClock;
 use tokio::net::TcpListener;
 
 /// How often the bundle file is re-read so rotated credentials take effect.
 const RELOAD_INTERVAL: Duration = Duration::from_secs(30);
+/// The interception authority's certificate, delivered beside the bundle
+/// (ADR-059).
+const INTERCEPTION_AUTHORITY_FILE: &str = "interception-ca.pem";
 
 enum Failure {
     Usage,
@@ -63,13 +71,26 @@ fn run(args: Vec<OsString>) -> Result<(), Failure> {
     StartupEnvironment::current().verify_unprivileged()?;
     let bundle = GuestBundle::load(&bundle_path)?;
     let shim = std::env::current_exe().map_err(|_error| Failure::Runtime)?;
-    let exec = ExecConfig::new(&workspace, &shim)?;
+    let trust = bundle_path
+        .parent()
+        .ok_or(Failure::Usage)?
+        .join(INTERCEPTION_AUTHORITY_FILE);
+    let exec = ExecConfig::new(&workspace, &shim)?.with_egress_trust(&trust);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|_error| Failure::Runtime)?;
     runtime.block_on(async move {
         let server = GuestServer::with_exec(&bundle, exec, SystemClock)?;
+        let forwarder = EgressForwarder::new(&bundle, SystemClock);
+        // Bound before any command runs, so no workload can take the port.
+        // Without it, egress is refused and the channel still serves.
+        if let Ok(local) =
+            TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, FORWARDER_PORT))).await
+        {
+            let forwarding = forwarder.clone();
+            tokio::spawn(async move { forwarding.serve(local).await });
+        }
         let listener = TcpListener::bind(listen)
             .await
             .map_err(|_error| Failure::Listener)?;
@@ -81,8 +102,10 @@ fn run(args: Vec<OsString>) -> Result<(), Failure> {
                 interval.tick().await;
                 // An unreadable or invalid replacement keeps the current bundle,
                 // which still fails closed at its own expiry.
-                if let Ok(next) = GuestBundle::load(&bundle_path) {
-                    let _rejected = reloader.rotate(&next);
+                if let Ok(next) = GuestBundle::load(&bundle_path)
+                    && reloader.rotate(&next).is_ok()
+                {
+                    let _rejected = forwarder.rotate(&next);
                 }
             }
         });

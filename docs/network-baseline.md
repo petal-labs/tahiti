@@ -40,8 +40,11 @@ The installer:
 
 When the egress proxy (ADR-019) is deployed, add `--proxy <ip:port>` (IPv4
 or `[IPv6]:port`, up to four) to admit TCP from sandbox pods to exactly that
-address and port, plus its established replies. Run the proxy off sandbox
-nodes.
+address and port, plus its established replies. The tahiti service runs the
+proxy in its own pod (ADR-059), whose address changes, so `--proxy` also
+takes the system nodes' pod range and the port,
+`--proxy <system-node-pod-cidr>:8444`. A range is never `/0` and never
+admits a sandbox pod. Run the proxy off sandbox nodes.
 
 Add `--manager <cidr>` (up to four) with the pod ranges of the system nodes
 the tahiti service runs on. It admits TCP from those ranges to exactly the

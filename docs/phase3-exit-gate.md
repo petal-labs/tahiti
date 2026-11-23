@@ -100,6 +100,6 @@ The fixtures run the shipped ruleset and the real proxy in Linux network
 namespaces, not on a Kubernetes node with a CNI and Kata. The live
 counterparts are the opt-in `live_egress` test (#20), guest live conformance
 (`live_guest.rs`, #79), which found every in-guest egress attempt denied, and
-live guest egress (#177). #177 installs the guest forwarder and the
-interception authority in the guest image, and registers grants from the
-manager.
+live guest egress (#177). The guest forwarder, the interception authority
+beside the bundle, the proxy in the service, and grant registration are
+ADR-059; #177's second part proves them live in Kata.

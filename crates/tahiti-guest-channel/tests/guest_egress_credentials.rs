@@ -8,6 +8,7 @@ use tahiti_manager::{FakeClock, LeaseManager, LeaseRequest, LeaseTarget, MemoryS
 const NOW_MS: u64 = 1_800_000_000_000;
 
 struct Fixture {
+    clock: FakeClock,
     manager: LeaseManager<MemoryStateStore, FakeClock>,
     issuer: GuestCredentialIssuer<FakeClock>,
     owner: AuthorizationContext,
@@ -34,7 +35,8 @@ fn fixture() -> Fixture {
         .expect("acquire");
     Fixture {
         manager,
-        issuer: GuestCredentialIssuer::new(clock).expect("issuer"),
+        issuer: GuestCredentialIssuer::new(clock.clone()).expect("issuer"),
+        clock,
         owner,
         target: LeaseTarget::new("lease-1", "sandbox-1").expect("target"),
     }
@@ -214,4 +216,151 @@ fn each_egress_grant_has_its_own_interception_authority() {
             .is_err(),
         "no leaves once the grant has expired"
     );
+}
+
+fn leaf_chains_to(
+    leaf: &rustls_pki_types::CertificateDer<'static>,
+    authority_pem: &str,
+    now_ms: u64,
+) -> bool {
+    use rustls_pki_types::pem::PemObject as _;
+    let authority = rustls_pki_types::CertificateDer::from_pem_slice(authority_pem.as_bytes())
+        .expect("authority");
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(authority).expect("root");
+    rustls::client::WebPkiServerVerifier::builder_with_provider(
+        std::sync::Arc::new(roots),
+        std::sync::Arc::new(rustls::crypto::ring::default_provider()),
+    )
+    .build()
+    .expect("verifier")
+    .verify_server_cert(
+        leaf,
+        &[],
+        &rustls_pki_types::ServerName::try_from("mirror.example.com").expect("name"),
+        &[],
+        rustls_pki_types::UnixTime::since_unix_epoch(std::time::Duration::from_millis(now_ms)),
+    )
+    .is_ok()
+}
+
+#[test]
+fn a_leases_interception_authority_and_proxy_survive_its_renewals() {
+    let fixture = fixture();
+    let proxy: std::net::SocketAddr = "10.244.0.20:8444".parse().expect("proxy");
+    let first = fixture
+        .issuer
+        .issue_egress(
+            &fixture.manager,
+            &fixture.owner,
+            &fixture.target,
+            proxy,
+            None,
+        )
+        .expect("issue");
+    let first_grant = first.egress_grant().expect("grant").clone();
+    let (first_bundle, _credential) = first.into_parts();
+    assert_eq!(first_bundle.egress_proxy(), Some(proxy));
+    let authority = first_bundle
+        .egress_interception_authority_pem()
+        .expect("interception authority")
+        .to_owned();
+
+    // Halfway through, the lease is renewed and its credentials reissued.
+    let later_ms = NOW_MS + 300_000;
+    fixture.clock.set(later_ms);
+    fixture
+        .manager
+        .renew(&fixture.owner, &fixture.target, 600_000)
+        .expect("renew");
+    let second = fixture
+        .issuer
+        .issue_egress(
+            &fixture.manager,
+            &fixture.owner,
+            &fixture.target,
+            proxy,
+            Some(&first_grant),
+        )
+        .expect("reissue");
+    let second_grant = second.egress_grant().expect("grant").clone();
+    let (second_bundle, _credential) = second.into_parts();
+    assert_eq!(second_bundle.egress_proxy(), Some(proxy));
+    assert_eq!(
+        second_bundle.egress_interception_authority_pem(),
+        Some(authority.as_str()),
+        "the guest's trusted authority does not change on rotation"
+    );
+    assert_ne!(
+        second_bundle
+            .egress_identity()
+            .expect("identity")
+            .certificate(),
+        first_bundle
+            .egress_identity()
+            .expect("identity")
+            .certificate(),
+        "the egress certificate itself rotates"
+    );
+    assert_eq!(second_grant.name(), first_grant.name());
+    assert!(second_grant.not_after_unix_seconds() > first_grant.not_after_unix_seconds());
+
+    // A guest still holding the first bundle trusts the new grant's leaves,
+    // even after the first grant has expired.
+    let after_first_ms = first_grant.not_after_unix_seconds() * 1_000 + 60_000;
+    fixture.clock.set(after_first_ms);
+    let (leaf, _key) = second_grant
+        .mint_interception_leaf("mirror.example.com", after_first_ms / 1_000)
+        .expect("mint");
+    assert!(leaf_chains_to(&leaf, &authority, after_first_ms));
+}
+
+#[test]
+fn another_leases_grant_is_never_carried_into_a_reissue() {
+    let fixture = fixture();
+    let proxy: std::net::SocketAddr = "10.244.0.20:8444".parse().expect("proxy");
+    fixture
+        .manager
+        .acquire(
+            &fixture.owner,
+            &LeaseRequest::new("lease-2", "sandbox-2", 600_000).expect("request"),
+        )
+        .expect("acquire");
+    let other_target = LeaseTarget::new("lease-2", "sandbox-2").expect("target");
+    let other = fixture
+        .issuer
+        .issue_egress(&fixture.manager, &fixture.owner, &other_target, proxy, None)
+        .expect("issue");
+    let other_grant = other.egress_grant().expect("grant").clone();
+    assert!(
+        fixture
+            .issuer
+            .issue_egress(
+                &fixture.manager,
+                &fixture.owner,
+                &fixture.target,
+                proxy,
+                Some(&other_grant),
+            )
+            .is_err(),
+        "one lease's interception authority never vouches for another's"
+    );
+}
+
+#[test]
+fn a_bundle_without_egress_names_no_proxy_or_interception_authority() {
+    let fixture = fixture();
+    let (bundle, _credential) = fixture
+        .issuer
+        .issue(&fixture.manager, &fixture.owner, &fixture.target)
+        .expect("issue")
+        .into_parts();
+    assert_eq!(bundle.egress_proxy(), None);
+    assert_eq!(bundle.egress_interception_authority_pem(), None);
+
+    // A proxy address without egress credentials is malformed.
+    let mut json: serde_json::Value =
+        serde_json::from_slice(&bundle.to_json().expect("json")).expect("value");
+    json["egress_proxy"] = serde_json::Value::String("10.244.0.20:8444".to_owned());
+    assert!(GuestBundle::from_json(&serde_json::to_vec(&json).expect("encode")).is_err());
 }

@@ -10,6 +10,7 @@
 
 mod audit;
 mod config;
+mod egress;
 mod error;
 mod guest;
 mod http;
@@ -24,10 +25,12 @@ pub use audit::{
     ControlOperation, FileControlAuditSink, FileRuntimeAuditSink, MemoryControlAuditSink,
 };
 pub use config::{
-    AuditPaths, CONFIG_VERSION, ConfigError, MAX_CONFIG_BYTES, MAX_IDENTITIES,
-    MAX_RECONCILE_INTERVAL_MS, MIN_LEASE_DURATION_MS, MIN_RECONCILE_INTERVAL_MS, ServiceConfig,
-    TlsPaths, WorkspaceVolumePaths,
+    AuditPaths, CONFIG_VERSION, ConfigError, EgressSettings, MAX_CONFIG_BYTES,
+    MAX_EGRESS_RULES_PER_IDENTITY, MAX_IDENTITIES, MAX_RECONCILE_INTERVAL_MS,
+    MIN_LEASE_DURATION_MS, MIN_RECONCILE_INTERVAL_MS, ServiceConfig, TlsPaths,
+    WorkspaceVolumePaths,
 };
+pub use egress::{EgressGrants, EgressRegistrationError};
 pub use error::{ServiceError, ServiceErrorKind};
 pub use guest::{DeliveryError, DeliveryFuture, GuestDelivery, NoGuestHelper};
 pub use identity::IdentityPolicy;
@@ -38,5 +41,5 @@ pub use server::{
 pub use service::{
     MAX_ACTIVE_EXECS, MAX_REAPS_PER_PASS, PreflightFuture, SandboxBackend, Service, ServiceParts,
 };
-pub use startup::{Prepared, StartupError, prepare};
+pub use startup::{PROXY_ROTATION_INTERVAL, Prepared, PreparedEgress, StartupError, prepare};
 pub use volumes::{ManagedVolumes, VolumeFuture, VolumeMountError, WorkspaceVolumes};
