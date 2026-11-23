@@ -40,6 +40,7 @@ readonly DEPLOY_SCRIPTS=(
   deploy/service/tahiti.yaml
   deploy/service/state-volume.yaml
   scripts/verify-default-install.sh
+  scripts/release-images.sh
 )
 
 for file in "${OPERATOR_FILES[@]}" "${DEPLOY_SCRIPTS[@]}" deploy/cluster/kubeadm.yaml "${EVIDENCE}"; do

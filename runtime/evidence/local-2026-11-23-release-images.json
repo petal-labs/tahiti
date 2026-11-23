@@ -1,0 +1,117 @@
+{
+  "schema_version": 1,
+  "captured_at": "2026-11-23",
+  "issue": "https://github.com/petal-labs/tahiti/issues/144",
+  "decision": "docs/adr/061-release-images-and-go-module.md",
+  "mode": "local",
+  "passed": true,
+  "environment": {
+    "host": "macOS on arm64, Docker Desktop 28.0.1 with buildx v0.21.1, Bash 3.2.57",
+    "platform": "linux/arm64, native on the host; production releases default to linux/amd64",
+    "registries": [
+      "registry:3.0.0 (sha256:6c5666b861f3505b116bb9aa9b25175e71210414bd010d92035ff64018f9457e) on localhost:5055, anonymous",
+      "the same image on localhost:5056 with htpasswd authentication, which refused anonymous requests with 401"
+    ],
+    "source": "a scratch clone of the release branch, committed locally, with a throwaway release key in place of security/release/release-signing-key.json",
+    "tools": {
+      "buildkit": "docker.io/moby/buildkit:v0.26.2@sha256:de10faf919fc71ba4eb1dd7bd6449566d012b0c9436b1c61bfee21d621b009aa",
+      "trivy": "docker.io/aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb",
+      "oras": "ghcr.io/oras-project/oras:v1.3.0@sha256:6ce045ce069a89934d6666b8b49f9c4c0145201bd6de6dbe2aee267814c55468",
+      "cosign": "ghcr.io/sigstore/cosign/cosign:v2.6.1@sha256:68839b7f13dac5a6744a5d8818e984dd39183374e37855c19e14d623d9bc9037"
+    }
+  },
+  "release": {
+    "command": "scripts/release-images.sh release localhost:5055/tahiti-release 1 <out> --waive tahiti-guest:CVE-2023-45853@2026-12-31",
+    "commit": "cb31a13b9f58423af2546cf88a1a99cb412c9804",
+    "elapsed_s": 179,
+    "images": [
+      {
+        "name": "tahiti",
+        "base": "gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f",
+        "digest": "sha256:6bf67a1a0c5c7490760f4c67f0061aad89b53771444a2dff27b4a8966c43cfa7",
+        "scan": {"critical": 0, "high": 2, "medium": 47, "low": 26, "unknown": 7},
+        "sbom_components": 12,
+        "envelope_bytes": {"provenance": 1336, "sbom": 21104, "scan": 8732}
+      },
+      {
+        "name": "tahiti-guest",
+        "base": "docker.io/library/debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc",
+        "digest": "sha256:5a6551c8985e7ce9c92a3743de775203d2b644ed4adfcfb81af53aa162119287",
+        "scan": {"critical": 1, "high": 37, "medium": 100, "low": 89, "unknown": 19},
+        "sbom_components": 89,
+        "waiver": {"vulnerability_id": "CVE-2023-45853", "package": "zlib1g 1:1.2.13.dfsg-1", "debian_status": "will_not_fix", "expires_unix_ms": 1798675200000}
+      }
+    ]
+  },
+  "checks": [
+    {
+      "check": "reproducible_build",
+      "outcome": "passed",
+      "detail": "Each image was built twice with --no-cache, SOURCE_DATE_EPOCH set to the commit time, and rewrite-timestamp=true, once to an OCI layout and once pushed. Both pairs had the same digest, in this run and in the authenticated run of commit bd2ded528be5a4bfe443c5416d1c2157b6551f21 (tahiti sha256:ef75a3342a2bd0e61ec6131fcecdf76e246339aef705a540dfb8f1338ceb53a6, tahiti-guest sha256:72cfbba1292c1cc006f99d73898f860d13e75ed44471712d46ea12d589790903)."
+    },
+    {
+      "check": "admitted_from_registry",
+      "outcome": "passed",
+      "detail": "For each image, oras discover listed 3 DSSE referrers, oras pull fetched one envelope each, and tahiti-provenance admit-image admitted the image from them under policy revision 1, signed by tahiti-release."
+    },
+    {
+      "check": "authenticated_registry",
+      "outcome": "passed",
+      "detail": "The full release ran against the htpasswd registry with TAHITI_REGISTRY_USERNAME and TAHITI_REGISTRY_PASSWORD (198 s), and attest ran against it twice. 79 process-list snapshots during attest saw 174 ORAS process lines and no argument holding the password. Neither the log nor the output directory held it."
+    },
+    {
+      "check": "rescan_attest",
+      "outcome": "passed",
+      "detail": "release-images.sh attest copied the published guest digest into an OCI layout, rescanned it, and attached a new signed set under policy revision 2. The image then had 6 referrers and was admitted on the newest scan (12 s)."
+    },
+    {
+      "check": "unsigned_refused",
+      "outcome": "passed",
+      "detail": "The guest digest presented with the service image's attestations: Unsigned."
+    },
+    {
+      "check": "tag_refused",
+      "outcome": "passed",
+      "detail": "localhost:5055/tahiti-release/tahiti:<commit>, and the same tag beside the digest: MutableReference."
+    },
+    {
+      "check": "revoked_refused",
+      "outcome": "passed",
+      "detail": "Policy revision 2 revoking the service digest: Revoked. Revision 3 revoking the tahiti-release key: Unsigned for the guest."
+    },
+    {
+      "check": "critical_without_waiver_refused",
+      "outcome": "passed",
+      "detail": "The guest under the policy with its waiver removed: CriticalVulnerability. The first release run, before the service moved to distroless, stopped on CriticalVulnerability for the service image and attached nothing."
+    },
+    {
+      "check": "waiver_scoped_to_its_image",
+      "outcome": "passed",
+      "detail": "attest of the guest with --waive tahiti:CVE-2023-45853@2026-12-31 stopped: the waiver names an image this run does not attest."
+    },
+    {
+      "check": "cosign_verifies_by_key",
+      "outcome": "passed",
+      "detail": "cosign verify-blob-attestation --key <release PEM> --insecure-ignore-tlog verified the service image's provenance, SBOM, and scan envelopes against the image manifest's own bytes (sha256 equal to the image digest), with claim checking on. Against another blob it refused with no matching subject digest; with another key it refused with accepted signatures do not match threshold."
+    },
+    {
+      "check": "distroless_service_runs",
+      "outcome": "passed",
+      "detail": "The pulled service image ran /usr/local/bin/tahiti as 65532:65532 and exited 2 with: service configuration is invalid, as expected with no configuration mounted. The image has no /bin/sh."
+    }
+  ],
+  "observations": [
+    "cosign verify-attestation against the image in the registry finds no matching attestations: cosign looks for its own .att tags or Sigstore bundles, not DSSE referrers.",
+    "Debian marks CVE-2023-45853 will_not_fix: the vulnerable MiniZip code is not built into zlib1g. distroless/cc-debian12 does not ship zlib1g."
+  ],
+  "findings": [
+    "An early draft of the release script ran functions inside command substitutions, where Bash ignores set -e. The first run continued past a failed Trivy scan. The script now returns results in variables and files and never captures a function's output; tests/release_images_contract.sh refuses a regression.",
+    "Trivy reads an OCI layout directory, not a tarred layout; the script extracts the archive and checks the layout holds exactly the pushed digest.",
+    "oras restores a pulled file under the path it was attached with, and oras copy takes --from-plain-http and has no --password-stdin; the script collects envelopes recursively and gives every ORAS command its credential through a mode-600 Docker config file."
+  ],
+  "not_covered": [
+    "A push to Azure Container Registry. The production registry is credentialed with az acr login --expose-token, which this run's htpasswd registry stands in for.",
+    "A linux/amd64 build. The script defaults to it; this run built linux/arm64 natively.",
+    "Pushing the Go module tag. tests/go_module_release_contract.sh compiled an outside module against the module zip the tag protocol/go/v1.7.0 would serve."
+  ]
+}
