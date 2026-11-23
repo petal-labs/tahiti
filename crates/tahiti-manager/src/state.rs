@@ -10,7 +10,11 @@ use crate::{
     input::{validate_duration, validate_idempotency_key, validate_identifiers},
 };
 
-pub(crate) const STATE_VERSION: u16 = 1;
+/// Version 2 keys sandbox records by owning tenant, workspace, and sandbox ID.
+pub(crate) const STATE_VERSION: u16 = 2;
+/// Version 1 keyed sandbox records by sandbox ID alone, shared by every
+/// tenant. It is migrated on open, never read as version 2.
+const UNSCOPED_STATE_VERSION: u16 = 1;
 pub(crate) const MAX_RECORDS: usize = 10_000;
 pub(crate) const MAX_IDEMPOTENCY_RECORDS: usize = 10_000;
 pub const IDEMPOTENCY_RETENTION_MS: u64 = 86_400_000;
@@ -36,6 +40,48 @@ impl Default for PersistedState {
 }
 
 impl PersistedState {
+    /// Decodes a snapshot. A version-1 snapshot is re-keyed by owning
+    /// workspace; `true` says it was, so the caller commits the new version.
+    ///
+    /// # Errors
+    ///
+    /// Fails closed on malformed, inconsistent, or unknown-version state.
+    pub fn decode(bytes: &[u8]) -> Result<(Self, bool), ManagerError> {
+        let state: Self =
+            serde_json::from_slice(bytes).map_err(|_error| ManagerError::persistence())?;
+        match state.version {
+            STATE_VERSION => {
+                state.validate()?;
+                Ok((state, false))
+            }
+            UNSCOPED_STATE_VERSION => Ok((state.scope_records()?, true)),
+            _ => Err(ManagerError::persistence()),
+        }
+    }
+
+    /// Re-keys every version-1 record by its owner's workspace. Version 1
+    /// held each sandbox ID once, so no two records can share a new key; a
+    /// record filed under another ID than its own is refused.
+    fn scope_records(self) -> Result<Self, ManagerError> {
+        let mut records = BTreeMap::new();
+        for (sandbox_id, record) in self.records {
+            if sandbox_id != record.sandbox_id {
+                return Err(ManagerError::persistence());
+            }
+            let key = record_key(&record.owner, &record.sandbox_id);
+            if records.insert(key, record).is_some() {
+                return Err(ManagerError::persistence());
+            }
+        }
+        let scoped = Self {
+            version: STATE_VERSION,
+            records,
+            idempotency: self.idempotency,
+        };
+        scoped.validate()?;
+        Ok(scoped)
+    }
+
     pub fn validate(&self) -> Result<(), ManagerError> {
         if self.version != STATE_VERSION
             || self.records.len() > MAX_RECORDS
@@ -43,8 +89,8 @@ impl PersistedState {
         {
             return Err(ManagerError::persistence());
         }
-        for (sandbox_id, record) in &self.records {
-            record.validate(sandbox_id)?;
+        for (key, record) in &self.records {
+            record.validate(key)?;
         }
         for (scope, record) in &self.idempotency {
             record.validate(scope)?;
@@ -162,9 +208,9 @@ pub(crate) struct Record {
 
 impl Record {
     fn validate(&self, key: &str) -> Result<(), ManagerError> {
-        if key != self.sandbox_id
+        if !self.owner.is_valid()
+            || key != record_key(&self.owner, &self.sandbox_id)
             || self.expires_at_unix_ms == 0
-            || !self.owner.is_valid()
             || self.cleanup.attempts > MAX_RECONCILE_ATTEMPTS
         {
             return Err(ManagerError::persistence());
@@ -254,6 +300,16 @@ impl Owner {
     pub fn same_workspace(&self, other: &Self) -> bool {
         self.tenant == other.tenant && self.workspace == other.workspace
     }
+}
+
+/// The key of a sandbox record: the sandbox ID within its owner's tenant and
+/// workspace. Identifiers never contain `:`, so the key is unambiguous.
+pub(crate) fn record_key(owner: &Owner, sandbox_id: &str) -> String {
+    workspace_record_key(&owner.tenant, &owner.workspace, sandbox_id)
+}
+
+pub(crate) fn workspace_record_key(tenant: &str, workspace: &str, sandbox_id: &str) -> String {
+    format!("{tenant}:{workspace}:{sandbox_id}")
 }
 
 pub(crate) fn idempotency_scope(owner: &Owner, key: &str) -> String {

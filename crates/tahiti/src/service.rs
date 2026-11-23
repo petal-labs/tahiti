@@ -224,8 +224,8 @@ impl<S: StateStore + 'static, C: Clock + Clone + 'static> Service<S, C> {
     ///
     /// # Errors
     ///
-    /// `LeaseConflict` when another claim holds the sandbox or the key named
-    /// another request, and `Internal` when audit, state, guest delivery, or
+    /// `LeaseConflict` when another claim in the caller's workspace holds the
+    /// sandbox or the key named another request, and `Internal` when audit, state, guest delivery, or
     /// the runtime fails. A runtime failure marks the sandbox `failed`; a
     /// failed delivery creates nothing and releases the claim.
     pub async fn create_sandbox(

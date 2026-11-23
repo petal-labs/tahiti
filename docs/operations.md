@@ -64,6 +64,26 @@ the restart. Lease state survives on its volume, and after the restart each
 ready sandbox's guest credentials return with its next renewal
 ([`recovery.md`](recovery.md)).
 
+### Manager state version 2
+
+Manager state version 2 keys each sandbox record by its owning tenant,
+workspace, and sandbox ID, so one workspace's sandbox IDs never conflict with,
+or reveal, another's (#150). The first start of a version-2 service on a
+version-1 state file migrates it in place:
+
+- Each record is re-keyed by the owner it already records. Version 1 held
+  each sandbox ID once, so no two records can merge.
+- Leases, cleanup progress, pause state, and idempotency records carry over
+  unchanged. Held leases stay valid, and a sandbox awaiting its reap stays
+  reserved, now only within its own workspace.
+- The migrated file is validated as version 2 and saved before the service
+  serves any request.
+- A version-1 file that is inconsistent, such as a record filed under
+  another ID than its own, is refused and left untouched. The service then
+  fails to start, as for any malformed state.
+
+Back up the state file before the upgrade, as for any change window.
+
 Tahiti libraries follow the protocol's compatibility rules
 ([`api-contracts.md`](api-contracts.md)): a minor version is additive, and a
 major version needs a coordinated client and server change.
@@ -91,7 +111,10 @@ that was withdrawn:
 
 Manager state is a closed, versioned schema. An older binary refuses state
 it cannot read, so it fails closed instead of misreading it. Downgrading
-across a state schema change therefore needs a reviewed migration.
+across a state schema change therefore needs a reviewed migration. No
+migration from version 2 back to version 1 exists: once workspaces hold the
+same sandbox ID, version 1 cannot represent them. A version-1 service
+refuses a version-2 file and does not start.
 
 ## Backup and restore
 

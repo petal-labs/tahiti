@@ -6,18 +6,30 @@ Every mutation is authorized with the immutable tenant, workspace, and run from
 returns the same unavailable response for absent and cross-workspace records and
 never includes identifiers in errors or debug-formatted audit data.
 
+Sandbox identifiers are chosen by clients and belong to the claiming tenant
+and workspace. The manager keys each record by owning tenant, workspace, and
+sandbox identifier, so two workspaces can hold sandboxes with the same
+identifier at once. A claim's answer never depends on another workspace's
+sandboxes, so it reveals nothing about them. Lease identifiers stay globally
+unique.
+
 An acquisition creates a `pending` sandbox record with one active lease. Renew
 extends expiry from the current trusted clock, release makes the lease stale,
 and an expiry sweep durably marks every lease whose deadline is at or before the
 clock value. A released or expired sandbox may receive a new, globally unused
 lease identifier only after reconciliation has reaped it. Until then, every
-acquisition of that sandbox identifier, by any tenant, is a conflict. Replacing
+acquisition of that sandbox identifier in its workspace is a conflict. Replacing
 the record earlier would drop its pending cleanup and leave the old sandbox
 running with no lease. Old lease identifiers cannot mutate replacement records.
 
 The file store bounds snapshots to 1 MiB, decodes a closed versioned schema, and
 atomically replaces the previous snapshot only after flushing the new file. A
 malformed, oversized, unknown-version, or unavailable state fails closed. The
+current schema is version 2. A version-1 snapshot, keyed by sandbox
+identifier alone, is re-keyed by owning workspace, validated, and saved on
+open; [`operations.md`](operations.md#manager-state-version-2) describes the
+upgrade. A record whose key is not its own owner's workspace and sandbox is
+refused. The
 state file is created with owner-only permissions on Unix. The parent directory
 is trusted deployment configuration and must be writable only by the Tahiti
 service identity. Rollback protection and multi-process leader coordination are
@@ -45,8 +57,8 @@ or after its credential expiry.
 
 ## Reconciliation and external audit
 
-The manager deterministically reconciles expired or released leases in sandbox
-identifier order. It commits the attempt number before contacting the runtime,
+The manager deterministically reconciles expired or released leases in record
+key order: tenant, workspace, then sandbox identifier. It commits the attempt number before contacting the runtime,
 so a manager restart resumes from durable progress. Cleanup is idempotent when
 the resource is already absent and is limited to three attempts. Exhaustion,
 driver failures, persistence failures, and audit-storage failures remain

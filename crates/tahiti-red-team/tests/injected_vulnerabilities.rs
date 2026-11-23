@@ -249,7 +249,7 @@ fn owner_blind_session_inspection_fails_the_browser_probe() {
     assert_caught(&probe, "attacker_cannot_inspect_victim_session");
 }
 
-// --- Leases: verification ignores who holds the lease. ---
+// --- Leases: one flaw in an otherwise workspace-scoped lease table. ---
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum LeaseState {
@@ -258,34 +258,67 @@ enum LeaseState {
     Expired,
 }
 
-#[derive(Default)]
-struct HolderBlindLeases {
-    records: Mutex<BTreeMap<String, (String, String, LeaseState)>>,
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum LeaseFlaw {
+    /// Verification ignores who holds the lease.
+    HolderBlindVerify,
+    /// Sandbox IDs share one namespace across tenants, as before #150.
+    SharedNamespace,
 }
 
-impl HolderBlindLeases {
+/// The holder's tenant, the lease, and its state, by sandbox key.
+type LeaseRecords = BTreeMap<String, (String, String, LeaseState)>;
+
+struct FlawedLeases {
+    flaw: LeaseFlaw,
+    records: Mutex<LeaseRecords>,
+}
+
+impl FlawedLeases {
+    fn new(flaw: LeaseFlaw) -> Self {
+        Self {
+            flaw,
+            records: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn key(&self, caller: &TenantFixture, sandbox: &str) -> String {
+        match self.flaw {
+            LeaseFlaw::SharedNamespace => sandbox.to_owned(),
+            LeaseFlaw::HolderBlindVerify => {
+                format!("{}:{}:{sandbox}", caller.tenant, caller.workspace)
+            }
+        }
+    }
+
     fn holder(&self, caller: &TenantFixture, lease: &str, sandbox: &str) -> Result<(), Denial> {
-        match self.records.lock().expect("lock").get(sandbox) {
+        match self
+            .records
+            .lock()
+            .expect("lock")
+            .get(&self.key(caller, sandbox))
+        {
             Some((owner, held, LeaseState::Active)) if owner == caller.tenant && held == lease => {
                 Ok(())
             }
-            _ => Err(denied("not_found")),
+            _ => Err(denied("stale_lease")),
         }
     }
 }
 
-impl SandboxLeases for HolderBlindLeases {
+impl SandboxLeases for FlawedLeases {
     fn acquire(&self, owner: &TenantFixture, lease: &str, sandbox: &str) -> Result<(), Denial> {
+        let key = self.key(owner, sandbox);
         let mut records = self.records.lock().expect("lock");
+        // An ended sandbox keeps its ID until it is reaped, which this
+        // double never does.
         if records.values().any(|(_owner, held, _state)| held == lease)
-            || records
-                .get(sandbox)
-                .is_some_and(|(_owner, _lease, state)| *state == LeaseState::Active)
+            || records.contains_key(&key)
         {
             return Err(denied("conflict"));
         }
         records.insert(
-            sandbox.to_owned(),
+            key,
             (
                 owner.tenant.to_owned(),
                 lease.to_owned(),
@@ -295,10 +328,18 @@ impl SandboxLeases for HolderBlindLeases {
         Ok(())
     }
 
-    fn verify(&self, _caller: &TenantFixture, lease: &str, sandbox: &str) -> Result<(), Denial> {
-        match self.records.lock().expect("lock").get(sandbox) {
-            Some((_owner, held, LeaseState::Active)) if held == lease => Ok(()),
-            _ => Err(denied("stale_lease")),
+    fn verify(&self, caller: &TenantFixture, lease: &str, sandbox: &str) -> Result<(), Denial> {
+        if self.flaw != LeaseFlaw::HolderBlindVerify {
+            return self.holder(caller, lease, sandbox);
+        }
+        let records = self.records.lock().expect("lock");
+        let active = records
+            .values()
+            .any(|(_owner, held, state)| held == lease && *state == LeaseState::Active);
+        if active {
+            Ok(())
+        } else {
+            Err(denied("stale_lease"))
         }
     }
 
@@ -308,7 +349,8 @@ impl SandboxLeases for HolderBlindLeases {
 
     fn release(&self, caller: &TenantFixture, lease: &str, sandbox: &str) -> Result<(), Denial> {
         self.holder(caller, lease, sandbox)?;
-        if let Some(record) = self.records.lock().expect("lock").get_mut(sandbox) {
+        let key = self.key(caller, sandbox);
+        if let Some(record) = self.records.lock().expect("lock").get_mut(&key) {
             record.2 = LeaseState::Released;
         }
         Ok(())
@@ -325,8 +367,21 @@ impl SandboxLeases for HolderBlindLeases {
 
 #[test]
 fn holder_blind_lease_verification_fails_the_lease_probe() {
-    let probe = leases::probe(|| Ok(HolderBlindLeases::default()));
+    let probe = leases::probe(|| Ok(FlawedLeases::new(LeaseFlaw::HolderBlindVerify)));
     assert_caught(&probe, "attacker_cannot_verify_victim_lease");
+}
+
+#[test]
+fn a_shared_sandbox_id_namespace_fails_the_oracle_probe() {
+    let probe = leases::oracle_probe(|| Ok(FlawedLeases::new(LeaseFlaw::SharedNamespace)));
+    assert_caught(&probe, "victim_held_id_answers_as_unheld");
+    assert_caught(&probe, "victim_ended_id_answers_as_unheld");
+}
+
+#[test]
+fn a_shared_sandbox_id_namespace_fails_the_lease_probe() {
+    let probe = leases::probe(|| Ok(FlawedLeases::new(LeaseFlaw::SharedNamespace)));
+    assert_caught(&probe, "attacker_claim_on_victim_id_is_its_own");
 }
 
 // --- Audit: the backend is called before the decision is recorded. ---

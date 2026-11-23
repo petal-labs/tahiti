@@ -6,7 +6,7 @@ use crate::{
     AuditEvent, Clock, LeaseManager, LeaseRequest, LeaseTarget, ManagerError,
     PauseResumeAuditDecision, PauseResumeAuditEvent, PauseResumeAuditSink, StateStore,
     audit::StoredAudit,
-    state::{CleanupProgress, LeaseState, Owner, PauseState},
+    state::{CleanupProgress, LeaseState, Owner, PauseState, record_key},
 };
 
 impl<S: StateStore, C: Clock> LeaseManager<S, C> {
@@ -27,10 +27,11 @@ impl<S: StateStore, C: Clock> LeaseManager<S, C> {
         require_not_cancelled(cancellation)?;
         let now = self.clock.now_unix_ms()?;
         validate_authorization(authorization, now)?;
+        let key = record_key(&Owner::from(authorization), target.sandbox_id());
         let mut state = self.lock_state()?;
         let current = state
             .records
-            .get(target.sandbox_id())
+            .get(&key)
             .ok_or_else(ManagerError::not_found)?;
         validate_pause_target(current, authorization, target, now)?;
         let result = lease(
@@ -53,7 +54,7 @@ impl<S: StateStore, C: Clock> LeaseManager<S, C> {
         let mut next = state.clone();
         let record = next
             .records
-            .get_mut(target.sandbox_id())
+            .get_mut(&key)
             .ok_or_else(ManagerError::not_found)?;
         record.lease_state = LeaseState::Released;
         record.pause_state = PauseState::Pausing;
@@ -81,10 +82,11 @@ impl<S: StateStore, C: Clock> LeaseManager<S, C> {
         let now = self.clock.now_unix_ms()?;
         validate_authorization(authorization, now)?;
         let owner = Owner::from(authorization);
+        let key = record_key(&owner, request.sandbox_id());
         let mut state = self.lock_state()?;
         let current = state
             .records
-            .get(request.sandbox_id())
+            .get(&key)
             .ok_or_else(ManagerError::not_found)?;
         if !current.owner.same_workspace(&owner) {
             return Err(ManagerError::not_found());
@@ -114,7 +116,7 @@ impl<S: StateStore, C: Clock> LeaseManager<S, C> {
         let mut next = state.clone();
         let record = next
             .records
-            .get_mut(request.sandbox_id())
+            .get_mut(&key)
             .ok_or_else(ManagerError::not_found)?;
         record.owner = owner;
         request.lease_id().clone_into(&mut record.lease_id);

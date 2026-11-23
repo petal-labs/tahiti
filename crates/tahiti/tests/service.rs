@@ -308,6 +308,64 @@ async fn a_workload_can_neither_see_nor_use_another_tenants_lease() {
 }
 
 #[tokio::test]
+async fn a_claim_reveals_nothing_about_another_tenants_sandbox_of_the_same_id() {
+    let service = TestService::start().await;
+    let owner = service.client(WORKLOAD_A);
+    let other = service.client(WORKLOAD_B);
+    let held = owner
+        .create_sandbox(&key("claim-a"), &spec("sbx-1", &[]))
+        .await
+        .expect("A holds sbx-1");
+    owner
+        .create_sandbox(&key("claim-a2"), &spec("sbx-2", &[]))
+        .await
+        .expect("A holds sbx-2");
+    owner
+        .release_sandbox(&key("claim-a2"), "sbx-2")
+        .await
+        .expect("A ends sbx-2, which waits to be reaped");
+
+    let unheld = other
+        .create_sandbox(&key("claim-b0"), &spec("sbx-0", &[]))
+        .await
+        .expect("B claims an ID nobody holds");
+    for (claim_key, sandbox) in [("claim-b1", "sbx-1"), ("claim-b2", "sbx-2")] {
+        let claim = other
+            .create_sandbox(&key(claim_key), &spec(sandbox, &[]))
+            .await
+            .expect("B claims an ID that A holds, as if nobody did");
+        assert_eq!(claim.sandbox_id, sandbox);
+        assert_eq!(claim.state, unheld.state);
+        assert_ne!(claim.lease_id, held.lease_id);
+        other
+            .get_lease(&claim.lease_id)
+            .await
+            .expect("B's lease is its own");
+    }
+
+    // B's claim, use, and release of sbx-1 leave A's sbx-1 untouched.
+    other
+        .release_sandbox(&key("claim-b1"), "sbx-1")
+        .await
+        .expect("B releases its sbx-1");
+    let lease = owner
+        .get_lease(&held.lease_id)
+        .await
+        .expect("A's lease is untouched");
+    assert_eq!(lease.expires_at_unix_ms, held.expires_at_unix_ms);
+    let error = other
+        .renew_lease(&held.lease_id, &renew("sbx-1"))
+        .await
+        .expect_err("the shared ID grants B nothing over A's lease");
+    assert_eq!(server_code(&error), (409, ErrorCode::StaleLease));
+    let error = owner
+        .create_sandbox(&key("claim-a3"), &spec("sbx-1", &[]))
+        .await
+        .expect_err("A's own workspace still holds sbx-1");
+    assert_eq!(server_code(&error), (409, ErrorCode::LeaseConflict));
+}
+
+#[tokio::test]
 async fn only_a_trusted_bound_workload_certificate_reaches_the_service() {
     let service = TestService::start().await;
 

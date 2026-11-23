@@ -226,7 +226,10 @@ fn inconsistent_persisted_pause_state_fails_closed() {
     let mut state: serde_json::Value =
         serde_json::from_slice(&fs::read(&state_path).expect("read persisted state"))
             .expect("decode state");
-    state["records"]["sandbox-1"]["pause_state"] = serde_json::Value::String("paused".to_owned());
+    let record = state["records"]
+        .get_mut("tenant-a:workspace-a:sandbox-1")
+        .expect("the record is keyed by its owning workspace");
+    record["pause_state"] = serde_json::Value::String("paused".to_owned());
     fs::write(
         &state_path,
         serde_json::to_vec(&state).expect("encode tampered state"),
