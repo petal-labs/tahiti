@@ -162,7 +162,8 @@ the other node found the same tree in `/workspace`.
   work only once the rewritten Secret reaches the pod.
 - The service account can now write Secrets in the sandbox namespace. It
   could write a Secret that a hand-made pod mounts, but it cannot create
-  pods, and admission enforcement of the sandbox template is #174.
+  pods, and a Sandbox may mount only one bundle Secret, by ADR-060's
+  admission policy.
 - The guest forwarder, the proxy in the service, and grant registration
   are ADR-059. The bundle Secret also carries the interception authority's
   certificate, empty without egress. Egress passed live in Kata in #177.

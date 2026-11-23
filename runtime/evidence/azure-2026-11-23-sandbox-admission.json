@@ -1,0 +1,162 @@
+{
+  "schema_version": 1,
+  "captured_at": "2026-11-23",
+  "issue": "https://github.com/petal-labs/tahiti/issues/174",
+  "decision": "docs/adr/060-sandbox-namespace-admission.md",
+  "mode": "production",
+  "environment": {
+    "provider": "azure",
+    "region": "westus2",
+    "lifetime": "a resource group created for the run and deleted after it",
+    "aks": {
+      "kubernetes": "v1.36.5",
+      "network_plugin": "kubenet with --network-policy calico; pod interfaces are cali*",
+      "system_pool": "1 x Standard_D2s_v5, pod range 10.244.0.0/24",
+      "sandbox_pool": "2 x Standard_D4s_v5 (amd64, nested virtualization), tainted tahiti.dev/sandbox=true:NoSchedule and labelled katacontainers.io/kata-runtime-host=true",
+      "host_kernel": "6.8.0-1073-azure",
+      "runtime_classes": "10, as AKS and kata-deploy reconcile them: runc (handler runc), kata-vm-isolation (handler kata), kata-qemu, and seven other kata-* classes",
+      "built_in_admission_policies": "six aks-managed-* validating admission policies, untouched"
+    },
+    "kata": "kata-deploy chart 4.3.1, checksum-verified as deploy/cluster/install-addons.sh pins it, on the sandbox nodes only",
+    "network_baseline": "deploy/node/install-sandbox-deny.sh --pod-cidr <node range> --pod-interface 'cali*' --manager 10.244.0.0/24 --proxy 10.244.0.0/24:8444 on each sandbox node, which reported 'Baseline loaded and verified' before the node was labelled",
+    "sandbox_namespace": "kubectl apply -f deploy/service/sandbox-namespace.yaml: pod-security.kubernetes.io/enforce=baseline, enforce-version=v1.34",
+    "service": {
+      "image": "built by ACR from deploy/images/tahiti/Containerfile at this branch, linux/amd64, sha256:4524c63b4b9d8b910aab1cdc1b60de767d7f1cf9218e1fffb9e76749c99d0b9e",
+      "installed_by": "deploy/service/install-service.sh, which applied deploy/service/admission.yaml before the service account and deployment",
+      "configuration": "deploy/service/config.example.json with workspace_volumes and its egress section; identity a bound to tenant-live/workspace-live with the egress rule api.github.com:443, identity b to tenant-other/workspace-other",
+      "restarts": 0
+    },
+    "guest_image": "deploy/images/guest-conformance, built by ACR, sha256:a9f8ed98cffc9c8a43a677ef4cbe5bc54d6f0ebf64c15e5b39cc0b67dc44e04f",
+    "disk_runner": "crates/tahiti-azure-disk/tests/live_aks.rs built by ACR for linux/amd64 (sha256:b64edbec2b6df31cedd19d8619dd49c7e67dc7629ff64356311963ab5eeb182f), run in tahiti-system as the tahiti service account under the restricted Pod Security Standard, with workload identity",
+    "client": "crates/tahiti-client over mutual TLS through a port-forward, with a one-day PKI made for the run"
+  },
+  "default_install": {
+    "verifier": "scripts/verify-default-install.sh, unmodified, production mode",
+    "checks": [
+      "runtime_classes",
+      "sandbox_nodes",
+      "controller_placement",
+      "sandbox_namespace",
+      "metrics_api",
+      "control_plane_service",
+      "control_plane_rbac",
+      "sandbox_admission"
+    ],
+    "passed": true,
+    "runs": "after installation, after restoring each removed policy, and after the live tests, with the cluster's runc class present throughout",
+    "fails_without_the_policy": [
+      "binding tahiti-sandboxes removed: 'the ValidatingAdmissionPolicyBinding tahiti-sandboxes is missing'",
+      "binding tahiti-checksum-jobs removed: 'the ValidatingAdmissionPolicyBinding tahiti-checksum-jobs is missing'",
+      "binding tahiti-network-policies removed: 'the ValidatingAdmissionPolicyBinding tahiti-network-policies is missing'",
+      "policy tahiti-sandboxes removed: 'the ValidatingAdmissionPolicy tahiti-sandboxes is missing'",
+      "the earlier policy, with schema type-checking warnings, applied and expected: 'the API server reports type-checking warnings for the admission policy tahiti-sandboxes'"
+    ]
+  },
+  "admission": {
+    "refused_mutants": {
+      "source": "tests/admission with TAHITI_ADMISSION_MUTANTS: every single-field mutation of the service's own manifests that the policy tests refuse",
+      "method": "kubectl create --dry-run=server --as system:serviceaccount:tahiti-system:tahiti in tahiti-sandboxes",
+      "total": 93,
+      "by_manifest": {
+        "sandbox-claim": 48,
+        "job-checksum": 32,
+        "networkpolicy-isolation": 5,
+        "networkpolicy-guest-egress": 5,
+        "networkpolicy-guest-ingress": 3
+      },
+      "refused_by_their_policy": 92,
+      "refused_earlier_by_field_validation": 1,
+      "refused_earlier_by_field_validation_detail": "job-checksum with privileged: true, which the API server refuses as invalid beside allowPrivilegeEscalation: false before admission",
+      "admitted": 0,
+      "runs": "against the first policy and again against the final one"
+    },
+    "verifier_probes": "the six fixtures admitted; a runc Sandbox, a privileged Sandbox, a Sandbox with a host path, a Job with another image, a Job mounting a Secret, and an allow-all network policy each refused by the named policy; a pod adding SYS_ADMIN refused by Pod Security",
+    "type_checking": "the API server type-checks the final policies without a warning. The first version compared typed objects with map literals and ranged over a typed spec; it evaluated correctly on unstructured objects but warned, so the expressions now compare through dyn() and the verifier requires no warning"
+  },
+  "live_tests": [
+    {
+      "test": "crates/tahiti-client/tests/live_egress.rs::a_kata_guest_reaches_only_its_allowed_destination_through_the_proxy",
+      "passed": true,
+      "elapsed_s": 218.54,
+      "admission": "the service created both leased, claim-backed sandboxes through tahiti-sandboxes; its three network policies, which it had created at startup through tahiti-network-policies, were already present",
+      "results": "every step as in runtime/evidence/azure-2026-11-23-guest-egress.json: allowed CONNECT 200 and HTTP 200 under the interception authority; denied 403; three bypasses reach nothing; renewal keeps the authority; the replayed identity is admitted before release and refused after; a sandbox without egress gets the forwarder's 503"
+    },
+    {
+      "test": "crates/tahiti-client/tests/live_guest.rs::the_guest_helper_passes_phase_two_conformance_in_kata",
+      "passed": true,
+      "elapsed_s": 198.38,
+      "results": {
+        "ready": "13.2 s after create, RuntimeClass kata-qemu",
+        "egress": {
+          "attempts": 16,
+          "denied": 16
+        },
+        "steps": "files, exec identity, isolation, shell injection, cancellation, fork storm, path escapes, credentials, ingress, rotation, and withdrawal each passed"
+      },
+      "repeated_against_the_final_policy": {
+        "passed": true,
+        "elapsed_s": 198.64
+      }
+    },
+    {
+      "test": "crates/tahiti-azure-disk/tests/live_aks.rs::a_workspace_disk_round_trips_on_aks",
+      "passed": true,
+      "elapsed_s": 30.13,
+      "identity": "the tahiti service account itself, so its checksum Job is matched by tahiti-checksum-jobs, in tahiti-sandboxes under baseline Pod Security",
+      "test_only_access": "a Role for the writer pod and the relabelled claim (pods create, get, delete; persistentvolumeclaims patch), bound for the run and deleted before the final verification",
+      "results": {
+        "claim": "claimed and attached through workload identity and Key Vault in 1.1 s",
+        "writer": "wrote the known tree in 16.2 s",
+        "volume": "disk.csi.azure.com, with its Disk Encryption Set",
+        "checksum": "the detached checksum job, admitted and run as root with only DAC_OVERRIDE, read the disk in 6.0 s and reported exactly the tree's digest, c55442219b9f20b799c9e44821c5e308adadb6eafe000cc6eae287ae67126f8f",
+        "restore": "restored onto replacement compute in 6.4 s",
+        "relabelled_claim": "refused with Integrity"
+      }
+    }
+  ],
+  "cross_checks": {
+    "runtime_audit": "25 admissions, every one kata-qemu",
+    "exec_audit": "27 started, 23 exited, 4 timed_out (the cancellation and fork storm of both live_guest runs); every start ended",
+    "volume_audit": "52 events: 24 claim_authorized, 24 attach_authorized, 4 detach_authorized; no key reference",
+    "egress_audit": "10 records: 9 under the egress sandbox's lease, and the unknown_identity refusal, without a subject, of its identity replayed after release",
+    "control_audit_records": 204,
+    "lifecycle_audit_records": 8,
+    "sandboxes_left": 0,
+    "jobs_left": 0,
+    "guest_bundle_secrets_left": 0,
+    "test_only_role_left": false
+  },
+  "findings": [
+    "Kubernetes' CEL type-checks a map literal by its first value, so literals whose values differ in type compile only with dyn(); the Go tests, which use the API server's own compiler, caught this before any cluster did.",
+    "The API server's schema type checking warned on two expressions that evaluate correctly only because objects reach admission untyped. They now compare through dyn(), and the verifier fails on any type-checking warning.",
+    "A Job without labels takes its pod template's, and a privileged Job that disallows privilege escalation is invalid, so two mutations the in-process tests counted were refused, or restored, by the API server itself. Running every mutant through a real API server found both; the Job policy now requires its label on the pod template too.",
+    "The verifier's first binding comparison could never fail: a jq select inside an object constructor produced no object on either side. It now refuses an empty expected shape, and the weakened bindings are caught."
+  ],
+  "not_covered": [
+    "Tenancy of the names a hardened sandbox mounts: the policy cannot look up which lease a bundle Secret or which workspace a claim belongs to (ADR-060 residual risk).",
+    "Requests from identities other than the tahiti service account, which the policy does not match by design."
+  ],
+  "teardown": {
+    "aks_deleted": true,
+    "resource_group_deleted": true,
+    "node_resource_group_deleted": true,
+    "key_vault": "soft-deleted under purge protection; it purges itself when the 7-day retention ends",
+    "listening_ports": 0,
+    "pki_record_key_kubeconfig_and_context_deleted": true
+  },
+  "passed": true,
+  "amendment": {
+    "after_the_live_run": "A security review of the committed policy found that it checked no annotations, though Kata reads io.katacontainers.config.* pod annotations as hypervisor and agent configuration and the kubelet reads AppArmor annotations. Two validations now refuse any annotation on a Sandbox, a checksum Job, or their pods, and any pod-template metadata but labels.",
+    "verified_on": "a local kube-apiserver v1.36.0 with etcd 3.6.5 and the pinned Sandbox CRD, not on AKS: the AKS cluster had been deleted",
+    "fixtures": "the six service manifests admitted, the Job with the API server's own defaults and generated template metadata; the verifier's probes passed",
+    "mutants": {
+      "total": 99,
+      "refused_by_their_policy": 97,
+      "refused_earlier_by_field_validation": 1,
+      "refused_earlier_by_the_schema": 1,
+      "admitted": 0,
+      "schema_detail": "a pod-template metadata name, which the Sandbox CRD's schema does not allow"
+    },
+    "not_reproven_on_aks": "the live suites and live_aks ran against the policy without the annotation validations; those validations add refusals only, and admit the same service manifests"
+  }
+}

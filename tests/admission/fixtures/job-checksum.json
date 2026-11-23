@@ -1,0 +1,89 @@
+{
+  "apiVersion": "batch/v1",
+  "kind": "Job",
+  "metadata": {
+    "labels": {
+      "tahiti.dev/component": "volume-checksum"
+    },
+    "name": "tahiti-sum-0123456789abcdef"
+  },
+  "spec": {
+    "activeDeadlineSeconds": 300,
+    "backoffLimit": 0,
+    "template": {
+      "metadata": {
+        "labels": {
+          "tahiti.dev/component": "volume-checksum"
+        }
+      },
+      "spec": {
+        "automountServiceAccountToken": false,
+        "containers": [
+          {
+            "command": [
+              "/bin/sh",
+              "-c",
+              "set -euo pipefail\ncd /volume\nhex() { printf '%s' \"$1\" | od -An -v -tx1 | tr -d ' \\n'; }\nif [ -n \"$(find . -name '*\n*' | head -n 1)\" ]; then exit 3; fi\nfind . -mindepth 1 | LC_ALL=C sort | while IFS= read -r path; do\n  if [ -L \"$path\" ]; then kind=l; size=-; content=$(hex \"$(readlink \"$path\")\")\n  elif [ -f \"$path\" ]; then kind=f; size=$(stat -c %s \"$path\"); content=$(sha256sum < \"$path\" | cut -c1-64)\n  elif [ -d \"$path\" ]; then kind=d; size=-; content=-\n  else kind=o; size=-; content=-\n  fi\n  printf '%s %s %s %s %s\\n' \"$(hex \"$path\")\" \"$kind\" \"$(stat -c '%a %u %g' \"$path\")\" \"$size\" \"$content\"\ndone | sha256sum | cut -c1-64 > /dev/termination-log\n"
+            ],
+            "image": "docker.io/library/busybox@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec",
+            "imagePullPolicy": "IfNotPresent",
+            "name": "checksum",
+            "resources": {
+              "limits": {
+                "cpu": "1",
+                "memory": "128Mi"
+              },
+              "requests": {
+                "cpu": "100m",
+                "memory": "64Mi"
+              }
+            },
+            "securityContext": {
+              "allowPrivilegeEscalation": false,
+              "capabilities": {
+                "add": [
+                  "DAC_OVERRIDE"
+                ],
+                "drop": [
+                  "ALL"
+                ]
+              },
+              "privileged": false,
+              "readOnlyRootFilesystem": true
+            },
+            "terminationMessagePolicy": "File",
+            "volumeMounts": [
+              {
+                "mountPath": "/volume",
+                "name": "workspace",
+                "readOnly": true
+              }
+            ]
+          }
+        ],
+        "enableServiceLinks": false,
+        "hostIPC": false,
+        "hostNetwork": false,
+        "hostPID": false,
+        "restartPolicy": "Never",
+        "securityContext": {
+          "runAsGroup": 0,
+          "runAsUser": 0,
+          "seccompProfile": {
+            "type": "RuntimeDefault"
+          }
+        },
+        "volumes": [
+          {
+            "name": "workspace",
+            "persistentVolumeClaim": {
+              "claimName": "tahiti-ws-0123456789abcdef0123456789abcdef",
+              "readOnly": true
+            }
+          }
+        ]
+      }
+    },
+    "ttlSecondsAfterFinished": 300
+  }
+}

@@ -35,7 +35,7 @@ Every other version is unsupported until it passes the same qualification
 
 | Configuration | Why |
 | --- | --- |
-| `runc`, or any RuntimeClass whose handler is not `kata-qemu`, for hosted sandboxes | It has no VM boundary (ADR-005). The driver refuses to create a sandbox, and `scripts/verify-default-install.sh` fails a cluster that offers `runc`. |
+| `runc`, or any RuntimeClass whose handler is not `kata-qemu`, for hosted sandboxes | It has no VM boundary (ADR-005). The driver refuses to create a sandbox, and the admission policy refuses, from the service's account, any Sandbox not pinned to `kata-qemu` (ADR-060). A cluster may still offer such a class, as AKS does with its reconciled `runc`. `scripts/verify-default-install.sh` requires the refusal, proven with a `runc` Sandbox, instead of the class's absence. |
 | Kata on nodes without hardware virtualization | Kata cannot boot its VM there. The sandbox fails instead of falling back. |
 | Sandbox nodes without the deny-all baseline | The driver schedules only on nodes labelled `tahiti.dev/network-baseline=v1`, which is set after the baseline is verified (ADR-018). |
 | Mutable image tags for sandbox workloads | Images must be pinned by digest, and admitted with signed provenance (ADR-044). |

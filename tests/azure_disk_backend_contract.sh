@@ -32,8 +32,8 @@ assert_contains "${SRC}/config.rs" 'pub const AZURE_DISK_DRIVER: &str = "disk.cs
 # disk it read.
 assert_contains "${SRC}/backend.rs" 'Err(error) if error == conflict() => Ok(false),'
 assert_contains "${SRC}/backend.rs" 'attaches(&claim) != Some(attaches_before)'
-# The reader is read-only, reads only through DAC_READ_SEARCH, and is pinned.
-assert_contains "${SRC}/reader.rs" '"capabilities": {"drop": ["ALL"], "add": ["DAC_READ_SEARCH"]},'
+# The reader is read-only, reads only through DAC_OVERRIDE, and is pinned.
+assert_contains "${SRC}/reader.rs" '"capabilities": {"drop": ["ALL"], "add": ["DAC_OVERRIDE"]},'
 assert_contains "${SRC}/reader.rs" '"persistentVolumeClaim": {"claimName": claim, "readOnly": true},'
 assert_contains "${SRC}/reader.rs" '"automountServiceAccountToken": false,'
 assert_contains "${SRC}/reader.rs" 'set -euo pipefail'

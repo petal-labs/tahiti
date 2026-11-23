@@ -1,0 +1,44 @@
+{
+  "apiVersion": "networking.k8s.io/v1",
+  "kind": "NetworkPolicy",
+  "metadata": {
+    "labels": {
+      "app.kubernetes.io/managed-by": "tahiti"
+    },
+    "name": "tahiti-guest-egress"
+  },
+  "spec": {
+    "egress": [
+      {
+        "ports": [
+          {
+            "port": 8444,
+            "protocol": "TCP"
+          }
+        ],
+        "to": [
+          {
+            "namespaceSelector": {
+              "matchLabels": {
+                "kubernetes.io/metadata.name": "tahiti-system"
+              }
+            },
+            "podSelector": {
+              "matchLabels": {
+                "app.kubernetes.io/name": "tahiti"
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "podSelector": {
+      "matchLabels": {
+        "app.kubernetes.io/managed-by": "tahiti"
+      }
+    },
+    "policyTypes": [
+      "Egress"
+    ]
+  }
+}

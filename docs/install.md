@@ -166,10 +166,11 @@ attested. The production driver schedules sandboxes only on attested nodes.
 kubectl label node <sandbox-node> tahiti.dev/network-baseline=v1
 ```
 
-Then create the namespace Tahiti's driver will use for sandboxes:
+Then create the namespace Tahiti's driver will use for sandboxes. It
+enforces the `baseline` Pod Security Standard (ADR-060):
 
 ```sh
-kubectl create namespace tahiti-sandboxes
+kubectl apply -f deploy/service/sandbox-namespace.yaml
 ```
 
 ## Install the control-plane service
@@ -187,6 +188,12 @@ only:
   (ADR-058, ADR-059). It can never read a Secret;
 - read the `kata-qemu` RuntimeClass, and read storage classes and
   persistent volumes.
+
+From that account, the cluster admits in `tahiti-sandboxes` only Tahiti's
+own Sandboxes, checksum Jobs, and network policies, field by field
+(`deploy/service/admission.yaml`, ADR-060). `install-service.sh` applies
+these validating admission policies before the account exists. It refuses
+a sandbox namespace that does not enforce `baseline`.
 
 1. **Build its image** on a build host from the repository root, and import
    it on the system node, as for the probe image below. Deploy it by its
@@ -255,9 +262,9 @@ only:
    shred -u record.key
    ```
 
-   The sandbox namespace must admit the checksum job's `DAC_READ_SEARCH`
-   capability, so it cannot enforce the `baseline` or `restricted` Pod
-   Security Standard.
+   The checksum job runs as root with only `DAC_OVERRIDE`, on its claim
+   mounted read-only. The sandbox namespace's `baseline` level admits it
+   (ADR-060).
 
 6. **Create its state directory** on the system node that holds its lease
    state and audit:
