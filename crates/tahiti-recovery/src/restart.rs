@@ -71,7 +71,13 @@ fn run(trial: &mut Trial, bystander: &TenantFixture, faulted: &TenantFixture) ->
         verify(&manager, faulted, faulted.lease, faulted.sandbox),
     );
     trial.denied(
-        "bystander_cannot_claim_after_restart",
+        "faulted_workspace_cannot_reclaim_after_restart",
+        acquire(&manager, faulted, &next_lease(faulted, 2), faulted.sandbox),
+    );
+    // Sandbox IDs belong to their workspace (#150): the bystander's claim
+    // on the same ID is its own sandbox.
+    trial.allowed(
+        "bystander_claim_on_same_id_is_its_own",
         acquire(
             &manager,
             bystander,
@@ -94,13 +100,8 @@ fn run(trial: &mut Trial, bystander: &TenantFixture, faulted: &TenantFixture) ->
 
     let manager = trial.allowed("manager_restarts_mid_cleanup", open(&state, &clock))?;
     trial.denied(
-        "bystander_cannot_claim_mid_cleanup",
-        acquire(
-            &manager,
-            bystander,
-            &next_lease(bystander, 2),
-            faulted.sandbox,
-        ),
+        "faulted_workspace_cannot_reclaim_mid_cleanup",
+        acquire(&manager, faulted, &next_lease(faulted, 2), faulted.sandbox),
     );
     let resumed = cluster.reconcile(&manager, &audit);
     trial.check("cleanup_resumes_after_restart", ended(&resumed, "reaped"));

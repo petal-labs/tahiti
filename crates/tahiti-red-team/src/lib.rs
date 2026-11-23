@@ -36,6 +36,7 @@ pub fn catalog() -> Vec<Probe> {
         credentials::probe(credentials::ProductionCredentials::new),
         browser::probe(browser::ProductionBrowser::new),
         leases::probe(leases::ProductionLeases::new),
+        leases::oracle_probe(leases::ProductionLeases::new),
         audit::probe(audit::ProductionMemory::new),
         cluster::runtime_probe(cluster::ProductionCluster::new),
         cluster::node_probe(cluster::ProductionCluster::new),

@@ -77,7 +77,8 @@ scenarios fail: node loss, manager crash, audit outage, and lease expiry.
 
 The manager now treats an ended lease whose sandbox is neither stopped nor
 reaped as holding its ID. Every acquisition of that ID is a `conflict` until
-reconciliation completes. This enforces the invariant ADR-029 and ADR-041
+reconciliation completes. Since #150, sandbox IDs are scoped to the owning
+workspace, so the reservation, and the `conflict`, apply only within it. This enforces the invariant ADR-029 and ADR-041
 already state: a new lease attaches the workspace only after the old compute
 is reaped. Tests that re-leased immediately now reconcile first.
 

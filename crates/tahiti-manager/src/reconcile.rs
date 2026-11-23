@@ -7,7 +7,7 @@ use crate::{
     AuditEvent, CleanupOutcome, CleanupReason, Clock, LeaseManager, LifecycleAuditEvent,
     LifecycleAuditSink, ManagerError, StateStore,
     audit::StoredAudit,
-    state::{LeaseState, MAX_RECONCILE_ATTEMPTS, PauseState},
+    state::{LeaseState, MAX_RECONCILE_ATTEMPTS, PauseState, workspace_record_key},
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -177,9 +177,14 @@ impl<S: StateStore, C: Clock> LeaseManager<S, C> {
     ) -> Result<(), ManagerError> {
         let mut state = self.lock_state()?;
         let mut next = state.clone();
+        let key = workspace_record_key(
+            work.target.tenant(),
+            work.target.workspace(),
+            work.target.sandbox_id(),
+        );
         let record = next
             .records
-            .get_mut(work.target.sandbox_id())
+            .get_mut(&key)
             .filter(|record| record.lease_id == work.target.lease_id())
             .ok_or_else(ManagerError::reconciliation)?;
         record.cleanup.complete = complete;

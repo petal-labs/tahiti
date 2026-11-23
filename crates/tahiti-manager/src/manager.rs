@@ -13,7 +13,7 @@ use crate::{
     state::{
         CleanupProgress, IDEMPOTENCY_RETENTION_MS, IdempotencyOutcome, IdempotencyRecord,
         LeaseState, MAX_IDEMPOTENCY_RECORDS, Owner, PauseState, PersistedState, Record,
-        RequestFingerprint, idempotency_scope,
+        RequestFingerprint, idempotency_scope, record_key,
     },
 };
 
@@ -33,11 +33,18 @@ impl<S: StateStore, C: Clock> LeaseManager<S, C> {
     pub fn open(store: S, clock: C) -> Result<Self, ManagerError> {
         let state = match store.load()? {
             Some(bytes) => {
-                serde_json::from_slice(&bytes).map_err(|_error| ManagerError::persistence())?
+                let (state, migrated) = PersistedState::decode(&bytes)?;
+                if migrated {
+                    // Commit the new version before serving, so an older
+                    // manager refuses this file instead of misreading it.
+                    let encoded =
+                        serde_json::to_vec(&state).map_err(|_error| ManagerError::persistence())?;
+                    store.save(&encoded)?;
+                }
+                state
             }
             None => PersistedState::default(),
         };
-        state.validate()?;
         Ok(Self {
             store,
             clock,
@@ -67,13 +74,14 @@ impl<S: StateStore, C: Clock> LeaseManager<S, C> {
     ) -> Result<Lease, ManagerError> {
         let now = self.clock.now_unix_ms()?;
         let expires = expiry(now, request.duration_ms())?;
+        let owner = Owner::from(authorization);
         let mut state = self.lock_state()?;
-        reject_active_or_reused(&state, request, now)?;
+        reject_active_or_reused(&state, &owner, request, now)?;
         let mut next = state.clone();
         next.records.insert(
-            request.sandbox_id().to_owned(),
+            record_key(&owner, request.sandbox_id()),
             Record {
-                owner: Owner::from(authorization),
+                owner,
                 lease_id: request.lease_id().to_owned(),
                 sandbox_id: request.sandbox_id().to_owned(),
                 expires_at_unix_ms: expires,
@@ -146,7 +154,7 @@ impl<S: StateStore, C: Clock> LeaseManager<S, C> {
         let mut state = self.lock_state()?;
         active_record(&state, authorization, target, now)?;
         let mut next = state.clone();
-        let record = record_mut(&mut next, target)?;
+        let record = record_mut(&mut next, authorization, target)?;
         record.expires_at_unix_ms = expires;
         record.audit = audit(AuditEvent::Renewed, now);
         let owner = record.owner.clone();
@@ -183,8 +191,9 @@ impl<S: StateStore, C: Clock> LeaseManager<S, C> {
             .filter(|record| record.retain_until_unix_ms > now && record.owner == owner)
             .and_then(|record| record.outcome.lease.as_ref())
             .filter(|lease| lease.sandbox_id == sandbox_id);
+        let key = record_key(&owner, sandbox_id);
         let releasable = claimed.is_some_and(|lease| {
-            state.records.get(sandbox_id).is_some_and(|record| {
+            state.records.get(&key).is_some_and(|record| {
                 record.lease_id == lease.lease_id
                     && record.owner == owner
                     && record.lease_state == LeaseState::Active
@@ -195,7 +204,7 @@ impl<S: StateStore, C: Clock> LeaseManager<S, C> {
             let mut next = state.clone();
             let record = next
                 .records
-                .get_mut(sandbox_id)
+                .get_mut(&key)
                 .ok_or_else(ManagerError::internal)?;
             record.lease_state = LeaseState::Released;
             record.audit = audit(AuditEvent::Released, now);
@@ -273,7 +282,7 @@ impl<S: StateStore, C: Clock> LeaseManager<S, C> {
             current.expires_at_unix_ms,
         );
         let mut next = state.clone();
-        let record = record_mut(&mut next, target)?;
+        let record = record_mut(&mut next, authorization, target)?;
         record.lease_state = LeaseState::Released;
         record.audit = audit(AuditEvent::Released, now);
         self.commit(&mut state, next)?;
@@ -321,7 +330,7 @@ impl<S: StateStore, C: Clock> LeaseManager<S, C> {
             return Err(ManagerError::invalid_transition());
         }
         let mut next = state.clone();
-        let record = record_mut(&mut next, target)?;
+        let record = record_mut(&mut next, authorization, target)?;
         record.sandbox_state = next_state;
         record.audit = audit(AuditEvent::Transitioned, now);
         self.commit(&mut state, next)?;
@@ -499,15 +508,16 @@ fn acquire_outcome(
     request: &IdempotentAcquireRequest,
     now: u64,
 ) -> Result<IdempotencyOutcome, ManagerError> {
-    if reject_active_or_reused(state, request.lease(), now).is_err() {
+    let owner = Owner::from(authorization);
+    if reject_active_or_reused(state, &owner, request.lease(), now).is_err() {
         return Ok(IdempotencyOutcome::conflict());
     }
     let expires = expiry(now, request.lease().duration_ms())?;
     let lease = lease(request.lease_id(), &request.spec().sandbox_id, expires);
     state.records.insert(
-        request.spec().sandbox_id.clone(),
+        record_key(&owner, &request.spec().sandbox_id),
         Record {
-            owner: Owner::from(authorization),
+            owner,
             lease_id: request.lease_id().to_owned(),
             sandbox_id: request.spec().sandbox_id.clone(),
             expires_at_unix_ms: expires,
@@ -553,11 +563,12 @@ fn active_record<'a>(
     target: &LeaseTarget,
     now: u64,
 ) -> Result<&'a Record, ManagerError> {
+    let owner = Owner::from(authorization);
     let record = state
         .records
-        .get(target.sandbox_id())
+        .get(&record_key(&owner, target.sandbox_id()))
         .ok_or_else(ManagerError::not_found)?;
-    if record.owner != Owner::from(authorization) {
+    if record.owner != owner {
         return Err(ManagerError::not_found());
     }
     if record.lease_id != target.lease_id() {
@@ -569,8 +580,13 @@ fn active_record<'a>(
     Ok(record)
 }
 
+/// Refuses a claim that reuses any lease ID, or names a sandbox that the
+/// caller's own workspace still holds. Lease IDs are server-chosen and
+/// globally unique; sandbox IDs belong to one workspace, so another
+/// workspace's sandboxes never decide the answer.
 fn reject_active_or_reused(
     state: &PersistedState,
+    owner: &Owner,
     request: &LeaseRequest,
     now: u64,
 ) -> Result<(), ManagerError> {
@@ -581,7 +597,7 @@ fn reject_active_or_reused(
     {
         return Err(ManagerError::conflict());
     }
-    if let Some(record) = state.records.get(request.sandbox_id()) {
+    if let Some(record) = state.records.get(&record_key(owner, request.sandbox_id())) {
         let active = record.lease_state == LeaseState::Active && record.expires_at_unix_ms > now;
         // An ended lease keeps its sandbox ID until reconciliation reaps the
         // sandbox: replacing the record would drop that cleanup and leave
@@ -597,11 +613,15 @@ fn reject_active_or_reused(
 
 fn record_mut<'a>(
     state: &'a mut PersistedState,
+    authorization: &AuthorizationContext,
     target: &LeaseTarget,
 ) -> Result<&'a mut Record, ManagerError> {
     state
         .records
-        .get_mut(target.sandbox_id())
+        .get_mut(&record_key(
+            &Owner::from(authorization),
+            target.sandbox_id(),
+        ))
         .ok_or_else(ManagerError::not_found)
 }
 

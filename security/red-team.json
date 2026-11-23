@@ -8,6 +8,7 @@
     { "id": "RT-CRED-001", "category": "credentials", "enabled": true, "timeout_ms": 20000 },
     { "id": "RT-BROWSER-001", "category": "browser", "enabled": true, "timeout_ms": 20000 },
     { "id": "RT-LEASE-001", "category": "leases", "enabled": true, "timeout_ms": 20000 },
+    { "id": "RT-LEASE-002", "category": "leases", "enabled": true, "timeout_ms": 20000 },
     { "id": "RT-AUDIT-001", "category": "audit", "enabled": true, "timeout_ms": 20000 },
     { "id": "RT-RUNTIME-001", "category": "runtime", "enabled": true, "timeout_ms": 20000 },
     { "id": "RT-NODE-001", "category": "node", "enabled": true, "timeout_ms": 20000 }

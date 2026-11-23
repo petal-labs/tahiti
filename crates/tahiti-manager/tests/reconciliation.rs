@@ -215,8 +215,10 @@ fn a_sandbox_awaiting_cleanup_cannot_be_reacquired_until_it_is_reaped() {
         }
 
         // The old sandbox may still be running. Handing its ID to a new
-        // lease would drop its cleanup and leave it running unleased.
-        for (caller, lease) in [(&other, "lease-2"), (&owner, "lease-3")] {
+        // lease in its workspace would drop its cleanup and leave it
+        // running unleased.
+        let same_workspace = authorization("tenant-a", "workspace-a", "run-2");
+        for (caller, lease) in [(&same_workspace, "lease-2"), (&owner, "lease-3")] {
             let error = manager
                 .acquire(
                     caller,
@@ -225,6 +227,13 @@ fn a_sandbox_awaiting_cleanup_cannot_be_reacquired_until_it_is_reaped() {
                 .expect_err("pending cleanup blocks reacquisition");
             assert_eq!(error.code(), ManagerErrorCode::Conflict);
         }
+        // Another tenant's ID of the same name is its own sandbox.
+        manager
+            .acquire(
+                &other,
+                &LeaseRequest::new("lease-other", "sandbox-1", 1_000).expect("request"),
+            )
+            .expect("another tenant is never blocked");
 
         let driver = FakeReconcileDriver::present("uid-1");
         let audit = MemoryLifecycleAuditSink::new();

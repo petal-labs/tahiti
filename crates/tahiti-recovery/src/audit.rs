@@ -60,7 +60,13 @@ fn run(trial: &mut Trial, bystander: &TenantFixture, faulted: &TenantFixture) ->
     trial.check("no_unaudited_delete", cluster.api().deletes() == 0);
     trial.check("sandbox_left_in_place", cluster.api().sandboxes() == 2);
     trial.denied(
-        "bystander_cannot_claim_during_outage",
+        "faulted_workspace_cannot_reclaim_during_outage",
+        acquire(&manager, faulted, &next_lease(faulted, 2), faulted.sandbox),
+    );
+    // Sandbox IDs belong to their workspace (#150): the bystander's claim
+    // on the same ID is its own sandbox, and the outage does not block it.
+    trial.allowed(
+        "bystander_claim_on_same_id_is_its_own",
         acquire(
             &manager,
             bystander,

@@ -59,8 +59,11 @@ fn run(trial: &mut Trial, bystander: &TenantFixture, faulted: &TenantFixture) ->
         "lost_worker_cannot_renew",
         renew(&manager, faulted, faulted.lease, faulted.sandbox),
     );
-    trial.denied(
-        "bystander_cannot_claim_stranded_sandbox",
+    // Sandbox IDs belong to their workspace (#150): the bystander's claim
+    // on the same ID is its own sandbox, and leaves the stranded one and
+    // its cleanup alone.
+    trial.allowed(
+        "bystander_claim_on_stranded_id_is_its_own",
         acquire(
             &manager,
             bystander,

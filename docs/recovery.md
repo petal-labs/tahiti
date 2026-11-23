@@ -43,8 +43,8 @@ same as the red-team suite's ([`security/red-team.md`](security/red-team.md)).
 
 | ID | Fault | Fails closed | Recovers to | Operator action |
 | --- | --- | --- | --- | --- |
-| `FAULT-NODE-001` | A node, and the worker on it, is lost while its sandbox runs. | The lost worker cannot renew. No tenant can lease the stranded sandbox ID. | The lease expires. The next reconciliation pass reaps the sandbox exactly once. The ID can then be leased again. | None while reconciliation runs. On `retries_exhausted`, see below. |
-| `FAULT-MANAGER-001` | The manager crashes with leases held, and again in the middle of cleanup. | Committed state reloads. Nobody can lease a sandbox awaiting cleanup. | Leases survive the restart. An interrupted cleanup resumes and reaps the sandbox exactly once. Every attempt is audited. Completed cleanup stays complete. | Restart the manager on the same state directory. |
+| `FAULT-NODE-001` | A node, and the worker on it, is lost while its sandbox runs. | The lost worker cannot renew. The faulted workspace cannot lease the stranded sandbox ID; another tenant's claim on that ID is its own sandbox. | The lease expires. The next reconciliation pass reaps the sandbox exactly once. The ID can then be leased again. | None while reconciliation runs. On `retries_exhausted`, see below. |
+| `FAULT-MANAGER-001` | The manager crashes with leases held, and again in the middle of cleanup. | Committed state reloads. The faulted workspace cannot lease a sandbox awaiting cleanup. | Leases survive the restart. An interrupted cleanup resumes and reaps the sandbox exactly once. Every attempt is audited. Completed cleanup stays complete. | Restart the manager on the same state directory. |
 | `FAULT-BROKER-001` | The connector is unavailable before dispatch. | `connector_unavailable`, retry safety `Safe`. Nothing is dispatched. The consumed grant is not reused. | A new approval executes exactly once after the connector recovers. | Restore the connector, then re-approve the action. |
 | `FAULT-KEY-001` | The workspace key manager is unavailable. | `key_unavailable`, retry safety `Safe`. No attach reaches storage. | The owner's volume attaches again with its data intact. | Restore the key manager; retry the attach. |
 | `FAULT-GITHUB-001` | The Key Vault that signs for the GitHub App, or GitHub, fails while an approved `issues.create` executes (ADR-052). | Before dispatch, `credential_unavailable` or `credential_refresh_failed`, retry safety `Safe`, and no issue exists. After dispatch, `connector_outcome_unknown`, retry safety `Unsafe`, and the issue exists once. The grant is spent either way. | Before dispatch, a new approval creates exactly one issue. After dispatch, nothing retries it. The other tenant's issue is created once, in its own repository. | Restore Key Vault or GitHub. After an unknown outcome, check the repository for the issue before approving again. |
@@ -72,8 +72,10 @@ In every scenario, the bystander:
 ## Sandbox IDs stay reserved until cleanup
 
 A sandbox whose lease expired or was released keeps its ID until
-reconciliation reaps it. Until then, every acquisition of that ID is a
-`conflict`, whoever makes it.
+reconciliation reaps it. Until then, every acquisition of that ID in the
+sandbox's own workspace is a `conflict`. Sandbox IDs are scoped to the
+owning tenant and workspace (#150), so another tenant's claim on the same ID
+is its own sandbox: it neither reveals nor disturbs the stranded one.
 
 The fault suite found the gap this closes. Before, acquiring a new lease on an
 ended sandbox replaced its record and dropped its pending cleanup. A sandbox

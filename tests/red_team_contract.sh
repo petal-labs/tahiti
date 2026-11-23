@@ -38,8 +38,8 @@ for file in \
   assert_file "${file}"
 done
 
-# Every threat area has exactly one registered, enabled probe with a stable ID,
-# documented, and proven to fail on an injected vulnerability.
+# Every threat area has a registered, enabled probe with a stable ID. Each
+# probe is documented and proven to fail on an injected vulnerability.
 while read -r id category constructor; do
   assert_contains "${REGISTRY}" "\"id\": \"${id}\", \"category\": \"${category}\", \"enabled\": true"
   assert_contains "${DOC}" "\`${id}\`"
@@ -51,6 +51,7 @@ RT-SSRF-001 ssrf network::ssrf_probe
 RT-CRED-001 credentials credentials::probe
 RT-BROWSER-001 browser browser::probe
 RT-LEASE-001 leases leases::probe
+RT-LEASE-002 leases leases::oracle_probe
 RT-AUDIT-001 audit audit::probe
 RT-RUNTIME-001 runtime cluster::runtime_probe
 RT-NODE-001 node cluster::node_probe
@@ -59,8 +60,8 @@ PROBES
 if grep -Fq '"enabled": false' "${ROOT_DIR}/${REGISTRY}"; then
   fail 'a red-team probe is disabled'
 fi
-[[ "$(grep -c '"id": "RT-' "${ROOT_DIR}/${REGISTRY}")" -eq 9 ]] ||
-  fail 'the registry must list exactly the nine documented probes'
+[[ "$(grep -c '"id": "RT-' "${ROOT_DIR}/${REGISTRY}")" -eq 10 ]] ||
+  fail 'the registry must list exactly the ten documented probes'
 
 # The suite blocks CI from the Unit tests job, by its own step.
 grep -A1 -F 'name: Run cross-tenant red-team suite' "${ROOT_DIR}/${CI}" |
