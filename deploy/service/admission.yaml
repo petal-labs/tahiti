@@ -69,6 +69,11 @@ spec:
       message: "a Tahiti sandbox is leased, and the isolation policy selects its pod"
       reason: Forbidden
     - expression: |-
+        !has(object.metadata.annotations)
+        && dyn(object.spec.podTemplate.?metadata.orValue({})).all(field, field == 'labels')
+      message: "a Tahiti sandbox and its pod carry no annotations: Kata and the kubelet read some as configuration"
+      reason: Forbidden
+    - expression: |-
         variables.pod.all(field, field in ['runtimeClassName', 'nodeSelector', 'tolerations', 'automountServiceAccountToken', 'enableServiceLinks', 'hostNetwork', 'hostPID', 'hostIPC', 'restartPolicy', 'securityContext', 'containers', 'volumes'])
       message: "a Tahiti sandbox's pod has only the driver's fields"
       reason: Forbidden
@@ -179,6 +184,11 @@ spec:
         && object.metadata.?labels.orValue({})[?'tahiti.dev/component'].orValue('') == 'volume-checksum'
         && object.spec.template.?metadata.?labels.orValue({})[?'tahiti.dev/component'].orValue('') == 'volume-checksum'
       message: "a Tahiti job is a checksum job"
+      reason: Forbidden
+    - expression: |-
+        !has(object.metadata.annotations)
+        && dyn(object.spec.template.?metadata.orValue({})).all(field, field == 'labels')
+      message: "a checksum job and its pod carry no annotations"
       reason: Forbidden
     - expression: |-
         variables.spec.?backoffLimit.orValue(6) == 0

@@ -62,6 +62,11 @@ render:
     the sandbox is labelled with), `tmp`, and one bundle Secret with exactly
     its two keys, mode 0400, mounted read-only.
 
+  - no annotations on the Sandbox or its pod, and no pod-template metadata
+    but labels. Kata reads `io.katacontainers.config.*` pod annotations as
+    hypervisor and agent configuration, and the kubelet reads others, such
+    as AppArmor's, as security settings.
+
   The image is the only free field.
 - **Checksum Jobs:**
   - named and labelled as the backend names them;
@@ -70,7 +75,8 @@ render:
   - the pinned reader image and exactly `READER_SCRIPT`;
   - root, adding only `DAC_OVERRIDE`, unprivileged, with a read-only root;
   - one workspace claim mounted read-only, with no token, host namespace,
-    node name, toleration, or runtime class.
+    node name, toleration, or runtime class;
+  - no annotations on the Job or its pod.
 - **NetworkPolicies:** only `tahiti-sandbox-isolation`,
   `tahiti-guest-ingress`, and `tahiti-guest-egress`, each with exactly its
   rendered spec and label. The egress policy admits the shipped proxy port,
@@ -138,9 +144,9 @@ defaults, and a mutation of each pinned field must be refused.
   - the service's six manifests are admitted, on create and update, and
     with the defaults the API server adds;
   - another identity is not matched;
-  - 93 single-field mutations are each refused: 48 of the Sandbox, 32 of
+  - 99 single-field mutations are each refused: 52 of the Sandbox, 34 of
     the Job, and 13 of the network policies;
-  - deleting any one of the 25 validations, or the match condition, fails
+  - deleting any one of the 27 validations, or the match condition, fails
     the suite.
 - **Fixtures:** `the_admission_fixtures_are_the_drivers_own_manifests`
   (`tahiti-driver-k8s`) and
@@ -157,14 +163,22 @@ defaults, and a mutation of each pinned field must be refused.
     `verify-default-install.sh`, unmodified, passed all eight checks. It
     failed with each binding removed, with a policy removed, and with a
     policy the API server type-checks with a warning;
-  - all 93 mutants were refused as the service's account: 92 by their
-    policy, and the privileged Job by field validation, as invalid beside
-    `allowPrivilegeEscalation: false`;
+  - all 93 mutants of the time were refused as the service's account: 92
+    by their policy, and the privileged Job by field validation, as invalid
+    beside `allowPrivilegeEscalation: false`;
   - `live_egress.rs` and `live_guest.rs` passed, with every Sandbox and
     network policy created through the policies;
   - `live_aks.rs`, run as the service's own account under `baseline`,
     passed. Its admitted checksum Job read the disk as root with only
     `DAC_OVERRIDE`, and reported exactly the written tree's digest.
+- **Annotations, added after the AKS run (on kube-apiserver v1.36.0):**
+  - a security review found the first policy left annotations unchecked,
+    so the two annotation validations came after the live run;
+  - on a local kube-apiserver v1.36.0 with the Sandbox CRD, the service's
+    six manifests, the API server's Job defaults included, are still
+    admitted;
+  - all 99 mutants are refused: 97 by their policy, the privileged Job by
+    field validation, and a pod-template name by the CRD's schema.
 - **Contract:** `tests/admission_policy_contract.sh`.
 
 ## Consequences

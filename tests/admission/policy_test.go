@@ -307,6 +307,22 @@ func TestEveryHardenedSandboxFieldIsEnforced(t *testing.T) {
 		{"a service", func(o map[string]any) { at(o, "spec")["service"] = true }},
 		{"claim templates", func(o map[string]any) { at(o, "spec")["volumeClaimTemplates"] = []any{} }},
 		{"a shutdown that deletes", func(o map[string]any) { at(o, "spec")["shutdownPolicy"] = "Delete" }},
+		{"a Kata annotation on the pod", func(o map[string]any) {
+			at(o, "spec", "podTemplate", "metadata")["annotations"] = map[string]any{
+				"io.katacontainers.config.hypervisor.kernel_params": "init=/bin/sh",
+			}
+		}},
+		{"an AppArmor annotation on the pod", func(o map[string]any) {
+			at(o, "spec", "podTemplate", "metadata")["annotations"] = map[string]any{
+				"container.apparmor.security.beta.kubernetes.io/workload": "unconfined",
+			}
+		}},
+		{"an annotation on the sandbox", func(o map[string]any) {
+			at(o, "metadata")["annotations"] = map[string]any{"agents.x-k8s.io/any": "x"}
+		}},
+		{"another pod template field", func(o map[string]any) {
+			at(o, "spec", "podTemplate", "metadata")["name"] = "chosen"
+		}},
 	})
 }
 
@@ -371,6 +387,14 @@ func TestEveryChecksumJobFieldIsEnforced(t *testing.T) {
 		{"a deadline past the bound", func(o map[string]any) { at(o, "spec")["activeDeadlineSeconds"] = 1801 }},
 		{"parallel runs", func(o map[string]any) { at(o, "spec")["parallelism"] = 4 }},
 		{"another name", func(o map[string]any) { at(o, "metadata")["name"] = "debug" }},
+		{"an annotation on the job", func(o map[string]any) {
+			at(o, "metadata")["annotations"] = map[string]any{"x": "y"}
+		}},
+		{"an annotation on the reader pod", func(o map[string]any) {
+			at(o, "spec", "template", "metadata")["annotations"] = map[string]any{
+				"container.apparmor.security.beta.kubernetes.io/checksum": "unconfined",
+			}
+		}},
 		// A Job without labels takes its pod template's, so only a template
 		// without the label is a job the backend did not render.
 		{"pods without the component label", func(o map[string]any) {

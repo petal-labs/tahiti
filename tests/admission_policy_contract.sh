@@ -42,6 +42,12 @@ for name in tahiti-sandboxes tahiti-checksum-jobs tahiti-network-policies; do
   assert_count 2 "${POLICY}" "  name: ${name}"
   assert_contains "${VERIFY}" "${name}"
 done
+# Kata and the kubelet read pod annotations as configuration, so neither a
+# Sandbox, a checksum Job, nor their pods may carry any.
+assert_count 2 "${POLICY}" '!has(object.metadata.annotations)'
+assert_contains "${POLICY}" "dyn(object.spec.podTemplate.?metadata.orValue({})).all(field, field == 'labels')"
+assert_contains "${POLICY}" "dyn(object.spec.template.?metadata.orValue({})).all(field, field == 'labels')"
+assert_contains tests/admission/policy_test.go '"a Kata annotation on the pod"'
 if grep -Eq 'paramKind|auditAnnotations|messageExpression' "${ROOT_DIR}/${POLICY}"; then
   fail 'the policies take no parameters and need nothing tests/admission does not compile'
 fi

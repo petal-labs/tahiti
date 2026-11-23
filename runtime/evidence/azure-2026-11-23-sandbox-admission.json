@@ -144,5 +144,19 @@
     "listening_ports": 0,
     "pki_record_key_kubeconfig_and_context_deleted": true
   },
-  "passed": true
+  "passed": true,
+  "amendment": {
+    "after_the_live_run": "A security review of the committed policy found that it checked no annotations, though Kata reads io.katacontainers.config.* pod annotations as hypervisor and agent configuration and the kubelet reads AppArmor annotations. Two validations now refuse any annotation on a Sandbox, a checksum Job, or their pods, and any pod-template metadata but labels.",
+    "verified_on": "a local kube-apiserver v1.36.0 with etcd 3.6.5 and the pinned Sandbox CRD, not on AKS: the AKS cluster had been deleted",
+    "fixtures": "the six service manifests admitted, the Job with the API server's own defaults and generated template metadata; the verifier's probes passed",
+    "mutants": {
+      "total": 99,
+      "refused_by_their_policy": 97,
+      "refused_earlier_by_field_validation": 1,
+      "refused_earlier_by_the_schema": 1,
+      "admitted": 0,
+      "schema_detail": "a pod-template metadata name, which the Sandbox CRD's schema does not allow"
+    },
+    "not_reproven_on_aks": "the live suites and live_aks ran against the policy without the annotation validations; those validations add refusals only, and admit the same service manifests"
+  }
 }
