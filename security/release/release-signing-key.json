@@ -1,0 +1,6 @@
+{
+  "builder_id": "https://github.com/petal-labs/tahiti/scripts/release-images.sh@v1",
+  "key_id": "tahiti-release",
+  "public_key": "45872eac9d385271aa945fab2f87a38bc1642edf011b9d948ed1de2a39f2e3f1",
+  "version": 1
+}

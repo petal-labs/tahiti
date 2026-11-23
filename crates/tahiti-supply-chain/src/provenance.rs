@@ -44,7 +44,7 @@ pub struct ProvenanceError {
 }
 
 impl ProvenanceError {
-    const fn new(code: ProvenanceErrorCode) -> Self {
+    pub(crate) const fn new(code: ProvenanceErrorCode) -> Self {
         Self { code }
     }
 
@@ -70,7 +70,7 @@ impl fmt::Display for ProvenanceError {
 
 impl Error for ProvenanceError {}
 
-fn fail<T>(code: ProvenanceErrorCode) -> Result<T, ProvenanceError> {
+pub(crate) fn fail<T>(code: ProvenanceErrorCode) -> Result<T, ProvenanceError> {
     Err(ProvenanceError::new(code))
 }
 
@@ -177,6 +177,20 @@ impl ProvenanceKey {
         hex(&self.signing.verifying_key().to_bytes())
     }
 
+    /// Signs an in-toto statement as a DSSE envelope, over the DSSE
+    /// pre-authentication encoding, exactly as admission verifies it.
+    pub(crate) fn sign_statement(&self, statement: &Value) -> Result<Vec<u8>, ProvenanceError> {
+        let payload = serde_json::to_vec(statement)
+            .map_err(|_error| ProvenanceError::new(ProvenanceErrorCode::InvalidEvidence))?;
+        let signature: Signature = self.signing.sign(&pae(PAYLOAD_TYPE, &payload));
+        serde_json::to_vec_pretty(&json!({
+            "payloadType": PAYLOAD_TYPE,
+            "payload": STANDARD.encode(&payload),
+            "signatures": [{"keyid": self.key_id, "sig": STANDARD.encode(signature.to_bytes())}],
+        }))
+        .map_err(|_error| ProvenanceError::new(ProvenanceErrorCode::InvalidEvidence))
+    }
+
     /// Reports whether this key is the one `trust` names, so a wrong CI
     /// secret is caught before anything is signed.
     #[must_use]
@@ -241,6 +255,20 @@ impl ProvenanceTrust {
             }
             _ => fail(ProvenanceErrorCode::InvalidKey),
         }
+    }
+}
+
+impl ProvenanceTrust {
+    pub(crate) fn key_id(&self) -> &str {
+        &self.key_id
+    }
+
+    pub(crate) fn public_key_hex(&self) -> String {
+        hex(&self.public.to_bytes())
+    }
+
+    pub(crate) fn builder_id(&self) -> &str {
+        &self.builder_id
     }
 }
 
@@ -324,15 +352,7 @@ pub fn sign_evidence(
             },
         },
     });
-    let payload = serde_json::to_vec(&statement)
-        .map_err(|_error| ProvenanceError::new(ProvenanceErrorCode::InvalidEvidence))?;
-    let signature: Signature = key.signing.sign(&pae(PAYLOAD_TYPE, &payload));
-    serde_json::to_vec_pretty(&json!({
-        "payloadType": PAYLOAD_TYPE,
-        "payload": STANDARD.encode(&payload),
-        "signatures": [{"keyid": key.key_id, "sig": STANDARD.encode(signature.to_bytes())}],
-    }))
-    .map_err(|_error| ProvenanceError::new(ProvenanceErrorCode::InvalidEvidence))
+    key.sign_statement(&statement)
 }
 
 /// Verifies a provenance envelope against the trust anchor and the files on
@@ -516,7 +536,7 @@ fn decode_32(value: &str) -> Option<[u8; 32]> {
     Some(bytes)
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     bytes
         .iter()

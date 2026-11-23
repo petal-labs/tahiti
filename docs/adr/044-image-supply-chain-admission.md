@@ -187,10 +187,9 @@ PATH=<tool dir>/bin:$PATH ./scripts/supply-chain-evidence.sh <evidence dir>
 - **Attestation source.** ADR-055 adds `OciAttestationSource`, which reads
   DSSE attestations from an image's OCI referrers in Azure Container
   Registry.
-- **Not wired yet.**
-  - CI signs provenance for its evidence, not attestations for
-    deployable images. Signing release images for admission is a release
-    process step.
-  - Cosign/Sigstore interoperability is a follow-up.
+- **Release images.** CI signs provenance for its evidence, not
+  attestations for deployable images. ADR-061 signs Tahiti's own release
+  images with a separate release key, and decides Cosign/Sigstore
+  interoperability.
 - **Scan freshness.** An admitted image must be rescanned and its scan
   attestation re-signed within the scan age to keep starting.

@@ -55,6 +55,8 @@ jobs:
         run: ./tests/telemetry_contract.sh
       - name: Verify supply-chain contract
         run: ./tests/supply_chain_contract.sh
+      - name: Verify release images contract
+        run: ./tests/release_images_contract.sh
       - name: Verify egress proxy contract
         run: ./tests/egress_proxy_contract.sh
       - name: Verify cross-tenant red-team contract
@@ -243,6 +245,8 @@ jobs:
       - name: Run Go fixture and client conformance tests
         working-directory: protocol/go
         run: go test ./...
+      - name: Build an outside module against the Go client release
+        run: ./tests/go_module_release_contract.sh
 
   admission-policy:
     name: Sandbox namespace admission

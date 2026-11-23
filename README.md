@@ -89,6 +89,7 @@ cargo test -p tahiti-driver-k8s-spike --all-targets
 cargo test -p tahiti-bench --all-targets
 ./scripts/benchmark-capacity.sh <exact-kube-context> <namespace> <workload image@sha256:...> <browser image@sha256:...> <azure region> <azure vm size> <evidence.json>  # live cluster only
 (cd protocol/go && go generate ./... && go test ./...)
+./tests/go_module_release_contract.sh
 ./tests/petalflow_lifecycle_contract.sh
 ./tests/petalflow_computer_contract.sh
 (cd integrations/petalflow && go vet ./... && go test -race ./...)
@@ -100,6 +101,8 @@ cargo test -p tahiti-telemetry --all-targets
 cargo test -p tahiti-supply-chain --all-targets
 ./scripts/install-supply-chain-tools.sh <tool dir>  # Linux x86_64 pins Trivy
 PATH=<tool dir>/bin:$PATH ./scripts/supply-chain-evidence.sh <evidence dir outside the repo>
+./tests/release_images_contract.sh
+TAHITI_RELEASE_SIGNING_KEY_FILE=<seed file> ./scripts/release-images.sh release <registry> <policy revision> <out dir>  # release operators only
 ```
 
 Bootstrap conventions are recorded in

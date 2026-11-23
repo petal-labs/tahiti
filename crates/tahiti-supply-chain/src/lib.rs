@@ -15,6 +15,7 @@ mod error;
 mod policy;
 mod provenance;
 mod reference;
+mod release;
 mod time;
 
 pub use admission::{AdmittedImage, ImageAdmission};
@@ -37,3 +38,8 @@ pub use provenance::{
     verify_evidence,
 };
 pub use reference::{ImageReference, MAX_IMAGE_REFERENCE_BYTES};
+pub use release::{
+    MAX_SCAN_REPORT_BYTES, RELEASE_BUILD_TYPE, RELEASE_BUILDER_ID, RELEASE_IMAGES,
+    RELEASE_MAX_SCAN_AGE_SECONDS, RELEASE_MAX_WAIVER_SECONDS, ReleaseAttestations, ReleaseImage,
+    ReleaseWaiver, release_trust_policy, sign_release_attestations,
+};

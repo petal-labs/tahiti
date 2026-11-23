@@ -64,6 +64,63 @@ the restart. Lease state survives on its volume, and after the restart each
 ready sandbox's guest credentials return with its next renewal
 ([`recovery.md`](recovery.md)).
 
+### Releasing Tahiti's images
+
+The service and guest images are released with `scripts/release-images.sh`
+(ADR-061), from a clean checkout of the commit to release, by an operator who
+holds the release key:
+
+```sh
+TAHITI_RELEASE_SIGNING_KEY_FILE=<seed file> \
+TAHITI_REGISTRY_USERNAME=<user> TAHITI_REGISTRY_PASSWORD=<token> \
+  ./scripts/release-images.sh release <registry> <policy revision> <out dir>
+```
+
+For Azure Container Registry, `az acr login --name <registry> --expose-token`
+gives the user and token, and `docker login` with them lets the build push.
+The script:
+
+1. builds each image twice from scratch and stops unless both builds have
+   the same digest;
+2. pushes it by digest, tagged with the commit;
+3. scans it with Trivy, then signs SLSA provenance, the CycloneDX SBOM, and
+   the scan with the release key;
+4. attaches the three envelopes as DSSE referrers, reads them back from the
+   registry, and admits the image under the release trust policy.
+
+A critical finding stops the release unless it is waived. The guest image's
+Debian base carries CVE-2023-45853 in `zlib1g`, which Debian will not fix, so
+each release waives it for the guest digest only, with an expiry at most 90
+days away:
+
+```sh
+TAHITI_RELEASE_SIGNING_KEY_FILE=<seed file> \
+  ./scripts/release-images.sh release <registry> <policy revision> <out dir> \
+  --waive tahiti-guest:CVE-2023-45853@<YYYY-MM-DD>
+```
+
+Waive only a finding you have reviewed: the script prints the critical
+findings it refuses, and keeps each image's Trivy report in `<out dir>`. `<out dir>/release.json` records each image digest, and
+`<out dir>/trust-policy.json` is the release trust policy for that registry.
+Deploy the service by that digest with `install-service.sh`, and build
+workload images `FROM` the guest digest.
+
+A release image keeps starting only while its scan is at most seven days old.
+Before then, re-attest it at the commit it was built from, with a higher
+policy revision and the same waivers:
+
+```sh
+TAHITI_RELEASE_SIGNING_KEY_FILE=<seed file> \
+  ./scripts/release-images.sh attest <registry>/tahiti-guest@sha256:<digest> <commit> <policy revision> <out dir> \
+  --waive tahiti-guest:CVE-2023-45853@<YYYY-MM-DD>
+```
+
+To revoke a release image, publish a higher revision of the trust policy
+with its digest in `revoked_digests`. To revoke the key, list
+`tahiti-release` in `revoked_key_ids`, generate a new key with
+`tahiti-provenance generate-key`, commit its public half to
+`security/release/release-signing-key.json`, and re-release.
+
 ### Manager state version 2
 
 Manager state version 2 keys each sandbox record by its owning tenant,
