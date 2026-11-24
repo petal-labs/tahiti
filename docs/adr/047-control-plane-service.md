@@ -169,8 +169,9 @@ audits, how the data plane reaches a guest, and when it reconciles.
 - The Rust client now passes its operations against the real service, over
   real mutual TLS. Unauthenticated, cross-tenant, stale-lease, malformed,
   and dependency-failure cases are tested against it.
-- Lease state is still owned by one process (R1, #146). Two replicas would
-  each accept leases.
+- Lease state is still owned by one process (R1, #146). Since ADR-062 a
+  second manager is refused rather than accepting leases of its own, and a
+  restored older snapshot is refused, but there is no failover.
 - On Kubernetes, the data plane reaches each sandbox's guest helper
   (ADR-058). Its live conformance in Kata is #79.
 - The service runs the egress proxy and registers each lease's grant with

@@ -1907,8 +1907,10 @@ dependencies = [
 name = "tahiti-manager"
 version = "0.1.0"
 dependencies = [
+ "rustix",
  "serde",
  "serde_json",
+ "sha2",
  "tahiti-auth",
  "tahiti-driver",
  "tahiti-protocol",

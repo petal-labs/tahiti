@@ -25,15 +25,43 @@ running with no lease. Old lease identifiers cannot mutate replacement records.
 The file store bounds snapshots to 1 MiB, decodes a closed versioned schema, and
 atomically replaces the previous snapshot only after flushing the new file. A
 malformed, oversized, unknown-version, or unavailable state fails closed. The
-current schema is version 2. A version-1 snapshot, keyed by sandbox
-identifier alone, is re-keyed by owning workspace, validated, and saved on
-open; [`operations.md`](operations.md#manager-state-version-2) describes the
+current schema is version 3, which adds a commit `generation`. A version-2
+snapshot opens at generation 0. A version-1 snapshot, keyed by sandbox
+identifier alone, is also re-keyed by owning workspace. Either is validated
+and saved as version 3 on open;
+[`operations.md`](operations.md#manager-state-version-3) describes the
 upgrade. A record whose key is not its own owner's workspace and sandbox is
 refused. The
 state file is created with owner-only permissions on Unix. The parent directory
 is trusted deployment configuration and must be writable only by the Tahiti
-service identity. Rollback protection and multi-process leader coordination are
-intentionally outside this single-manager boundary.
+service identity.
+
+## One fenced manager
+
+One manager owns the state, and two cases that could corrupt it are refused
+instead ([ADR-062](adr/062-fenced-single-manager-state.md), #146):
+
+- **A second manager.** `FileStateStore::open` holds an exclusive lock on a
+  sibling `.lock` file for the store's lifetime. A second store on the same
+  path fails with `StateHeld`. The lock ends with the process, even after a
+  crash. It covers one host's local file system only.
+- **A restored older snapshot.** `LeaseManager::open_anchored` checks the
+  state against a rollback anchor kept outside the state's volume. The
+  anchor records each commit's generation and the SHA-256 of the saved
+  bytes, by compare-and-swap. Each commit saves the file, then moves the
+  anchor, and only then takes effect. On open, a state older than the
+  anchor, or a missing state when an anchor exists, fails with
+  `StateRolledBack`. A state one unacknowledged write ahead of the anchor,
+  as a crash leaves it, opens, and the anchor catches up.
+- **A stale manager on another host.** A manager whose swap finds the
+  anchor moved by another writer is fenced. It refuses every later
+  operation, reads included, with `StateRolledBack`.
+
+When the anchor is unavailable, every change is refused with
+`persistence` and nothing in memory changes. A swap whose reply was lost is
+settled by reading the anchor again before the next commit. In production
+the anchor is `BlobStateAnchor`, one Azure blob. There is no standby
+manager and no failover: R1 in [`release-blockers.md`](release-blockers.md).
 
 ## Idempotent acquisition
 
@@ -79,5 +107,6 @@ the focused positive and security-negative suite with:
 
 ```sh
 cargo test -p tahiti-manager --all-targets
+cargo test -p tahiti-azure --features testing --test blob_state_anchor
 ./tests/manager_state_contract.sh
 ```

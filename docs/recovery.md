@@ -91,7 +91,7 @@ These are guarantees derived from the design, not service-level targets.
 
 | State | RPO | Why |
 | --- | --- | --- |
-| Lease and lifecycle state | 0 | The manager commits each change, including each cleanup attempt, before acting on it. The file store flushes and atomically replaces its snapshot. |
+| Lease and lifecycle state | 0 | The manager commits each change, including each cleanup attempt, before acting on it. The file store flushes and atomically replaces its snapshot, and the rollback anchor records it before it takes effect (ADR-062). A restored older snapshot is refused rather than silently losing changes. |
 | Approval grants and revocations | 0 | Committed before the action they govern. A revocation is persisted before its audit event. |
 | Lifecycle, broker, and memory audit | 0 for every decision that took effect | A decision is audited before its side effect. If audit fails, the action does not happen. |
 | Workspace volume data | The last write that reached the encrypted volume | Data the guest had not written to the volume before the fault is lost. |
@@ -255,3 +255,63 @@ nothing. Each refuses a tenant the operator does not manage
 request is in the operator audit stream before it acts, and each decision
 is in the volume audit stream: `retire_authorized`, `recover_authorized`,
 `destruction_pending`, or `destruction_confirmed`.
+
+## Recovering from a refused lease state
+
+The service refuses to start on lease state that another manager holds, or
+that is older than its rollback anchor (ADR-062, #146). It never repairs
+either case by itself. The startup error says which one it is
+([`operations.md`](operations.md#one-manager)).
+
+**Held state** (`lease state is held by another manager`). Another process
+on the node holds the state file's lock. Find it and stop it. The service
+then starts on its own state.
+
+**Rolled-back state** (`lease state is older than its rollback anchor`). The
+file is older than the last commit, or missing. Work in this order, and
+stop at the first step that works:
+
+1. **Recover the state file as last committed.** If the node, or its local
+   volume, comes back, the file at `state.path` opens as it is. Nothing else
+   is needed.
+2. **Otherwise, accept the newest snapshot as an incident step.** The
+   snapshot forgets everything after it was taken. Before the service
+   adopts it, remove what it cannot know about:
+   1. Restore the newest snapshot to `state.path`. Note when it was taken.
+   2. Delete every Sandbox created after the snapshot. The restored state
+      has no lease for them, so nothing would ever reap them. List them by
+      creation time:
+
+      ```sh
+      kubectl -n tahiti-sandboxes get sandboxes.agents.x-k8s.io \
+        -o custom-columns=NAME:.metadata.name,CREATED:.metadata.creationTimestamp \
+        --sort-by=.metadata.creationTimestamp
+      ```
+
+   3. Check the continuous copy of the lifecycle audit for leases released
+      after the snapshot. They are live again until they expire, after at
+      most `leases.duration_ms`, and their run can renew them. If that
+      matters, remove those runs' identity bindings until they have
+      expired.
+   4. Tell clients not to retry an idempotency key first used after the
+      snapshot. The restored state does not know the key, so a retry
+      creates a new sandbox.
+   5. A workspace volume that a deleted Sandbox held still names its lease,
+      so the workspace's next sandbox is refused with `lease_conflict`.
+      Nothing in Tahiti clears that holder; it needs a reviewed edit of the
+      claim.
+   6. Delete the anchor blob with your own credentials. This is the
+      decision to accept the older state, so record it in the incident:
+
+      ```sh
+      az storage blob delete --auth-mode login \
+        --account-name <account> --container-name <container> --name <blob>
+      ```
+
+   7. Start the service. It adopts the snapshot, writes a new anchor, and
+      reconciles before serving.
+
+A manager that was fenced while running, because another host committed
+after it, refuses every request with `internal`. Stop it. It never commits
+again, and its state file is refused on restart. The manager that moved the
+anchor holds the current state.

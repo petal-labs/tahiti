@@ -48,7 +48,7 @@ assert_contains "${SRC}/startup.rs" '.preflight()'
 assert_contains crates/tahiti-driver-k8s/src/driver.rs 'pub async fn preflight'
 # On Kubernetes the driver itself delivers each lease's guest bundle and
 # finds its guest (ADR-058); nothing stands in for it.
-assert_contains "${SRC}/main.rs" 'prepare(config, Arc::clone(&driver) as _, driver, volumes)'
+assert_contains "${SRC}/main.rs" 'prepare(config, Arc::clone(&driver) as _, driver, volumes, anchor)'
 if grep -q 'NoGuestHelper' "${ROOT_DIR}/${SRC}/main.rs"; then
   fail 'the deployed service runs without guest helpers'
 fi

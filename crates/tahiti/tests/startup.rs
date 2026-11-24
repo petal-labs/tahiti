@@ -22,6 +22,26 @@ fn with_volumes(document: &Value, dir: &TempDir) -> Value {
     changed
 }
 
+/// `document` with a valid rollback anchor section, then `value` at
+/// `pointer` inside it.
+fn with_anchor(document: &Value, pointer: &str, value: Value) -> Value {
+    let mut changed = document.clone();
+    changed["state"]["anchor"] = json!({
+        "account_url": "https://account.blob.core.windows.net",
+        "container": "tahiti-state",
+        "blob": "manager/anchor.json",
+        "roots": "/etc/tahiti-volumes/roots.pem",
+    });
+    let anchor = &mut changed["state"]["anchor"];
+    match anchor.pointer_mut(pointer) {
+        Some(slot) => *slot = value,
+        None => {
+            anchor[pointer.trim_start_matches('/')] = value;
+        }
+    }
+    changed
+}
+
 /// `document` with an egress proxy section whose files live in `dir`, and
 /// egress rules for workload A.
 fn with_egress(document: &Value, dir: &TempDir, pki: &Pki) -> Value {
@@ -201,6 +221,7 @@ async fn the_service_starts_only_once_every_security_dependency_is_proven() {
             parse(&document).expect("config"),
             backend,
             Arc::new(NoGuestHelper),
+            None,
             None,
         )
         .await
@@ -388,6 +409,7 @@ async fn workspace_volumes_start_only_when_configured_and_audited() {
             healthy(),
             Arc::new(NoGuestHelper),
             volumes,
+            None,
         )
         .await
     };
@@ -506,6 +528,7 @@ async fn the_egress_proxy_starts_only_with_its_address_roots_and_audit() {
             config,
             Arc::new(TestBackend::default()),
             Arc::new(NoGuestHelper),
+            None,
             None,
         )
         .await
@@ -669,6 +692,7 @@ async fn operators_are_served_only_once_their_audit_is_proven() {
             Arc::new(TestBackend::default()),
             Arc::new(NoGuestHelper),
             None,
+            None,
         )
         .await
     };
@@ -709,4 +733,131 @@ async fn operators_are_served_only_once_their_audit_is_proven() {
             .authorize(Some(&workload.chain), now)
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn lease_state_starts_only_when_unheld_and_no_older_than_its_anchor() {
+    use tahiti_manager::{
+        FakeClock, FileStateStore, LeaseManager, LeaseRequest, LeaseTarget, MemoryStateAnchor,
+        StateAnchor,
+    };
+
+    let dir = TempDir::new("anchor");
+    let pki = Pki::new();
+    let valid = document(&dir, &pki);
+    let anchored = with_anchor(&valid, "/blob", json!("manager/anchor.json"));
+    let start = |document: Value, anchor: Option<Arc<dyn StateAnchor>>| async move {
+        prepare(
+            parse(&document).expect("config"),
+            Arc::new(TestBackend::default()),
+            Arc::new(NoGuestHelper),
+            None,
+            anchor,
+        )
+        .await
+    };
+    let anchor = MemoryStateAnchor::new();
+    let shared = || Some(Arc::new(anchor.clone()) as Arc<dyn StateAnchor>);
+
+    // The anchor is given exactly when the configuration names it.
+    assert_eq!(
+        start(valid.clone(), shared()).await.err(),
+        Some(StartupError::Configuration)
+    );
+    assert_eq!(
+        start(anchored.clone(), None).await.err(),
+        Some(StartupError::Configuration)
+    );
+
+    // A release, committed after a backup was taken.
+    let state = dir.join("state.json");
+    let backup = dir.join("state-backup.json");
+    {
+        let owner =
+            tahiti_auth::IdentityBinding::new(WORKLOAD_A, "tenant-a", "workspace-a", "run-a")
+                .expect("identity")
+                .bind_verified_credential(u64::MAX)
+                .expect("credential");
+        let manager = LeaseManager::open_anchored(
+            FileStateStore::open(&state).expect("lock"),
+            FakeClock::new(5_000),
+            Arc::new(anchor.clone()),
+        )
+        .expect("manager");
+        manager
+            .acquire(
+                &owner,
+                &LeaseRequest::new("lease-1", "sandbox-1", 60_000).expect("request"),
+            )
+            .expect("acquire");
+        std::fs::copy(&state, &backup).expect("back up");
+        manager
+            .release(
+                &owner,
+                &LeaseTarget::new("lease-1", "sandbox-1").expect("target"),
+            )
+            .expect("release");
+    }
+
+    let held = FileStateStore::open(&state).expect("another manager");
+    assert_eq!(
+        start(anchored.clone(), shared()).await.err(),
+        Some(StartupError::StateHeld)
+    );
+    drop(held);
+    drop(
+        start(anchored.clone(), shared())
+            .await
+            .expect("the current state"),
+    );
+
+    std::fs::copy(&backup, &state).expect("restore the older snapshot");
+    let refused = start(anchored.clone(), shared())
+        .await
+        .expect_err("refused");
+    assert_eq!(refused, StartupError::StateRolledBack);
+    assert_eq!(
+        refused.to_string(),
+        "lease state is older than its rollback anchor"
+    );
+}
+
+#[test]
+fn the_rollback_anchor_configuration_is_closed_and_bounded() {
+    let dir = TempDir::new("anchor-config");
+    let pki = Pki::new();
+    let valid = document(&dir, &pki);
+    let anchored =
+        parse(&with_anchor(&valid, "/blob", json!("manager/anchor.json"))).expect("a valid anchor");
+    let settings = anchored.state_anchor().expect("anchor");
+    assert_eq!(settings.container, "tahiti-state");
+    assert!(parse(&valid).expect("no anchor").state_anchor().is_none());
+    for (name, document) in [
+        (
+            "plain-HTTP anchor account",
+            with_anchor(&valid, "/account_url", json!("http://account.example")),
+        ),
+        (
+            "anchor account with a path",
+            with_anchor(&valid, "/account_url", json!("https://account.example/x")),
+        ),
+        (
+            "malformed anchor container",
+            with_anchor(&valid, "/container", json!("Tahiti_State")),
+        ),
+        (
+            "traversing anchor blob",
+            with_anchor(&valid, "/blob", json!("manager/../anchor.json")),
+        ),
+        (
+            "relative anchor roots",
+            with_anchor(&valid, "/roots", json!("roots.pem")),
+        ),
+        (
+            "unknown anchor field",
+            with_anchor(&valid, "/versioned", json!(true)),
+        ),
+    ] {
+        assert!(parse(&document).is_err(), "{name} must be refused");
+    }
 }

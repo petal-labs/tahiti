@@ -1,5 +1,6 @@
 //! Persistent sandbox lifecycle and exclusive lease ownership.
 
+mod anchor;
 mod audit;
 mod clock;
 mod error;
@@ -12,6 +13,7 @@ mod reconcile_audit;
 mod state;
 mod store;
 
+pub use anchor::{MAX_ANCHOR_BYTES, MemoryStateAnchor, StateAnchor};
 pub use audit::{AuditEvent, LeaseAudit};
 pub use clock::{Clock, FakeClock, SystemClock};
 pub use error::{ManagerError, ManagerErrorCode};

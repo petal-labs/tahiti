@@ -1,4 +1,4 @@
-use std::sync::{Mutex, atomic::AtomicBool};
+use std::sync::{Arc, Mutex, atomic::AtomicBool};
 
 use tahiti_auth::AuthorizationContext;
 use tahiti_protocol::{
@@ -7,7 +7,8 @@ use tahiti_protocol::{
 
 use crate::{
     AuditEvent, Clock, IdempotentAcquireRequest, LeaseAudit, LeaseRequest, LeaseTarget,
-    ManagerError, StateStore,
+    ManagerError, StateAnchor, StateStore,
+    anchor::Anchoring,
     audit::StoredAudit,
     input::{validate_duration, validate_idempotency_key},
     state::{
@@ -22,35 +23,70 @@ pub struct LeaseManager<S, C> {
     pub(crate) clock: C,
     pub(crate) state: Mutex<PersistedState>,
     pub(crate) reconciling: AtomicBool,
+    anchoring: Option<Anchoring>,
 }
 
 impl<S: StateStore, C: Clock> LeaseManager<S, C> {
     /// Opens persisted manager state or creates an empty state.
     ///
+    /// Nothing detects a restored older snapshot: production opens with
+    /// [`Self::open_anchored`].
+    ///
     /// # Errors
     ///
     /// Fails closed when persisted state is malformed, oversized, or unavailable.
     pub fn open(store: S, clock: C) -> Result<Self, ManagerError> {
-        let state = match store.load()? {
-            Some(bytes) => {
-                let (state, migrated) = PersistedState::decode(&bytes)?;
-                if migrated {
-                    // Commit the new version before serving, so an older
-                    // manager refuses this file instead of misreading it.
-                    let encoded =
-                        serde_json::to_vec(&state).map_err(|_error| ManagerError::persistence())?;
-                    store.save(&encoded)?;
-                }
-                state
-            }
-            None => PersistedState::default(),
-        };
-        Ok(Self {
+        Self::open_with(store, clock, None)
+    }
+
+    /// Opens persisted manager state, refusing any state older than
+    /// `anchor` records, and moves the anchor on every commit (#146).
+    ///
+    /// # Errors
+    ///
+    /// Returns `StateRolledBack` for a state older than the anchor, or one
+    /// another manager has committed past, and fails closed when the state
+    /// or the anchor is malformed, oversized, or unavailable.
+    pub fn open_anchored(
+        store: S,
+        clock: C,
+        anchor: Arc<dyn StateAnchor>,
+    ) -> Result<Self, ManagerError> {
+        Self::open_with(store, clock, Some(anchor))
+    }
+
+    fn open_with(
+        store: S,
+        clock: C,
+        anchor: Option<Arc<dyn StateAnchor>>,
+    ) -> Result<Self, ManagerError> {
+        let loaded = store.load()?;
+        let decoded = loaded.as_deref().map(PersistedState::decode).transpose()?;
+        let anchoring = anchor
+            .map(|anchor| {
+                let found = loaded
+                    .as_deref()
+                    .zip(decoded.as_ref())
+                    .map(|(bytes, (state, _migrated))| (state.generation, bytes));
+                Anchoring::open(anchor, found)
+            })
+            .transpose()?;
+        let (state, migrated) = decoded.unwrap_or_default();
+        let manager = Self {
             store,
             clock,
             state: Mutex::new(state),
             reconciling: AtomicBool::new(false),
-        })
+            anchoring,
+        };
+        if migrated {
+            // Commit the new version before serving, so an older manager
+            // refuses this file instead of misreading it.
+            let mut state = manager.lock_state()?;
+            let next = state.clone();
+            manager.commit(&mut state, next)?;
+        }
+        Ok(manager)
     }
 
     /// Reads the same trusted clock used for lease decisions.
@@ -428,16 +464,33 @@ impl<S: StateStore, C: Clock> LeaseManager<S, C> {
     pub(crate) fn lock_state(
         &self,
     ) -> Result<std::sync::MutexGuard<'_, PersistedState>, ManagerError> {
+        // A fenced manager is stale: it answers nothing, not even a read.
+        if let Some(anchoring) = &self.anchoring {
+            anchoring.check()?;
+        }
         self.state.lock().map_err(|_error| ManagerError::internal())
     }
 
+    /// Saves `next` under a new generation, then moves the anchor to it.
+    /// Only then does `state` change: a failure leaves the change
+    /// unacknowledged.
     pub(crate) fn commit(
         &self,
         state: &mut PersistedState,
-        next: PersistedState,
+        mut next: PersistedState,
     ) -> Result<(), ManagerError> {
+        next.generation = match &self.anchoring {
+            Some(anchoring) => anchoring.next_generation()?,
+            None => state
+                .generation
+                .checked_add(1)
+                .ok_or_else(ManagerError::persistence)?,
+        };
         let encoded = serde_json::to_vec(&next).map_err(|_error| ManagerError::persistence())?;
         self.store.save(&encoded)?;
+        if let Some(anchoring) = &self.anchoring {
+            anchoring.record(next.generation, &encoded)?;
+        }
         *state = next;
         Ok(())
     }

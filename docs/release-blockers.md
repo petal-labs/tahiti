@@ -15,7 +15,7 @@ the same change.
 | B5 | Fail-closed states have no operator command | Browser profile deletion needs a manual, reviewed state edit. Exhausted cleanup (#145) and workspace volume destruction and recovery (#189) have their commands. | [#190](https://github.com/petal-labs/tahiti/issues/190) | Project maintainer | Open |
 | B6 | Atomic write follow-ups | Temporary files orphaned by a helper crash, and the other ADR-016 limitations. | [#77](https://github.com/petal-labs/tahiti/issues/77) | Project maintainer | Open |
 | B7 | Browser profile volume not measured on Kata | The browser-beta performance evidence for the encrypted profile volume is missing (ADR-032 DG-03). | [#108](https://github.com/petal-labs/tahiti/issues/108) | Project maintainer | Open |
-| R1 | Single-manager state | Lease state has one owning process, no leader election, and no rollback protection. A restored older snapshot is accepted. | [#146](https://github.com/petal-labs/tahiti/issues/146) | Project maintainer | Needs acceptance at #57 |
+| R1 | Single manager, no failover | Lease state has one manager and no standby. Losing the state's node stops the service until the node returns, or until an operator accepts an older snapshot (`recovery.md`). A second manager and a restored older snapshot are refused (ADR-062). | [#146](https://github.com/petal-labs/tahiti/issues/146) | Project maintainer | Needs acceptance at #57 |
 
 ## Closed for Phase 8
 
@@ -71,6 +71,12 @@ These items closed with published evidence:
   volume's key with the operator's own credentials; the service confirms
   it only when Key Vault reports the key purged, and still never deletes a
   claim, disk, or key (ADR-056, `recovery.md`).
+- Fenced single-manager state, R1's corruption cases: [#146](https://github.com/petal-labs/tahiti/issues/146).
+  An exclusive lock keeps a second manager off the state file, and a
+  rollback anchor in Azure Storage, moved by compare-and-swap on every
+  commit, refuses a restored older snapshot and fences a stale manager on
+  another host. Neither can re-grant a released lease or replay a consumed
+  idempotency key (ADR-062). What remains of R1 is the lack of failover.
 - Sandbox IDs scoped to the owning workspace (B8): [#150](https://github.com/petal-labs/tahiti/issues/150).
   The manager keys each sandbox by owning tenant, workspace, and ID, so a
   claim never reveals or is blocked by another tenant's sandbox. State

@@ -30,8 +30,8 @@ pub use audit::{
 pub use config::{
     AuditPaths, CONFIG_VERSION, ConfigError, EgressSettings, MAX_CONFIG_BYTES,
     MAX_EGRESS_RULES_PER_IDENTITY, MAX_IDENTITIES, MAX_RECONCILE_INTERVAL_MS,
-    MIN_LEASE_DURATION_MS, MIN_RECONCILE_INTERVAL_MS, OperatorSettings, ServiceConfig, TlsPaths,
-    WorkspaceVolumePaths,
+    MIN_LEASE_DURATION_MS, MIN_RECONCILE_INTERVAL_MS, OperatorSettings, ServiceConfig,
+    StateAnchorSettings, TlsPaths, WorkspaceVolumePaths,
 };
 pub use egress::{EgressGrants, EgressRegistrationError};
 pub use error::{ServiceError, ServiceErrorKind};

@@ -56,7 +56,7 @@ pub use keyvault::{
     KeyVaultClient, KeyVaultKeyProvider, KeyVersion, MAX_KEY_BINDINGS, MAX_KEY_CATALOG_BYTES,
     key_reference,
 };
-pub use snapshot::{BlobApprovalStateStore, BlobRevocationStateStore};
+pub use snapshot::{BlobApprovalStateStore, BlobRevocationStateStore, BlobStateAnchor};
 pub use token::{
     AccessToken, DEFAULT_AUTHORITY, MAX_TOKEN_BYTES, STORAGE_SCOPE, TokenFuture, TokenSource,
     WorkloadIdentity, WorkloadIdentityConfig,

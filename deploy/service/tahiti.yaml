@@ -155,8 +155,9 @@ spec:
       port: 8443
       targetPort: 8443
 ---
-# One replica: lease state has one owning process (R1, #146). Recreate never
-# runs two at once.
+# One replica: lease state has one manager, with no standby (R1, ADR-062).
+# Recreate never runs two at once, and a second manager would be refused by
+# the state's lock and its rollback anchor.
 apiVersion: apps/v1
 kind: Deployment
 metadata:

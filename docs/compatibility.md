@@ -39,5 +39,5 @@ Every other version is unsupported until it passes the same qualification
 | Kata on nodes without hardware virtualization | Kata cannot boot its VM there. The sandbox fails instead of falling back. |
 | Sandbox nodes without the deny-all baseline | The driver schedules only on nodes labelled `tahiti.dev/network-baseline=v1`, which is set after the baseline is verified (ADR-018). |
 | Mutable image tags for sandbox workloads | Images must be pinned by digest, and admitted with signed provenance (ADR-044). |
-| Multiple lease managers sharing one state file | The manager boundary is single-process (`docs/manager-state.md`). It is tracked as residual risk R1 in [`release-blockers.md`](release-blockers.md). |
+| Multiple lease managers sharing one state file | The manager boundary is single-process (`docs/manager-state.md`). A second manager is refused, by the state file's lock on one host and by the rollback anchor across hosts (ADR-062). No failover exists: residual risk R1 in [`release-blockers.md`](release-blockers.md). |
 | ARM64 sandbox nodes | Not qualified. |

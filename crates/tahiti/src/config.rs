@@ -142,6 +142,17 @@ struct ReconcileDocument {
 #[serde(deny_unknown_fields)]
 struct StateDocument {
     path: PathBuf,
+    #[serde(default)]
+    anchor: Option<StateAnchorDocument>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StateAnchorDocument {
+    account_url: String,
+    container: String,
+    blob: String,
+    roots: PathBuf,
 }
 
 #[derive(Deserialize)]
@@ -169,6 +180,18 @@ pub struct WorkspaceVolumePaths {
     pub record_key: PathBuf,
     pub roots: PathBuf,
     pub audit: PathBuf,
+}
+
+/// Where the lease state's rollback anchor is (#146): one blob in an Azure
+/// Storage container, outside the state's volume, and the roots trusted for
+/// Azure Storage and Entra. The service reaches it with its workload
+/// identity.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StateAnchorSettings {
+    pub account_url: String,
+    pub container: String,
+    pub blob: String,
+    pub roots: PathBuf,
 }
 
 /// The in-process egress proxy (ADR-059): where it listens, the roots it
@@ -276,6 +299,7 @@ pub struct ServiceConfig {
     lease_duration_ms: u64,
     reconcile_interval: Duration,
     state_path: PathBuf,
+    state_anchor: Option<StateAnchorSettings>,
     audit: AuditPaths,
     namespace: String,
     workspace_volumes: Option<WorkspaceVolumePaths>,
@@ -332,18 +356,8 @@ impl ServiceConfig {
             runtime: absolute(document.audit.runtime)?,
         };
         let state_path = absolute(document.state.path)?;
-        let workspace_volumes = document
-            .workspace_volumes
-            .map(|volumes| {
-                Ok::<_, ConfigError>(WorkspaceVolumePaths {
-                    disk_catalog: absolute(volumes.disk_catalog)?,
-                    key_catalog: absolute(volumes.key_catalog)?,
-                    record_key: absolute(volumes.record_key)?,
-                    roots: absolute(volumes.roots)?,
-                    audit: absolute(volumes.audit)?,
-                })
-            })
-            .transpose()?;
+        let state_anchor = document.state.anchor.map(state_anchor).transpose()?;
+        let workspace_volumes = document.workspace_volumes.map(volume_paths).transpose()?;
         let mut files: Vec<&PathBuf> = vec![
             &state_path,
             &audit.control,
@@ -408,6 +422,7 @@ impl ServiceConfig {
             lease_duration_ms: duration,
             reconcile_interval: Duration::from_millis(interval),
             state_path,
+            state_anchor,
             audit,
             namespace: namespace(document.kubernetes.namespace)?,
             workspace_volumes,
@@ -474,6 +489,12 @@ impl ServiceConfig {
         &self.state_path
     }
 
+    /// The lease state's rollback anchor, when one is configured (#146).
+    #[must_use]
+    pub const fn state_anchor(&self) -> Option<&StateAnchorSettings> {
+        self.state_anchor.as_ref()
+    }
+
     #[must_use]
     pub const fn audit(&self) -> &AuditPaths {
         &self.audit
@@ -503,6 +524,40 @@ fn distinct(mut files: Vec<&PathBuf>) -> Result<(), ConfigError> {
     } else {
         Err(ConfigError)
     }
+}
+
+fn volume_paths(volumes: WorkspaceVolumesDocument) -> Result<WorkspaceVolumePaths, ConfigError> {
+    Ok(WorkspaceVolumePaths {
+        disk_catalog: absolute(volumes.disk_catalog)?,
+        key_catalog: absolute(volumes.key_catalog)?,
+        record_key: absolute(volumes.record_key)?,
+        roots: absolute(volumes.roots)?,
+        audit: absolute(volumes.audit)?,
+    })
+}
+
+/// An anchor names an HTTPS account, a container, and a blob name the
+/// Azure client accepts. The client checks the origin and container again.
+fn state_anchor(document: StateAnchorDocument) -> Result<StateAnchorSettings, ConfigError> {
+    let account = document
+        .account_url
+        .strip_prefix("https://")
+        .is_some_and(|host| !host.is_empty() && !host.contains(['/', '?', '#', '@']));
+    let container = !document.container.is_empty()
+        && document.container.len() <= 63
+        && document
+            .container
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-');
+    if !account || !container || tahiti_azure::BlobName::new(&document.blob).is_err() {
+        return Err(ConfigError);
+    }
+    Ok(StateAnchorSettings {
+        account_url: document.account_url,
+        container: document.container,
+        blob: document.blob,
+        roots: absolute(document.roots)?,
+    })
 }
 
 fn absolute(path: PathBuf) -> Result<PathBuf, ConfigError> {

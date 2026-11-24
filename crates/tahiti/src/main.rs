@@ -4,19 +4,19 @@ use std::{ffi::OsString, io::Write as _, path::PathBuf, process::ExitCode, sync:
 
 use rustls_pki_types::{CertificateDer, pem::PemObject as _};
 use tahiti::{
-    FileRuntimeAuditSink, ManagedVolumes, ServiceConfig, StartupError, WorkspaceVolumePaths,
-    WorkspaceVolumes, prepare,
+    FileRuntimeAuditSink, ManagedVolumes, ServiceConfig, StartupError, StateAnchorSettings,
+    WorkspaceVolumePaths, WorkspaceVolumes, prepare,
 };
 use tahiti_azure::{
-    KEY_VAULT_SCOPE, KeyCatalog, KeyVaultClient, KeyVaultKeyProvider, WorkloadIdentity,
-    WorkloadIdentityConfig,
+    BlobContainer, BlobName, BlobStateAnchor, KEY_VAULT_SCOPE, KeyCatalog, KeyVaultClient,
+    KeyVaultKeyProvider, STORAGE_SCOPE, WorkloadIdentity, WorkloadIdentityConfig,
 };
 use tahiti_azure_disk::{
     AzureDiskConfig, AzureDiskVolumeBackend, DiskCatalog, MAX_DISK_CATALOG_BYTES, RecordKey,
     workspace_claim,
 };
 use tahiti_driver_k8s::{KubernetesDriverConfig, KubernetesSandboxDriver};
-use tahiti_manager::SystemClock;
+use tahiti_manager::{StateAnchor, SystemClock};
 use tahiti_workspace::{FileVolumeAuditSink, WorkspaceVolumeManager};
 use tokio::{net::TcpListener, sync::watch};
 
@@ -31,6 +31,9 @@ enum Failure {
     /// Production needs persistent workspace volumes, and they could not be
     /// set up.
     Volumes,
+    /// Production needs the lease state's rollback anchor (#146), and it
+    /// could not be set up.
+    StateAnchor,
     Startup(StartupError),
     Listener,
 }
@@ -43,6 +46,9 @@ impl std::fmt::Display for Failure {
             Self::AsyncRuntime => formatter.write_str("the async runtime is unavailable"),
             Self::Runtime => formatter.write_str("the Kubernetes API is unavailable"),
             Self::Volumes => formatter.write_str("workspace volumes are unavailable"),
+            Self::StateAnchor => {
+                formatter.write_str("the lease state's rollback anchor is unavailable")
+            }
             Self::Startup(error) => std::fmt::Display::fmt(error, formatter),
             Self::Listener => formatter.write_str("the listen address is unavailable"),
         }
@@ -104,10 +110,17 @@ async fn run(path: PathBuf) -> Result<(), Failure> {
         None if driver.runtime_profile().is_production() => return Err(Failure::Volumes),
         None => None,
     };
+    // Production lease state is anchored outside its volume, so a restored
+    // older snapshot is refused (#146).
+    let anchor = match config.state_anchor() {
+        Some(settings) => Some(state_anchor(settings)?),
+        None if driver.runtime_profile().is_production() => return Err(Failure::StateAnchor),
+        None => None,
+    };
     // Each leased sandbox runs its guest helper, which the driver delivers
     // credentials to and finds (ADR-058).
     let driver = Arc::new(driver);
-    let prepared = prepare(config, Arc::clone(&driver) as _, driver, volumes)
+    let prepared = prepare(config, Arc::clone(&driver) as _, driver, volumes, anchor)
         .await
         .map_err(Failure::Startup)?;
     let listener = TcpListener::bind(prepared.listen)
@@ -144,6 +157,32 @@ fn read(path: &std::path::Path, limit: usize) -> Result<Vec<u8>, Failure> {
         return Err(Failure::Volumes);
     }
     Ok(bytes)
+}
+
+/// The rollback anchor of the lease state (#146): one blob in Azure
+/// Storage, reached through AKS workload identity.
+fn state_anchor(settings: &StateAnchorSettings) -> Result<Arc<dyn StateAnchor>, Failure> {
+    const MAX_ROOTS_BYTES: usize = 1_048_576;
+    let bytes = read(&settings.roots, MAX_ROOTS_BYTES).map_err(|_failure| Failure::StateAnchor)?;
+    let roots: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&bytes)
+        .collect::<Result<_, _>>()
+        .map_err(|_error| Failure::StateAnchor)?;
+    let identity = WorkloadIdentity::new(
+        &WorkloadIdentityConfig::from_env().map_err(|_error| Failure::StateAnchor)?,
+        STORAGE_SCOPE,
+        &roots,
+    )
+    .map_err(|_error| Failure::StateAnchor)?;
+    let container = BlobContainer::new(
+        &settings.account_url,
+        &settings.container,
+        &roots,
+        Arc::new(identity),
+    )
+    .map_err(|_error| Failure::StateAnchor)?;
+    let name = BlobName::new(&settings.blob).map_err(|_error| Failure::StateAnchor)?;
+    let anchor = BlobStateAnchor::new(container, name).map_err(|_error| Failure::StateAnchor)?;
+    Ok(Arc::new(anchor))
 }
 
 /// The Azure Disk workspace volumes (ADR-056, ADR-057): keys resolved

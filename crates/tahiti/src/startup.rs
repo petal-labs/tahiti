@@ -10,7 +10,10 @@ use tahiti_egress::{
     SystemResolver,
 };
 use tahiti_guest_channel::FileExecAuditSink;
-use tahiti_manager::{FileLifecycleAuditSink, FileStateStore, LeaseManager, SystemClock};
+use tahiti_manager::{
+    FileLifecycleAuditSink, FileStateStore, LeaseManager, ManagerError, ManagerErrorCode,
+    StateAnchor, SystemClock,
+};
 use tokio::{net::TcpListener, sync::watch};
 
 use crate::{
@@ -34,8 +37,14 @@ pub enum StartupError {
     Audit,
     /// The sandbox runtime or its isolation is not the one configured.
     Runtime,
-    /// Lease state is unreadable, malformed, or oversized.
+    /// Lease state, or its rollback anchor, is unreadable, malformed, or
+    /// oversized.
     State,
+    /// Another manager holds the lease state (#146).
+    StateHeld,
+    /// The lease state is older than its rollback anchor: a restored
+    /// snapshot, or another manager's state (#146).
+    StateRolledBack,
     /// The service could not be built.
     Internal,
 }
@@ -48,6 +57,8 @@ impl fmt::Display for StartupError {
             Self::Audit => "an audit stream is unavailable",
             Self::Runtime => "the sandbox runtime is unverified",
             Self::State => "lease state is unavailable",
+            Self::StateHeld => "lease state is held by another manager",
+            Self::StateRolledBack => "lease state is older than its rollback anchor",
             Self::Internal => "the service could not start",
         })
     }
@@ -92,7 +103,8 @@ impl fmt::Debug for Prepared {
 ///
 /// `volumes` are the workspace volumes the configuration's
 /// `workspace_volumes` section describes, and must be given exactly when
-/// that section is.
+/// that section is. Likewise `anchor` is the rollback anchor that
+/// `state.anchor` describes (#146).
 ///
 /// # Errors
 ///
@@ -102,8 +114,12 @@ pub async fn prepare(
     backend: Arc<dyn SandboxBackend>,
     guests: Arc<dyn GuestDelivery>,
     volumes: Option<Arc<dyn WorkspaceVolumes>>,
+    anchor: Option<Arc<dyn StateAnchor>>,
 ) -> Result<Prepared, StartupError> {
     if config.workspace_volumes().is_some() != volumes.is_some() {
+        return Err(StartupError::Configuration);
+    }
+    if config.state_anchor().is_some() != anchor.is_some() {
         return Err(StartupError::Configuration);
     }
     let tls = server::tls_config(config.tls()).map_err(|_error| StartupError::Tls)?;
@@ -146,8 +162,7 @@ pub async fn prepare(
         .preflight()
         .await
         .map_err(|_error| StartupError::Runtime)?;
-    let manager = LeaseManager::open(FileStateStore::new(config.state_path()), SystemClock)
-        .map_err(|_error| StartupError::State)?;
+    let manager = open_state(&config, anchor)?;
     let service = Service::new(ServiceParts {
         manager,
         clock: SystemClock,
@@ -200,6 +215,28 @@ pub async fn prepare(
         reconcile_interval: config.reconcile_interval(),
         egress,
     })
+}
+
+/// Locks the lease state and opens it, against its rollback anchor when
+/// one is configured (ADR-062).
+fn open_state(
+    config: &ServiceConfig,
+    anchor: Option<Arc<dyn StateAnchor>>,
+) -> Result<LeaseManager<FileStateStore, SystemClock>, StartupError> {
+    let store = FileStateStore::open(config.state_path()).map_err(|error| state_error(&error))?;
+    match anchor {
+        Some(anchor) => LeaseManager::open_anchored(store, SystemClock, anchor),
+        None => LeaseManager::open(store, SystemClock),
+    }
+    .map_err(|error| state_error(&error))
+}
+
+fn state_error(error: &ManagerError) -> StartupError {
+    match error.code() {
+        ManagerErrorCode::StateHeld => StartupError::StateHeld,
+        ManagerErrorCode::StateRolledBack => StartupError::StateRolledBack,
+        _other => StartupError::State,
+    }
 }
 
 /// The operator policy and its audit stream, when operators are configured.

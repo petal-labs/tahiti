@@ -16,7 +16,15 @@
   ],
   "leases": { "duration_ms": 900000 },
   "reconcile": { "interval_ms": 5000 },
-  "state": { "path": "/var/lib/tahiti/state.json" },
+  "state": {
+    "path": "/var/lib/tahiti/state.json",
+    "anchor": {
+      "account_url": "https://<storage-account>.blob.core.windows.net",
+      "container": "tahiti-state",
+      "blob": "manager/anchor.json",
+      "roots": "/etc/tahiti-volumes/roots.pem"
+    }
+  },
   "audit": {
     "control": "/var/lib/tahiti/control.jsonl",
     "lifecycle": "/var/lib/tahiti/lifecycle.jsonl",
