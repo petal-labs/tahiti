@@ -44,7 +44,8 @@ under a registry, from the committed key document:
 - It trusts the release key only.
 - It allows exactly `<registry>/tahiti` and `<registry>/tahiti-guest`.
 - It allows exactly the release builder.
-- Its maximum scan age is seven days (`RELEASE_MAX_SCAN_AGE_SECONDS`).
+- Its maximum scan age is 30 days (`RELEASE_MAX_SCAN_AGE_SECONDS`), the most a
+  trust policy allows.
 - It revokes nothing, and waives only what the operator names.
 
 A waiver (`ReleaseWaiver`) names one vulnerability in one release image
@@ -229,8 +230,9 @@ local registry on port 5055.
 - **Admissible releases.** A release image is admitted by the same code,
   under the same kind of policy, as any workload image. Nothing is special
   about Tahiti's own images.
-- **Seven-day scans.** A release image keeps starting only while its scan is
-  at most seven days old. Operators re-attest each running release weekly.
+- **30-day scans.** A release image keeps starting only while its scan is
+  at most 30 days old. Operators re-attest each running release monthly.
+  Automating that is #187.
 - **Critical findings stop a release.** Only a named, expiring, per-digest
   waiver lets one through. The guest's zlib finding needs a waiver at every
   release, and again at least every 90 days, until Debian's base drops it or
