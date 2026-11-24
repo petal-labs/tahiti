@@ -24,6 +24,16 @@ pub enum ServiceErrorKind {
     /// The sandbox resource still runs, under another UID than the one the
     /// operator confirmed.
     ResourceUnconfirmed,
+    /// The workspace has no volume with the resource UID named (#189).
+    VolumeUnconfirmed,
+    /// A compute holds the volume.
+    VolumeAttached,
+    /// The volume is not retired.
+    VolumeNotRetired,
+    /// The volume is being deleted or its disk is gone.
+    VolumeUnrecoverable,
+    /// The volume's record does not verify.
+    VolumeUnverifiable,
     UnknownOperation,
     MethodNotAllowed,
     GuestUnavailable,
@@ -73,7 +83,12 @@ impl ServiceError {
             ServiceErrorKind::StaleLease
             | ServiceErrorKind::LeaseConflict
             | ServiceErrorKind::SandboxLive
-            | ServiceErrorKind::ResourceUnconfirmed => StatusCode::CONFLICT,
+            | ServiceErrorKind::ResourceUnconfirmed
+            | ServiceErrorKind::VolumeUnconfirmed
+            | ServiceErrorKind::VolumeAttached
+            | ServiceErrorKind::VolumeNotRetired
+            | ServiceErrorKind::VolumeUnrecoverable
+            | ServiceErrorKind::VolumeUnverifiable => StatusCode::CONFLICT,
             ServiceErrorKind::UnknownOperation => StatusCode::NOT_FOUND,
             ServiceErrorKind::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
             ServiceErrorKind::GuestUnavailable | ServiceErrorKind::Internal => {
@@ -98,7 +113,12 @@ impl ServiceError {
             ServiceErrorKind::StaleLease => ErrorCode::StaleLease,
             ServiceErrorKind::LeaseConflict
             | ServiceErrorKind::SandboxLive
-            | ServiceErrorKind::ResourceUnconfirmed => ErrorCode::LeaseConflict,
+            | ServiceErrorKind::ResourceUnconfirmed
+            | ServiceErrorKind::VolumeUnconfirmed
+            | ServiceErrorKind::VolumeAttached
+            | ServiceErrorKind::VolumeNotRetired
+            | ServiceErrorKind::VolumeUnrecoverable
+            | ServiceErrorKind::VolumeUnverifiable => ErrorCode::LeaseConflict,
             ServiceErrorKind::GuestUnavailable | ServiceErrorKind::Internal => ErrorCode::Internal,
         }
     }
@@ -122,6 +142,13 @@ impl ServiceError {
             ServiceErrorKind::ResourceUnconfirmed => {
                 "sandbox resource does not match the confirmed UID"
             }
+            ServiceErrorKind::VolumeUnconfirmed => {
+                "workspace volume does not match the confirmed UID"
+            }
+            ServiceErrorKind::VolumeAttached => "workspace volume is attached",
+            ServiceErrorKind::VolumeNotRetired => "workspace volume is not retired",
+            ServiceErrorKind::VolumeUnrecoverable => "workspace volume cannot be recovered",
+            ServiceErrorKind::VolumeUnverifiable => "workspace volume record cannot be verified",
             ServiceErrorKind::UnknownOperation => "operation is not published",
             ServiceErrorKind::MethodNotAllowed => "method is not allowed for this operation",
             ServiceErrorKind::GuestUnavailable => "sandbox guest is unavailable",

@@ -12,7 +12,7 @@ the same change.
 
 | ID | Blocker | Impact | Tracking | Owner | Status |
 | --- | --- | --- | --- | --- | --- |
-| B5 | Fail-closed states have no operator command | Volume deletion and key destruction, abandoned-volume recovery, and browser profile deletion need a manual, reviewed state edit. Exhausted cleanup has its command (#145). | [#189](https://github.com/petal-labs/tahiti/issues/189), [#190](https://github.com/petal-labs/tahiti/issues/190) | Project maintainer | Open |
+| B5 | Fail-closed states have no operator command | Browser profile deletion needs a manual, reviewed state edit. Exhausted cleanup (#145) and workspace volume destruction and recovery (#189) have their commands. | [#190](https://github.com/petal-labs/tahiti/issues/190) | Project maintainer | Open |
 | B6 | Atomic write follow-ups | Temporary files orphaned by a helper crash, and the other ADR-016 limitations. | [#77](https://github.com/petal-labs/tahiti/issues/77) | Project maintainer | Open |
 | B7 | Browser profile volume not measured on Kata | The browser-beta performance evidence for the encrypted profile volume is missing (ADR-032 DG-03). | [#108](https://github.com/petal-labs/tahiti/issues/108) | Project maintainer | Open |
 | R1 | Single-manager state | Lease state has one owning process, no leader election, and no rollback protection. A restored older snapshot is accepted. | [#146](https://github.com/petal-labs/tahiti/issues/146) | Project maintainer | Needs acceptance at #57 |
@@ -65,6 +65,12 @@ These items closed with published evidence:
   `POST /v1/operator/sandboxes/clear-exhausted`, which deletes a running
   resource only by its confirmed UID and refuses anything still live
   (`recovery.md`).
+- Workspace volume lifecycle, B5's second part: [#189](https://github.com/petal-labs/tahiti/issues/189).
+  An operator retires a detached volume, which then never mounts, and can
+  recover it while its disk and key are intact. Destruction deletes the
+  volume's key with the operator's own credentials; the service confirms
+  it only when Key Vault reports the key purged, and still never deletes a
+  claim, disk, or key (ADR-056, `recovery.md`).
 - Sandbox IDs scoped to the owning workspace (B8): [#150](https://github.com/petal-labs/tahiti/issues/150).
   The manager keys each sandbox by owning tenant, workspace, and ID, so a
   claim never reveals or is blocked by another tenant's sandbox. State

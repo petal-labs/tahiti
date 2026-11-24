@@ -408,3 +408,66 @@ fn nothing_shows_a_token() {
         assert!(!shown.contains(FAKE_TOKEN), "{shown}");
     }
 }
+
+#[test]
+fn a_workspace_key_binding_and_destruction_come_from_the_catalog_and_vault() {
+    use tahiti_workspace::KeyDestructionState;
+
+    let vault = vault();
+    let keys = provider(&vault, V1);
+    let requests = vault.requests();
+    let binding = keys
+        .key_binding("tenant-a", "workspace-a")
+        .expect("binding");
+    // The binding is the catalog's: no Key Vault call, so it is known even
+    // once the key is gone.
+    assert_eq!(vault.requests(), requests);
+    assert_eq!(binding.name(), VOLUME_KEY);
+    assert!(binding.exclusive());
+    assert_eq!(
+        binding.reference().as_str(),
+        key_reference(&vault.url(), &KeyVersion::new(VOLUME_KEY, V1).expect("key"))
+    );
+    assert!(keys.key_binding("tenant-a", "workspace-b").is_err());
+
+    let state = |keys: &KeyVaultKeyProvider| {
+        WorkspaceKeyProvider::key_destruction(keys, "tenant-a", "workspace-a")
+    };
+    assert_eq!(state(&keys).expect("present"), KeyDestructionState::Present);
+    vault.delete_key(VOLUME_KEY);
+    assert_eq!(
+        state(&keys).expect("deleted"),
+        KeyDestructionState::SoftDeleted
+    );
+    vault.purge_key(VOLUME_KEY);
+    assert_eq!(state(&keys).expect("purged"), KeyDestructionState::Purged);
+    for fault in [KeyVaultFault::Unavailable, KeyVaultFault::Unauthenticated] {
+        vault.set_fault(fault);
+        assert!(state(&keys).is_err(), "{fault:?} is never purged");
+    }
+    vault.set_fault(KeyVaultFault::None);
+    assert!(WorkspaceKeyProvider::key_destruction(&keys, "tenant-b", "workspace-a").is_err());
+}
+
+#[test]
+fn a_key_bound_to_two_workspaces_is_not_exclusive() {
+    let vault = vault();
+    let mut document: serde_json::Value =
+        serde_json::from_str(&catalog_json(&vault.url(), V1)).expect("catalog");
+    document["workspace_volumes"]
+        .as_array_mut()
+        .expect("volumes")
+        .push(serde_json::json!({
+            "tenant": "tenant-b", "workspace": "workspace-b", "key": VOLUME_KEY, "key_version": V1
+        }));
+    let catalog = KeyCatalog::from_json(document.to_string().as_bytes()).expect("catalog");
+    let keys = KeyVaultKeyProvider::new(client(&vault), catalog).expect("provider");
+    for (tenant, workspace) in [("tenant-a", "workspace-a"), ("tenant-b", "workspace-b")] {
+        assert!(
+            !keys
+                .key_binding(tenant, workspace)
+                .expect("binding")
+                .exclusive()
+        );
+    }
+}

@@ -5,12 +5,48 @@ use tahiti_driver::CancellationToken;
 use tahiti_manager::Clock;
 
 use crate::{
-    VolumeAuditDecision, VolumeAuditEvent, VolumeAuditSink, VolumeBackendError,
-    VolumeBackendErrorCode, VolumeErrorCode, VolumeRetrySafety, WorkspaceKeyProvider,
-    WorkspaceVolumeAttachment, WorkspaceVolumeBackend, WorkspaceVolumeError, WorkspaceVolumeRecord,
-    WorkspaceVolumeTarget,
-    model::{WorkspaceScope, validate_compute_id},
+    KeyDestructionState, VolumeAuditDecision, VolumeAuditEvent, VolumeAuditSink,
+    VolumeBackendError, VolumeBackendErrorCode, VolumeErrorCode, VolumeResource, VolumeRetrySafety,
+    WorkspaceKeyBinding, WorkspaceKeyProvider, WorkspaceVolumeAttachment, WorkspaceVolumeBackend,
+    WorkspaceVolumeError, WorkspaceVolumeRecord, WorkspaceVolumeTarget,
+    model::{WorkspaceScope, validate_compute_id, validate_resource_uid},
 };
+
+/// What retiring a volume did, and the key whose destruction destroys its
+/// data (#189).
+#[derive(Clone, Eq, PartialEq)]
+pub struct VolumeRetirement {
+    key_name: String,
+    key_exclusive: bool,
+    already_retired: bool,
+}
+
+impl VolumeRetirement {
+    /// The key's name in the key manager.
+    #[must_use]
+    pub fn key_name(&self) -> &str {
+        &self.key_name
+    }
+
+    /// Whether no other workspace's volume uses the key. Never destroy a
+    /// key that is not exclusive.
+    #[must_use]
+    pub const fn key_exclusive(&self) -> bool {
+        self.key_exclusive
+    }
+
+    /// Whether the volume was already retired, so nothing changed.
+    #[must_use]
+    pub const fn already_retired(&self) -> bool {
+        self.already_retired
+    }
+}
+
+impl fmt::Debug for VolumeRetirement {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("VolumeRetirement { redacted: true }")
+    }
+}
 
 pub struct WorkspaceVolumeManager<B, P, K> {
     backend: B,
@@ -215,6 +251,213 @@ where
             .map_err(map_detach_backend)
     }
 
+    /// Operator command: quarantines the workspace's detached volume for
+    /// destruction (#189). It is bound to the resource UID the operator
+    /// confirmed, and from then on the volume never attaches. Its data and
+    /// key are untouched, so [`Self::recover`] can undo it.
+    ///
+    /// # Errors
+    ///
+    /// `Unconfirmed` when the workspace has no volume with that UID,
+    /// `Attached` while a compute holds it, `Integrity` for a record that
+    /// does not verify, `KeyUnavailable` for an unbound workspace, and audit
+    /// or backend uncertainty. Nothing changes on any error.
+    pub fn retire(
+        &self,
+        tenant: &str,
+        workspace: &str,
+        resource_uid: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<VolumeRetirement, WorkspaceVolumeError> {
+        let (scope, target, now) =
+            self.operator_scope(tenant, workspace, resource_uid, cancellation)?;
+        let binding = self.key_binding(&scope, &target, now)?;
+        let resource = self.bound_resource(&scope, &target, resource_uid, &binding, now)?;
+        let retirement = |already_retired| VolumeRetirement {
+            key_name: binding.name().to_owned(),
+            key_exclusive: binding.exclusive(),
+            already_retired,
+        };
+        if resource.holder().is_some() {
+            self.record(VolumeAuditDecision::Denied, &scope, &target, None, now)?;
+            return Err(lifecycle_error(
+                VolumeErrorCode::Attached,
+                "workspace volume is attached",
+            ));
+        }
+        if resource.retired() {
+            return Ok(retirement(true));
+        }
+        self.record(
+            VolumeAuditDecision::RetireAuthorized,
+            &scope,
+            &target,
+            None,
+            now,
+        )?;
+        require_not_cancelled(cancellation)?;
+        self.backend
+            .set_retired(target.volume_id(), resource_uid, true)
+            .map_err(map_lifecycle_backend)?;
+        Ok(retirement(false))
+    }
+
+    /// Operator command: returns a retired volume to service, only while
+    /// its disk is intact and its key still verifies. Returns whether it
+    /// changed anything.
+    ///
+    /// # Errors
+    ///
+    /// `Unrecoverable` for a volume being deleted or whose disk is gone,
+    /// `KeyUnavailable` when the key no longer verifies, and the errors of
+    /// [`Self::retire`].
+    pub fn recover(
+        &self,
+        tenant: &str,
+        workspace: &str,
+        resource_uid: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<bool, WorkspaceVolumeError> {
+        let (scope, target, now) =
+            self.operator_scope(tenant, workspace, resource_uid, cancellation)?;
+        let binding = self.key_binding(&scope, &target, now)?;
+        let resource = self.bound_resource(&scope, &target, resource_uid, &binding, now)?;
+        if resource.terminating() {
+            self.record(VolumeAuditDecision::Denied, &scope, &target, None, now)?;
+            return Err(lifecycle_error(
+                VolumeErrorCode::Unrecoverable,
+                "workspace volume cannot be recovered",
+            ));
+        }
+        if !resource.retired() {
+            return Ok(false);
+        }
+        let key = self.resolve_key(&scope, &target, None, now)?;
+        if &key != binding.reference() {
+            self.record(VolumeAuditDecision::Denied, &scope, &target, None, now)?;
+            return Err(integrity_error());
+        }
+        self.record(
+            VolumeAuditDecision::RecoverAuthorized,
+            &scope,
+            &target,
+            None,
+            now,
+        )?;
+        require_not_cancelled(cancellation)?;
+        self.backend
+            .set_retired(target.volume_id(), resource_uid, false)
+            .map_err(map_lifecycle_backend)?;
+        Ok(true)
+    }
+
+    /// Operator command: reports whether the retired volume's key is
+    /// destroyed. Only `Purged` means its data is unrecoverable, and it is
+    /// reported only when the key manager is certain. It changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// `NotRetired` for a volume that is not retired, `KeyUnavailable` for
+    /// an uncertain answer, and the errors of [`Self::retire`].
+    pub fn confirm_destroyed(
+        &self,
+        tenant: &str,
+        workspace: &str,
+        resource_uid: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<KeyDestructionState, WorkspaceVolumeError> {
+        let (scope, target, now) =
+            self.operator_scope(tenant, workspace, resource_uid, cancellation)?;
+        let binding = self.key_binding(&scope, &target, now)?;
+        let resource = self.bound_resource(&scope, &target, resource_uid, &binding, now)?;
+        if !resource.retired() {
+            self.record(VolumeAuditDecision::Denied, &scope, &target, None, now)?;
+            return Err(lifecycle_error(
+                VolumeErrorCode::NotRetired,
+                "workspace volume is not retired",
+            ));
+        }
+        let Ok(state) = self.keys.key_destruction(scope.tenant(), scope.workspace()) else {
+            self.record(VolumeAuditDecision::Denied, &scope, &target, None, now)?;
+            return Err(key_unavailable());
+        };
+        let decision = if state == KeyDestructionState::Purged {
+            VolumeAuditDecision::DestructionConfirmed
+        } else {
+            VolumeAuditDecision::DestructionPending
+        };
+        self.record(decision, &scope, &target, None, now)?;
+        Ok(state)
+    }
+
+    fn operator_scope(
+        &self,
+        tenant: &str,
+        workspace: &str,
+        resource_uid: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<(WorkspaceScope, WorkspaceVolumeTarget, u64), WorkspaceVolumeError> {
+        validate_resource_uid(resource_uid)?;
+        let scope = WorkspaceScope::from_parts(tenant, workspace)
+            .map_err(|()| WorkspaceVolumeError::invalid_request())?;
+        require_not_cancelled(cancellation)?;
+        let now = self
+            .clock
+            .now_unix_ms()
+            .map_err(|_error| clock_unavailable())?;
+        let target = WorkspaceVolumeTarget::new(&scope);
+        Ok((scope, target, now))
+    }
+
+    fn key_binding(
+        &self,
+        scope: &WorkspaceScope,
+        target: &WorkspaceVolumeTarget,
+        now: u64,
+    ) -> Result<WorkspaceKeyBinding, WorkspaceVolumeError> {
+        match self.keys.key_binding(scope.tenant(), scope.workspace()) {
+            Ok(binding) => Ok(binding),
+            Err(_error) => {
+                self.record(VolumeAuditDecision::Denied, scope, target, None, now)?;
+                Err(key_unavailable())
+            }
+        }
+    }
+
+    /// The workspace volume's resource, when it has `resource_uid` and its
+    /// record verifies against the workspace and its bound key. Its
+    /// abandonment is what the caller decides on.
+    fn bound_resource(
+        &self,
+        scope: &WorkspaceScope,
+        target: &WorkspaceVolumeTarget,
+        resource_uid: &str,
+        binding: &WorkspaceKeyBinding,
+        now: u64,
+    ) -> Result<VolumeResource, WorkspaceVolumeError> {
+        let resource = match self.backend.resource(target.volume_id()) {
+            Ok(resource) if resource.resource_uid() == resource_uid => resource,
+            Ok(_other) => {
+                self.record(VolumeAuditDecision::Denied, scope, target, None, now)?;
+                return Err(unconfirmed());
+            }
+            Err(error) => {
+                self.record(VolumeAuditDecision::Denied, scope, target, None, now)?;
+                return Err(map_lifecycle_backend(error));
+            }
+        };
+        let record = resource.record();
+        if record.volume_id() != target.volume_id()
+            || record.owner_binding() != scope.owner_binding()
+            || record.key_reference() != binding.reference()
+            || !record.encrypted_at_rest()
+        {
+            self.record(VolumeAuditDecision::Denied, scope, target, None, now)?;
+            return Err(integrity_error());
+        }
+        Ok(resource)
+    }
+
     fn authorized_scope(
         &self,
         authorization: &AuthorizationContext,
@@ -353,6 +596,25 @@ fn map_attach_backend(error: VolumeBackendError) -> WorkspaceVolumeError {
         VolumeBackendErrorCode::Conflict => conflict(),
         VolumeBackendErrorCode::Unavailable => backend_unavailable(VolumeRetrySafety::Unsafe),
     }
+}
+
+fn map_lifecycle_backend(error: VolumeBackendError) -> WorkspaceVolumeError {
+    match error.code() {
+        VolumeBackendErrorCode::NotFound => unconfirmed(),
+        VolumeBackendErrorCode::Conflict => conflict(),
+        VolumeBackendErrorCode::Unavailable => backend_unavailable(VolumeRetrySafety::Safe),
+    }
+}
+
+fn unconfirmed() -> WorkspaceVolumeError {
+    lifecycle_error(
+        VolumeErrorCode::Unconfirmed,
+        "workspace volume does not match the confirmed UID",
+    )
+}
+
+const fn lifecycle_error(code: VolumeErrorCode, message: &'static str) -> WorkspaceVolumeError {
+    WorkspaceVolumeError::new(code, VolumeRetrySafety::Never, message)
 }
 
 fn map_detach_backend(error: VolumeBackendError) -> WorkspaceVolumeError {

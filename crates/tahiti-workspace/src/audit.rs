@@ -21,6 +21,14 @@ pub enum VolumeAuditDecision {
     DetachAuthorized,
     SnapshotCreated,
     RestoreAuthorized,
+    /// An operator quarantined the volume for destruction (#189).
+    RetireAuthorized,
+    /// An operator returned a retired volume to service.
+    RecoverAuthorized,
+    /// The volume's key was purged: its data is unrecoverable.
+    DestructionConfirmed,
+    /// The volume's key still exists or is only soft-deleted.
+    DestructionPending,
     Denied,
 }
 

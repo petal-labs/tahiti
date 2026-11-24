@@ -12,7 +12,8 @@ use tahiti_auth::AuthorizationContext;
 use tahiti_driver::{CancellationToken, WorkspaceMount};
 use tahiti_manager::Clock;
 use tahiti_workspace::{
-    VolumeErrorCode, WorkspaceKeyProvider, WorkspaceVolumeBackend, WorkspaceVolumeManager,
+    KeyDestructionState, VolumeErrorCode, VolumeRetirement, WorkspaceKeyProvider,
+    WorkspaceVolumeBackend, WorkspaceVolumeError, WorkspaceVolumeManager,
 };
 
 /// Why a workspace volume could not be attached or released.
@@ -27,6 +28,32 @@ pub enum VolumeMountError {
 
 pub type VolumeFuture<'a, T> =
     Pin<Box<dyn Future<Output = Result<T, VolumeMountError>> + Send + 'a>>;
+
+/// Why an operator volume command refused (#189). Nothing changed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VolumeLifecycleError {
+    /// The request is malformed.
+    Invalid,
+    /// The workspace has no volume with the resource UID named.
+    Unconfirmed,
+    /// A compute holds the volume.
+    Attached,
+    /// The volume is not retired.
+    NotRetired,
+    /// The volume is being deleted or its disk is gone.
+    Unrecoverable,
+    /// The volume's record does not verify.
+    Unverifiable,
+    /// Identity, key, audit, or the backend is uncertain.
+    Unavailable,
+}
+
+pub type LifecycleFuture<'a, T> =
+    Pin<Box<dyn Future<Output = Result<T, VolumeLifecycleError>> + Send + 'a>>;
+
+fn unavailable<'a, T: Send + 'a>() -> LifecycleFuture<'a, T> {
+    Box::pin(async { Err(VolumeLifecycleError::Unavailable) })
+}
 
 /// Attaches and releases the one persistent volume of a workspace.
 pub trait WorkspaceVolumes: Send + Sync {
@@ -48,6 +75,63 @@ pub trait WorkspaceVolumes: Send + Sync {
         lease_id: &'a str,
         cancellation: &'a CancellationToken,
     ) -> VolumeFuture<'a, ()>;
+
+    /// Operator command: quarantines the workspace's detached volume with
+    /// `resource_uid` for destruction. Volumes that offer no lifecycle
+    /// refuse every command.
+    fn retire<'a>(
+        &'a self,
+        _tenant: &'a str,
+        _workspace: &'a str,
+        _resource_uid: &'a str,
+    ) -> LifecycleFuture<'a, VolumeRetirement> {
+        unavailable()
+    }
+
+    /// Operator command: returns a retired, intact volume to service, and
+    /// says whether anything changed.
+    fn recover<'a>(
+        &'a self,
+        _tenant: &'a str,
+        _workspace: &'a str,
+        _resource_uid: &'a str,
+    ) -> LifecycleFuture<'a, bool> {
+        unavailable()
+    }
+
+    /// Operator command: the retired volume's key state. Only `Purged`
+    /// means its data is unrecoverable.
+    fn confirm_destroyed<'a>(
+        &'a self,
+        _tenant: &'a str,
+        _workspace: &'a str,
+        _resource_uid: &'a str,
+    ) -> LifecycleFuture<'a, KeyDestructionState> {
+        unavailable()
+    }
+}
+
+fn lifecycle_error(error: &WorkspaceVolumeError) -> VolumeLifecycleError {
+    match error.code() {
+        VolumeErrorCode::InvalidRequest => VolumeLifecycleError::Invalid,
+        VolumeErrorCode::Unconfirmed => VolumeLifecycleError::Unconfirmed,
+        VolumeErrorCode::Attached => VolumeLifecycleError::Attached,
+        VolumeErrorCode::NotRetired => VolumeLifecycleError::NotRetired,
+        VolumeErrorCode::Unrecoverable => VolumeLifecycleError::Unrecoverable,
+        VolumeErrorCode::Integrity => VolumeLifecycleError::Unverifiable,
+        _other => VolumeLifecycleError::Unavailable,
+    }
+}
+
+/// Runs one blocking operator command off the async runtime. A panic or a
+/// stopped runtime is uncertainty, never success.
+async fn lifecycle<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, WorkspaceVolumeError> + Send + 'static,
+) -> Result<T, VolumeLifecycleError> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|_error| VolumeLifecycleError::Unavailable)?
+        .map_err(|error| lifecycle_error(&error))
 }
 
 /// [`WorkspaceVolumes`] over a [`WorkspaceVolumeManager`], whose blocking
@@ -142,4 +226,59 @@ where
                 .map_err(|_error| VolumeMountError::Unavailable)
         }))
     }
+
+    fn retire<'a>(
+        &'a self,
+        tenant: &'a str,
+        workspace: &'a str,
+        resource_uid: &'a str,
+    ) -> LifecycleFuture<'a, VolumeRetirement> {
+        let (manager, tenant, workspace, uid) =
+            owned(&self.manager, tenant, workspace, resource_uid);
+        Box::pin(lifecycle(move || {
+            manager.retire(&tenant, &workspace, &uid, &CancellationToken::new())
+        }))
+    }
+
+    fn recover<'a>(
+        &'a self,
+        tenant: &'a str,
+        workspace: &'a str,
+        resource_uid: &'a str,
+    ) -> LifecycleFuture<'a, bool> {
+        let (manager, tenant, workspace, uid) =
+            owned(&self.manager, tenant, workspace, resource_uid);
+        Box::pin(lifecycle(move || {
+            manager.recover(&tenant, &workspace, &uid, &CancellationToken::new())
+        }))
+    }
+
+    fn confirm_destroyed<'a>(
+        &'a self,
+        tenant: &'a str,
+        workspace: &'a str,
+        resource_uid: &'a str,
+    ) -> LifecycleFuture<'a, KeyDestructionState> {
+        let (manager, tenant, workspace, uid) =
+            owned(&self.manager, tenant, workspace, resource_uid);
+        Box::pin(lifecycle(move || {
+            manager.confirm_destroyed(&tenant, &workspace, &uid, &CancellationToken::new())
+        }))
+    }
+}
+
+/// The manager and owned copies of a command's arguments, for a blocking
+/// thread.
+fn owned<M>(
+    manager: &Arc<M>,
+    tenant: &str,
+    workspace: &str,
+    resource_uid: &str,
+) -> (Arc<M>, String, String, String) {
+    (
+        Arc::clone(manager),
+        tenant.to_owned(),
+        workspace.to_owned(),
+        resource_uid.to_owned(),
+    )
 }

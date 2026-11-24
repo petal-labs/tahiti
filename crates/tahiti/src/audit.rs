@@ -205,11 +205,14 @@ pub const OPERATOR_AUDIT_VERSION: u16 = 1;
 #[serde(rename_all = "snake_case")]
 pub enum OperatorOperation {
     ClearExhaustedSandbox,
+    RetireVolume,
+    RecoverVolume,
+    ConfirmVolumeDestroyed,
 }
 
 /// One authorized operator command, recorded before it acts. It names the
-/// operator, and the resource by tenant, workspace, sandbox, lease, and the
-/// UID the operator confirmed.
+/// operator, and the resource by tenant and workspace, the sandbox and
+/// lease for a sandbox command, and the UID the operator confirmed.
 #[derive(Clone, Eq, PartialEq, Serialize)]
 pub struct OperatorAuditEvent {
     version: u16,
@@ -217,8 +220,10 @@ pub struct OperatorAuditEvent {
     principal: String,
     tenant: String,
     workspace: String,
-    sandbox_id: String,
-    lease_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sandbox_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lease_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     resource_uid: Option<String>,
     recorded_at_unix_ms: u64,
@@ -236,9 +241,28 @@ impl OperatorAuditEvent {
             principal: principal.to_owned(),
             tenant: request.tenant().to_owned(),
             workspace: request.workspace().to_owned(),
-            sandbox_id: request.sandbox_id().to_owned(),
-            lease_id: request.lease_id().to_owned(),
+            sandbox_id: Some(request.sandbox_id().to_owned()),
+            lease_id: Some(request.lease_id().to_owned()),
             resource_uid: request.resource_uid().map(str::to_owned),
+            recorded_at_unix_ms,
+        }
+    }
+
+    pub(crate) fn volume(
+        operation: OperatorOperation,
+        principal: &str,
+        request: &crate::operator::VolumeLifecycleRequest,
+        recorded_at_unix_ms: u64,
+    ) -> Self {
+        Self {
+            version: OPERATOR_AUDIT_VERSION,
+            operation,
+            principal: principal.to_owned(),
+            tenant: request.tenant.clone(),
+            workspace: request.workspace.clone(),
+            sandbox_id: None,
+            lease_id: None,
+            resource_uid: Some(request.resource_uid.clone()),
             recorded_at_unix_ms,
         }
     }
@@ -264,13 +288,13 @@ impl OperatorAuditEvent {
     }
 
     #[must_use]
-    pub fn sandbox_id(&self) -> &str {
-        &self.sandbox_id
+    pub fn sandbox_id(&self) -> Option<&str> {
+        self.sandbox_id.as_deref()
     }
 
     #[must_use]
-    pub fn lease_id(&self) -> &str {
-        &self.lease_id
+    pub fn lease_id(&self) -> Option<&str> {
+        self.lease_id.as_deref()
     }
 
     #[must_use]

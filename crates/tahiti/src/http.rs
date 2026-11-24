@@ -22,7 +22,10 @@ use tahiti_protocol::{
     validate_identifier,
 };
 
-use crate::{Service, ServiceError, ServiceErrorKind, operator::ExhaustedSandboxClear};
+use crate::{
+    Service, ServiceError, ServiceErrorKind,
+    operator::{ExhaustedSandboxClear, VolumeLifecycleRequest},
+};
 
 const VERSION_HEADER: &str = "tahiti-protocol-version";
 const IDEMPOTENCY_HEADER: &str = "idempotency-key";
@@ -46,8 +49,12 @@ enum Operation {
     CreateDirectory,
     GetLease(String),
     RenewLease(String),
-    /// An operator command (#145), authorized by the operator bindings.
+    /// Operator commands (#145, #189), authorized by the operator
+    /// bindings.
     ClearExhaustedSandbox,
+    RetireVolume,
+    RecoverVolume,
+    ConfirmVolumeDestroyed,
 }
 
 impl Operation {
@@ -57,7 +64,10 @@ impl Operation {
             Self::CreateSandbox
             | Self::ReleaseSandbox(_)
             | Self::GetLease(_)
-            | Self::ClearExhaustedSandbox => 0,
+            | Self::ClearExhaustedSandbox
+            | Self::RetireVolume
+            | Self::RecoverVolume
+            | Self::ConfirmVolumeDestroyed => 0,
             Self::Exec
             | Self::ReadFile
             | Self::ListFiles
@@ -65,6 +75,19 @@ impl Operation {
             | Self::CreateDirectory => LEASE_FENCED_MINOR,
             Self::RenewLease(_) => RENEWAL_MINOR,
         }
+    }
+}
+
+impl Operation {
+    /// Whether the operator bindings authorize it, not the workload ones.
+    const fn is_operator(&self) -> bool {
+        matches!(
+            self,
+            Self::ClearExhaustedSandbox
+                | Self::RetireVolume
+                | Self::RecoverVolume
+                | Self::ConfirmVolumeDestroyed
+        )
     }
 }
 
@@ -122,12 +145,8 @@ where
         return Err(ServiceError::new(ServiceErrorKind::IncompatibleVersion));
     }
     let now = service.now_unix_ms()?;
-    if matches!(operation, Operation::ClearExhaustedSandbox) {
-        let operator = service
-            .operators()
-            .authorize(peer.map(Vec::as_slice), now)?;
-        let request: ExhaustedSandboxClear = json_body(&parts.headers, body).await?;
-        return reply(&service.clear_exhausted_sandbox(&operator, &request).await?);
+    if operation.is_operator() {
+        return serve_operator(service, peer, now, operation, &parts.headers, body).await;
     }
     let authorization = service
         .identities()
@@ -192,9 +211,53 @@ where
         }
         Operation::WriteFile => write(service, &authorization, headers, body).await,
         // Served above, under operator authorization.
-        Operation::ClearExhaustedSandbox => {
+        Operation::ClearExhaustedSandbox
+        | Operation::RetireVolume
+        | Operation::RecoverVolume
+        | Operation::ConfirmVolumeDestroyed => {
             Err(ServiceError::new(ServiceErrorKind::UnknownOperation))
         }
+    }
+}
+
+/// Serves one operator command, authorized by the operator bindings.
+async fn serve_operator<S, C>(
+    service: &Arc<Service<S, C>>,
+    peer: Option<&Vec<CertificateDer<'static>>>,
+    now: u64,
+    operation: Operation,
+    headers: &HeaderMap,
+    body: Incoming,
+) -> Result<Reply, ServiceError>
+where
+    S: StateStore + 'static,
+    C: Clock + Clone + 'static,
+{
+    let operator = service
+        .operators()
+        .authorize(peer.map(Vec::as_slice), now)?;
+    match operation {
+        Operation::ClearExhaustedSandbox => {
+            let request: ExhaustedSandboxClear = json_body(headers, body).await?;
+            reply(&service.clear_exhausted_sandbox(&operator, &request).await?)
+        }
+        Operation::RetireVolume => {
+            let request: VolumeLifecycleRequest = json_body(headers, body).await?;
+            reply(&service.retire_volume(&operator, &request).await?)
+        }
+        Operation::RecoverVolume => {
+            let request: VolumeLifecycleRequest = json_body(headers, body).await?;
+            reply(&service.recover_volume(&operator, &request).await?)
+        }
+        Operation::ConfirmVolumeDestroyed => {
+            let request: VolumeLifecycleRequest = json_body(headers, body).await?;
+            reply(
+                &service
+                    .confirm_volume_destroyed(&operator, &request)
+                    .await?,
+            )
+        }
+        _workload => Err(ServiceError::new(ServiceErrorKind::UnknownOperation)),
     }
 }
 
@@ -248,6 +311,11 @@ fn route(method: &Method, path: &str, query: Option<&str>) -> Result<Operation, 
         ["leases", id, "renew"] => (Method::POST, Operation::RenewLease(identifier(id)?)),
         ["operator", "sandboxes", "clear-exhausted"] => {
             (Method::POST, Operation::ClearExhaustedSandbox)
+        }
+        ["operator", "volumes", "retire"] => (Method::POST, Operation::RetireVolume),
+        ["operator", "volumes", "recover"] => (Method::POST, Operation::RecoverVolume),
+        ["operator", "volumes", "confirm-destroyed"] => {
+            (Method::POST, Operation::ConfirmVolumeDestroyed)
         }
         _ => return Err(ServiceError::new(ServiceErrorKind::UnknownOperation)),
     };
@@ -429,5 +497,6 @@ versioned!(
     FileListRequest,
     FileWriteRequest,
     DirectoryCreateRequest,
-    ExhaustedSandboxClear
+    ExhaustedSandboxClear,
+    VolumeLifecycleRequest
 );

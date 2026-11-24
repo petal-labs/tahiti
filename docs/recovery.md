@@ -166,3 +166,92 @@ still has retries left (`409 lease_conflict`), and a tenant the operator
 does not manage (`403 forbidden`). Every request is in the operator audit
 stream, and each outcome in the lifecycle stream with reason
 `operator_requested`.
+
+## Destroying or recovering a workspace volume
+
+A workspace volume is never deleted by Tahiti. To destroy one, an operator
+retires it, destroys its key, and only then removes its disk (ADR-056,
+#189). Destroying the key crypto-shreds the disk, and the service confirms
+it only when Key Vault reports the key purged. The same commands quarantine
+an abandoned volume, such as one whose disk is gone, and return a retired
+volume to service while it is intact.
+
+Each command is `POST /v1/operator/volumes/<command>`, sent with an
+operator certificate (ADR-047), with this body:
+
+```json
+{
+  "version": {"major": 1, "minor": 7},
+  "tenant": "<tenant>",
+  "workspace": "<workspace>",
+  "resource_uid": "<the claim's metadata.uid>"
+}
+```
+
+Find the claim from the volume audit stream, whose events name each
+workspace's `volume_id`. Its claim is `tahiti-ws-` and the hex after
+`vol_`:
+
+```sh
+jq -r 'select(.tenant == "<tenant>" and .workspace == "<workspace>") | .volume_id' <volume audit> | head -1
+kubectl -n tahiti-sandboxes get pvc tahiti-ws-<hex> -o jsonpath='{.metadata.uid}'
+```
+
+To destroy the volume:
+
+1. **Retire it.** `retire` quarantines the claim: it never attaches again,
+   and its data and key are untouched. It refuses a volume a sandbox holds
+   (`409 lease_conflict`): release the sandbox first. The reply names the
+   key:
+
+   ```json
+   {"version": {"major": 1, "minor": 7}, "outcome": "retired", "key_name": "<key>", "key_exclusive": true}
+   ```
+
+   **Stop if `key_exclusive` is `false`.** Another workspace's volume uses
+   the same key, and destroying it destroys that volume too. Give this
+   workspace its own key first.
+2. **Delete the key** with your own credentials, not the service's:
+
+   ```sh
+   az keyvault key delete --vault-name <vault> --name <key>
+   ```
+
+   The disk is unreadable from now on. Until the key is purged,
+   `az keyvault key recover` and `recover` can still return the volume.
+3. **Confirm the destruction.** `confirm-destroyed` reports the key:
+
+   | `key` | Meaning |
+   | --- | --- |
+   | `present` | The key still exists. Nothing is destroyed. |
+   | `soft_deleted` | The key is deleted but recoverable. Wait for the vault's retention period, then confirm again. |
+   | `purged` | The key is gone: the disk's data is unrecoverable. |
+
+   With purge protection, which production requires, `purged` comes only
+   when the retention period ends. Keep the workspace's key catalog binding
+   until then: the confirmation reads it. An uncertain answer from Key
+   Vault is `500 internal`, never `purged`.
+4. **Remove the disk** once the key is `purged`. Workspace disks are
+   retained, so remove the claim, its volume, and the managed disk:
+
+   ```sh
+   kubectl -n tahiti-sandboxes delete pvc tahiti-ws-<hex>
+   kubectl delete pv pvc-<claim uid>
+   az disk delete --ids <the volume's spec.csi.volumeHandle>
+   ```
+
+   Read the volume handle before deleting the volume. Then remove the
+   workspace's binding from the key catalog, and its class from the disk
+   catalog if no other key uses it.
+
+To return a retired volume to service, send `recover`. It refuses a claim
+being deleted or whose disk is gone (`409 lease_conflict`), and a key that
+no longer verifies in Key Vault (`500 internal`): recover the key first.
+
+Every command is idempotent: `retire` again is `already_retired`, `recover`
+of an active volume is `already_active`, and `confirm-destroyed` changes
+nothing. Each refuses a tenant the operator does not manage
+(`403 forbidden`), and a claim with another UID (`409 lease_conflict`). Every
+request is in the operator audit stream before it acts, and each decision
+is in the volume audit stream: `retire_authorized`, `recover_authorized`,
+`destruction_pending`, or `destruction_confirmed`.

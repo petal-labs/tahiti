@@ -210,6 +210,9 @@ Operator commands finish states that Tahiti deliberately leaves fail-closed
 | Command | Use |
 | --- | --- |
 | `POST /v1/operator/sandboxes/clear-exhausted` | Clear a sandbox whose cleanup reported `retries_exhausted`, so its ID can be leased again. See [`recovery.md`](recovery.md#when-cleanup-is-exhausted). |
+| `POST /v1/operator/volumes/retire` | Quarantine a detached workspace volume so it never mounts again, before destroying it, or an abandoned one. It names the key to destroy. |
+| `POST /v1/operator/volumes/recover` | Return a retired volume to service while its disk and key are intact. |
+| `POST /v1/operator/volumes/confirm-destroyed` | Report a retired volume's key as `present`, `soft_deleted`, or `purged`. Only `purged` means its data is unrecoverable. See [`recovery.md`](recovery.md#destroying-or-recovering-a-workspace-volume). |
 
 ## Incident response
 

@@ -5,6 +5,8 @@
 - Amended: 2026-11-21 (workspace volumes and their RBAC, ADR-057, issue #169)
 - Amended: 2026-11-24 (operator identities and the exhausted-cleanup command,
   issue #145)
+- Amended: 2026-11-24 (workspace volume retirement, recovery, and verified
+  destruction, issue #189)
 
 ## Context
 
@@ -140,6 +142,14 @@ audits, how the data plane reaches a guest, and when it reconciles.
   cleared or never existed there, is `already_clear` and changes nothing.
   A live lease, or a cleanup with retries left, is `lease_conflict`, and so
   is a running resource without its confirmed UID. Neither changes anything.
+- The volume commands (#189) are `POST /v1/operator/volumes/retire`,
+  `.../recover`, and `.../confirm-destroyed`, each naming a tenant,
+  workspace, and the claim's resource UID (ADR-056). Retire quarantines a
+  detached volume and names its key. Recover returns it while disk and key
+  are intact. Confirm reports the key `present`, `soft_deleted`, or
+  `purged`. A UID mismatch, an attached volume, a volume that is not
+  retired, one that cannot be recovered, and an unverified record are each
+  `lease_conflict`. A service without workspace volumes refuses them.
 
 ### Fail-closed startup
 
