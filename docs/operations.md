@@ -105,7 +105,7 @@ findings it refuses, and keeps each image's Trivy report in `<out dir>`. `<out d
 Deploy the service by that digest with `install-service.sh`, and build
 workload images `FROM` the guest digest.
 
-A release image keeps starting only while its scan is at most seven days old.
+A release image keeps starting only while its scan is at most 30 days old.
 Before then, re-attest it at the commit it was built from, with a higher
 policy revision and the same waivers:
 

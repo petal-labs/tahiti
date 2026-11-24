@@ -27,7 +27,7 @@ pub const RELEASE_BUILD_TYPE: &str = "https://github.com/petal-labs/tahiti/relea
 pub const RELEASE_IMAGES: [&str; 2] = ["tahiti", "tahiti-guest"];
 /// How long a release image's scan stays fresh. A release image must be
 /// rescanned and its scan re-signed within this age to keep starting.
-pub const RELEASE_MAX_SCAN_AGE_SECONDS: u64 = 7 * 24 * 60 * 60;
+pub const RELEASE_MAX_SCAN_AGE_SECONDS: u64 = 30 * 24 * 60 * 60;
 /// The longest a release waiver may run. A waiver is a deliberate, reviewed
 /// exception, renewed only by a new release policy revision.
 pub const RELEASE_MAX_WAIVER_SECONDS: u64 = 90 * 24 * 60 * 60;
@@ -108,7 +108,7 @@ impl ReleaseWaiver {
 
 /// Builds the release trust policy for the images pushed below `registry`:
 /// the release key, exactly the release repositories, exactly the release
-/// builder, a seven-day scan age, no revocations, and exactly the given
+/// builder, a 30-day scan age, no revocations, and exactly the given
 /// waivers. Later revisions revoke digests or keys by editing the document.
 ///
 /// # Errors
