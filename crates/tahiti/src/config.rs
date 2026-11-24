@@ -17,6 +17,8 @@ use tahiti_auth::IdentityBinding;
 use tahiti_egress::{AllowRule, MAX_RULES};
 use tahiti_manager::MAX_LEASE_DURATION_MS;
 
+use crate::operator::{MAX_OPERATORS, OperatorBinding};
+
 pub const CONFIG_VERSION: u16 = 1;
 /// The largest configuration document read.
 pub const MAX_CONFIG_BYTES: usize = 4 * 1024 * 1024;
@@ -58,6 +60,24 @@ struct Document {
     workspace_volumes: Option<WorkspaceVolumesDocument>,
     #[serde(default)]
     egress: Option<EgressDocument>,
+    #[serde(default)]
+    operators: Option<OperatorsDocument>,
+}
+
+/// The operators (#145): their own audit stream, and each operator's
+/// principal and the tenants it manages.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OperatorsDocument {
+    audit: PathBuf,
+    identities: Vec<OperatorDocument>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OperatorDocument {
+    principal: String,
+    tenants: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -205,6 +225,31 @@ impl fmt::Debug for EgressSettings {
     }
 }
 
+/// The operators and their audit stream (#145).
+pub struct OperatorSettings {
+    audit: PathBuf,
+    bindings: Vec<OperatorBinding>,
+}
+
+impl OperatorSettings {
+    #[must_use]
+    pub fn audit(&self) -> &Path {
+        &self.audit
+    }
+
+    /// Moves the bindings out, for building the operator policy.
+    #[must_use]
+    pub fn take_bindings(&mut self) -> Vec<OperatorBinding> {
+        std::mem::take(&mut self.bindings)
+    }
+}
+
+impl fmt::Debug for OperatorSettings {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("OperatorSettings { redacted: true }")
+    }
+}
+
 /// Where the service's TLS material is. The client CA is mandatory: every
 /// caller authenticates with mutual TLS.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -235,6 +280,7 @@ pub struct ServiceConfig {
     namespace: String,
     workspace_volumes: Option<WorkspaceVolumePaths>,
     egress: Option<EgressSettings>,
+    operators: Option<OperatorSettings>,
 }
 
 impl fmt::Debug for ServiceConfig {
@@ -270,7 +316,7 @@ impl ServiceConfig {
         if bytes.len() > MAX_CONFIG_BYTES {
             return Err(ConfigError);
         }
-        let document: Document = serde_json::from_slice(bytes).map_err(|_error| ConfigError)?;
+        let mut document: Document = serde_json::from_slice(bytes).map_err(|_error| ConfigError)?;
         if document.version != CONFIG_VERSION {
             return Err(ConfigError);
         }
@@ -321,13 +367,15 @@ impl ServiceConfig {
         if let Some((_roots, audit)) = &egress_paths {
             files.push(audit);
         }
-        let streams = files.len();
-        files.sort();
-        files.dedup();
-        if files.len() != streams {
-            // Two streams sharing one file would interleave or overwrite.
-            return Err(ConfigError);
+        let operators = document
+            .operators
+            .take()
+            .map(|operators| operator_settings(operators, &document.identities))
+            .transpose()?;
+        if let Some(operators) = &operators {
+            files.push(&operators.audit);
         }
+        distinct(files)?;
         let duration = document.leases.duration_ms;
         if !(MIN_LEASE_DURATION_MS..=MAX_LEASE_DURATION_MS).contains(&duration) {
             return Err(ConfigError);
@@ -364,7 +412,15 @@ impl ServiceConfig {
             namespace: namespace(document.kubernetes.namespace)?,
             workspace_volumes,
             egress,
+            operators,
         })
+    }
+
+    /// The operators, when they are configured, for moving their bindings
+    /// out into the operator policy.
+    #[must_use]
+    pub const fn operators_mut(&mut self) -> Option<&mut OperatorSettings> {
+        self.operators.as_mut()
     }
 
     /// The egress proxy's configuration, when it is set.
@@ -436,6 +492,19 @@ impl ServiceConfig {
     }
 }
 
+/// Refuses two streams sharing one file, which would interleave or
+/// overwrite.
+fn distinct(mut files: Vec<&PathBuf>) -> Result<(), ConfigError> {
+    let streams = files.len();
+    files.sort();
+    files.dedup();
+    if files.len() == streams {
+        Ok(())
+    } else {
+        Err(ConfigError)
+    }
+}
+
 fn absolute(path: PathBuf) -> Result<PathBuf, ConfigError> {
     let text = path.to_str().ok_or(ConfigError)?;
     let normal = path
@@ -499,6 +568,38 @@ fn identities(documents: Vec<IdentityDocument>) -> Result<Vec<IdentityBinding>, 
             .map_err(|_error| ConfigError)
         })
         .collect()
+}
+
+/// The operators' audit stream and bindings: at least one, at most
+/// [`MAX_OPERATORS`], and none sharing a principal with each other or with
+/// any workload.
+fn operator_settings(
+    document: OperatorsDocument,
+    workloads: &[IdentityDocument],
+) -> Result<OperatorSettings, ConfigError> {
+    let audit = absolute(document.audit)?;
+    let documents = document.identities;
+    if documents.is_empty() || documents.len() > MAX_OPERATORS {
+        return Err(ConfigError);
+    }
+    let workloads: HashSet<&str> = workloads
+        .iter()
+        .map(|workload| workload.principal.as_str())
+        .collect();
+    let mut principals = HashSet::new();
+    documents
+        .into_iter()
+        .map(|document| {
+            if workloads.contains(document.principal.as_str())
+                || !principals.insert(document.principal.clone())
+            {
+                return Err(ConfigError);
+            }
+            let tenants: Vec<&str> = document.tenants.iter().map(String::as_str).collect();
+            OperatorBinding::new(&document.principal, &tenants)
+        })
+        .collect::<Result<_, _>>()
+        .map(|bindings| OperatorSettings { audit, bindings })
 }
 
 fn namespace(value: String) -> Result<String, ConfigError> {

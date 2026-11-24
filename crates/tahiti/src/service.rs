@@ -25,7 +25,7 @@ use tahiti_guest_channel::{
     ManagerCredential, ProxyIdentity,
 };
 use tahiti_manager::{
-    AuditSinkError, Clock, IdempotentAcquireRequest, LeaseManager, LeaseTarget,
+    AuditSinkError, Clock, ExhaustedCleanup, IdempotentAcquireRequest, LeaseManager, LeaseTarget,
     LifecycleAuditEvent, LifecycleAuditSink, ManagerError, ManagerErrorCode, ReconcileStatus,
     StateStore,
 };
@@ -38,10 +38,14 @@ use tokio::sync::{Semaphore, watch};
 
 use crate::{
     ServiceError, ServiceErrorKind,
-    audit::{ControlAuditEvent, ControlAuditSink, ControlOperation},
+    audit::{
+        ControlAuditEvent, ControlAuditSink, ControlOperation, OperatorAuditEvent,
+        OperatorAuditSink,
+    },
     egress::{EgressAttachment, EgressGrants},
     guest::{DeliveryError, GuestDelivery},
     identity::IdentityPolicy,
+    operator::{ExhaustedSandboxClear, ExhaustedSandboxCleared, OperatorContext, OperatorPolicy},
     volumes::{VolumeMountError, WorkspaceVolumes},
 };
 
@@ -107,6 +111,10 @@ pub struct Service<S, C> {
     backend: Arc<dyn SandboxBackend>,
     guests: Arc<dyn GuestDelivery>,
     identities: IdentityPolicy,
+    /// The operators, and where their commands are audited. Without them,
+    /// no operator command is served.
+    operators: OperatorPolicy,
+    operator_audit: Option<Arc<dyn OperatorAuditSink>>,
     control_audit: Arc<dyn ControlAuditSink>,
     lifecycle_audit: Arc<dyn LifecycleAuditSink>,
     exec_audit: Arc<dyn ExecAuditSink>,
@@ -146,6 +154,8 @@ impl<S: StateStore + 'static, C: Clock + Clone + 'static> Service<S, C> {
             backend: parts.backend,
             guests: parts.guests,
             identities: parts.identities,
+            operators: OperatorPolicy::default(),
+            operator_audit: None,
             control_audit: parts.control_audit,
             lifecycle_audit: parts.lifecycle_audit,
             exec_audit: parts.exec_audit,
@@ -163,6 +173,34 @@ impl<S: StateStore + 'static, C: Clock + Clone + 'static> Service<S, C> {
     #[must_use]
     pub const fn identities(&self) -> &IdentityPolicy {
         &self.identities
+    }
+
+    /// Serves the operator commands to `operators`, auditing each in
+    /// `audit` before it acts (#145).
+    ///
+    /// # Errors
+    ///
+    /// `Internal` when an operator is also a workload: neither may act as
+    /// the other.
+    pub fn with_operators(
+        mut self,
+        operators: OperatorPolicy,
+        audit: Arc<dyn OperatorAuditSink>,
+    ) -> Result<Self, ServiceError> {
+        if operators
+            .principals()
+            .any(|principal| self.identities.binds(principal))
+        {
+            return Err(ServiceError::internal());
+        }
+        self.operators = operators;
+        self.operator_audit = Some(audit);
+        Ok(self)
+    }
+
+    #[must_use]
+    pub const fn operators(&self) -> &OperatorPolicy {
+        &self.operators
     }
 
     /// Attaches the egress proxy, which guests reach at `proxy` (ADR-059).
@@ -812,6 +850,75 @@ impl<S: StateStore + 'static, C: Clock + Clone + 'static> Service<S, C> {
         }
         self.forget_ended_endpoints();
         outcome.map(|()| reaped)
+    }
+
+    /// Operator command: finishes the cleanup of a sandbox whose retries
+    /// are exhausted, so its ID can be leased again (#145). The sandbox's
+    /// resource is deleted only by the UID the operator confirmed, and its
+    /// guest credentials and workspace volume are released as after any
+    /// cleanup.
+    ///
+    /// # Errors
+    ///
+    /// `Forbidden` for a tenant the operator does not manage, before any
+    /// audit or effect; `SandboxLive` for a live lease or a cleanup with
+    /// retries left; `ResourceUnconfirmed` for a running resource under
+    /// another UID; and `Internal` when audit, state, or the cluster fails,
+    /// which leaves the record reserved for a retry.
+    pub async fn clear_exhausted_sandbox(
+        &self,
+        operator: &OperatorContext,
+        request: &ExhaustedSandboxClear,
+    ) -> Result<ExhaustedSandboxCleared, ServiceError> {
+        let cleanup = ExhaustedCleanup::new(
+            &request.tenant,
+            &request.workspace,
+            &request.sandbox_id,
+            &request.lease_id,
+            request.resource_uid.as_deref(),
+        )
+        .map_err(|_error| ServiceError::invalid_request())?;
+        if !self.operators.manages(operator, cleanup.tenant()) {
+            return Err(ServiceError::new(ServiceErrorKind::Forbidden));
+        }
+        let audit = self
+            .operator_audit
+            .as_ref()
+            .ok_or(ServiceError::internal())?;
+        audit
+            .record(&OperatorAuditEvent::clear_exhausted(
+                operator.principal(),
+                &cleanup,
+                self.now_unix_ms()?,
+            ))
+            .map_err(|_error| ServiceError::internal())?;
+        let backend = Backend {
+            driver: self.backend.as_ref(),
+            volumes: self.volumes.as_deref(),
+            guests: self.guests.as_ref(),
+        };
+        let status = self
+            .manager
+            .clear_exhausted(
+                &cleanup,
+                &backend,
+                &Lifecycle(self.lifecycle_audit.as_ref()),
+                &CancellationToken::new(),
+            )
+            .await
+            .map_err(|error| match error.code() {
+                ManagerErrorCode::NotExhausted => ServiceError::new(ServiceErrorKind::SandboxLive),
+                ManagerErrorCode::ResourceUnconfirmed => {
+                    ServiceError::new(ServiceErrorKind::ResourceUnconfirmed)
+                }
+                ManagerErrorCode::InvalidRequest => ServiceError::invalid_request(),
+                _ => ServiceError::internal(),
+            })?;
+        self.forget_ended_endpoints();
+        Ok(ExhaustedSandboxCleared {
+            version: ProtocolVersion::current(),
+            outcome: status.into(),
+        })
     }
 
     /// Forgets the credentials of every ended lease and revokes its egress

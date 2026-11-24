@@ -198,6 +198,181 @@ impl fmt::Debug for FileControlAuditSink {
     }
 }
 
+pub const OPERATOR_AUDIT_VERSION: u16 = 1;
+
+/// The operator command an event records (#145).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperatorOperation {
+    ClearExhaustedSandbox,
+}
+
+/// One authorized operator command, recorded before it acts. It names the
+/// operator, and the resource by tenant, workspace, sandbox, lease, and the
+/// UID the operator confirmed.
+#[derive(Clone, Eq, PartialEq, Serialize)]
+pub struct OperatorAuditEvent {
+    version: u16,
+    operation: OperatorOperation,
+    principal: String,
+    tenant: String,
+    workspace: String,
+    sandbox_id: String,
+    lease_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resource_uid: Option<String>,
+    recorded_at_unix_ms: u64,
+}
+
+impl OperatorAuditEvent {
+    pub(crate) fn clear_exhausted(
+        principal: &str,
+        request: &tahiti_manager::ExhaustedCleanup,
+        recorded_at_unix_ms: u64,
+    ) -> Self {
+        Self {
+            version: OPERATOR_AUDIT_VERSION,
+            operation: OperatorOperation::ClearExhaustedSandbox,
+            principal: principal.to_owned(),
+            tenant: request.tenant().to_owned(),
+            workspace: request.workspace().to_owned(),
+            sandbox_id: request.sandbox_id().to_owned(),
+            lease_id: request.lease_id().to_owned(),
+            resource_uid: request.resource_uid().map(str::to_owned),
+            recorded_at_unix_ms,
+        }
+    }
+
+    #[must_use]
+    pub const fn operation(&self) -> OperatorOperation {
+        self.operation
+    }
+
+    #[must_use]
+    pub fn principal(&self) -> &str {
+        &self.principal
+    }
+
+    #[must_use]
+    pub fn tenant(&self) -> &str {
+        &self.tenant
+    }
+
+    #[must_use]
+    pub fn workspace(&self) -> &str {
+        &self.workspace
+    }
+
+    #[must_use]
+    pub fn sandbox_id(&self) -> &str {
+        &self.sandbox_id
+    }
+
+    #[must_use]
+    pub fn lease_id(&self) -> &str {
+        &self.lease_id
+    }
+
+    #[must_use]
+    pub fn resource_uid(&self) -> Option<&str> {
+        self.resource_uid.as_deref()
+    }
+}
+
+impl fmt::Debug for OperatorAuditEvent {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("OperatorAuditEvent { redacted: true }")
+    }
+}
+
+pub trait OperatorAuditSink: Send + Sync {
+    /// Durably records one event.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlAuditError`] when the event is not durable.
+    fn record(&self, event: &OperatorAuditEvent) -> Result<(), ControlAuditError>;
+}
+
+/// An in-memory operator sink that can be made to fail, for tests.
+#[derive(Default)]
+pub struct MemoryOperatorAuditSink {
+    events: Mutex<Vec<OperatorAuditEvent>>,
+    failing: AtomicBool,
+}
+
+impl MemoryOperatorAuditSink {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Makes every later record fail, to simulate an audit outage.
+    pub fn fail(&self) {
+        self.failing.store(true, Ordering::SeqCst);
+    }
+
+    pub fn recover(&self) {
+        self.failing.store(false, Ordering::SeqCst);
+    }
+
+    /// # Errors
+    ///
+    /// Returns [`ControlAuditError`] when the buffer is unavailable.
+    pub fn events(&self) -> Result<Vec<OperatorAuditEvent>, ControlAuditError> {
+        self.events
+            .lock()
+            .map(|events| events.clone())
+            .map_err(|_error| ControlAuditError)
+    }
+}
+
+impl OperatorAuditSink for MemoryOperatorAuditSink {
+    fn record(&self, event: &OperatorAuditEvent) -> Result<(), ControlAuditError> {
+        if self.failing.load(Ordering::SeqCst) {
+            return Err(ControlAuditError);
+        }
+        self.events
+            .lock()
+            .map_err(|_error| ControlAuditError)?
+            .push(event.clone());
+        Ok(())
+    }
+}
+
+impl fmt::Debug for MemoryOperatorAuditSink {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("MemoryOperatorAuditSink { redacted: true }")
+    }
+}
+
+/// Append-only, owner-only JSONL operator audit, synced on every event.
+pub struct FileOperatorAuditSink {
+    file: AppendFile,
+}
+
+impl FileOperatorAuditSink {
+    #[must_use]
+    pub fn new(path: impl AsRef<Path>) -> Self {
+        Self {
+            file: AppendFile::new(path),
+        }
+    }
+}
+
+impl OperatorAuditSink for FileOperatorAuditSink {
+    fn record(&self, event: &OperatorAuditEvent) -> Result<(), ControlAuditError> {
+        let encoded = serde_json::to_vec(event).map_err(|_error| ControlAuditError)?;
+        self.file.append(encoded).map_err(|()| ControlAuditError)
+    }
+}
+
+impl fmt::Debug for FileOperatorAuditSink {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("FileOperatorAuditSink { path: redacted }")
+    }
+}
+
 /// Append-only, owner-only JSONL record of every runtime decision the
 /// Kubernetes driver makes before a create (ADR-005).
 pub struct FileRuntimeAuditSink {

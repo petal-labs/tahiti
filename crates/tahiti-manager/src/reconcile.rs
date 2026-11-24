@@ -4,8 +4,8 @@ use tahiti_driver::{CancellationToken, ReconcileDriver, ReconcileTarget};
 use tahiti_protocol::{ProtocolVersion, SandboxState};
 
 use crate::{
-    AuditEvent, CleanupOutcome, CleanupReason, Clock, LeaseManager, LifecycleAuditEvent,
-    LifecycleAuditSink, ManagerError, StateStore,
+    AuditEvent, CleanupOutcome, CleanupReason, Clock, ExhaustedCleanup, LeaseManager,
+    LifecycleAuditEvent, LifecycleAuditSink, ManagerError, StateStore,
     audit::StoredAudit,
     state::{LeaseState, MAX_RECONCILE_ATTEMPTS, PauseState, workspace_record_key},
 };
@@ -33,6 +33,19 @@ impl ReconcileReport {
     pub const fn attempt(&self) -> u8 {
         self.attempt
     }
+}
+
+/// What [`LeaseManager::clear_exhausted`] did.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExhaustedCleanupStatus {
+    /// Nothing was left to do: the named lease holds no record awaiting
+    /// cleanup, because it was already cleared or never existed there.
+    AlreadyClear,
+    /// The resource was already gone, and the record is now cleared.
+    AlreadyAbsent,
+    /// The resource with the confirmed UID was deleted, and the record is
+    /// now cleared.
+    Reaped,
 }
 
 struct CleanupWork {
@@ -90,6 +103,94 @@ impl<S: StateStore, C: Clock> LeaseManager<S, C> {
         Self::emit(audit, &work, CleanupOutcome::Reaped, now)?;
         self.finish_cleanup(&work, now)?;
         Ok(report(ReconcileStatus::Reaped, work.attempt))
+    }
+
+    /// Finishes a cleanup that exhausted its retries, so the sandbox ID can
+    /// be leased again (#145). It is the operator's last step, after the
+    /// cluster API is restored.
+    ///
+    /// The request names the tenant, workspace, sandbox, and lease, and is
+    /// bound to that one record: any other lease, or the same sandbox ID
+    /// under another tenant or workspace, is never read or changed. A
+    /// resource that still runs is deleted only by the UID the operator
+    /// confirmed. The lifecycle audit records the attempt before the
+    /// cluster is called, and again with its outcome. It never runs
+    /// alongside a reconciliation pass.
+    ///
+    /// # Errors
+    ///
+    /// `NotExhausted` for a live lease or a cleanup with retries left,
+    /// `ResourceUnconfirmed` when the resource runs under another UID than
+    /// the confirmed one, `Reconciliation` for a cluster failure or a pass
+    /// already running, and `Audit` when the attempt cannot be recorded.
+    /// The record stays reserved after any error.
+    pub async fn clear_exhausted<D: ReconcileDriver, A: LifecycleAuditSink>(
+        &self,
+        request: &ExhaustedCleanup,
+        driver: &D,
+        audit: &A,
+        cancellation: &CancellationToken,
+    ) -> Result<ExhaustedCleanupStatus, ManagerError> {
+        let _guard = self.begin_reconciliation()?;
+        let now = self.clock.now_unix_ms()?;
+        let Some(work) = self.exhausted_work(request)? else {
+            return Ok(ExhaustedCleanupStatus::AlreadyClear);
+        };
+        Self::emit(audit, &work, CleanupOutcome::Started, now)?;
+        let Ok(observation) = driver.observe(&work.target, cancellation).await else {
+            Self::emit(audit, &work, CleanupOutcome::Failed, now)?;
+            return Err(ManagerError::reconciliation());
+        };
+        let Some(observation) = observation else {
+            Self::emit(audit, &work, CleanupOutcome::AlreadyAbsent, now)?;
+            self.finish_cleanup(&work, now)?;
+            return Ok(ExhaustedCleanupStatus::AlreadyAbsent);
+        };
+        if request.resource_uid() != Some(observation.resource_uid()) {
+            Self::emit(audit, &work, CleanupOutcome::Refused, now)?;
+            return Err(ManagerError::resource_unconfirmed());
+        }
+        if driver
+            .reap(&work.target, &observation, cancellation)
+            .await
+            .is_err()
+        {
+            Self::emit(audit, &work, CleanupOutcome::Failed, now)?;
+            return Err(ManagerError::reconciliation());
+        }
+        Self::emit(audit, &work, CleanupOutcome::Reaped, now)?;
+        self.finish_cleanup(&work, now)?;
+        Ok(ExhaustedCleanupStatus::Reaped)
+    }
+
+    /// The cleanup an operator may finish for `request`: `None` when the
+    /// named lease has no record awaiting cleanup.
+    fn exhausted_work(
+        &self,
+        request: &ExhaustedCleanup,
+    ) -> Result<Option<CleanupWork>, ManagerError> {
+        let state = self.lock_state()?;
+        let key = workspace_record_key(request.tenant(), request.workspace(), request.sandbox_id());
+        let Some(record) = state
+            .records
+            .get(&key)
+            .filter(|record| record.lease_id == request.lease_id())
+        else {
+            return Ok(None);
+        };
+        // An active lease, even one past its expiry that no pass has ended
+        // yet, is live. A cleanup with retries left is the reconciler's.
+        if record.lease_state == LeaseState::Active
+            || (cleanup_needed(record) && record.cleanup.attempts < MAX_RECONCILE_ATTEMPTS)
+        {
+            return Err(ManagerError::not_exhausted());
+        }
+        if !cleanup_needed(record) {
+            return Ok(None);
+        }
+        let mut work = cleanup_work(record)?;
+        work.reason = CleanupReason::OperatorRequested;
+        Ok(Some(work))
     }
 
     fn begin_reconciliation(&self) -> Result<ReconciliationGuard<'_>, ManagerError> {

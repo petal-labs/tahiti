@@ -15,6 +15,8 @@ pub enum CleanupReason {
     LeaseExpired,
     LeaseReleased,
     PauseRequested,
+    /// An operator finished a cleanup that exhausted its retries (#145).
+    OperatorRequested,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -24,6 +26,9 @@ pub enum CleanupOutcome {
     Reaped,
     AlreadyAbsent,
     Failed,
+    /// The resource still runs under a UID the operator did not confirm;
+    /// nothing was reaped.
+    Refused,
 }
 
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]

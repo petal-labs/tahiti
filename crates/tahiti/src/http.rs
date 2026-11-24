@@ -22,7 +22,7 @@ use tahiti_protocol::{
     validate_identifier,
 };
 
-use crate::{Service, ServiceError, ServiceErrorKind};
+use crate::{Service, ServiceError, ServiceErrorKind, operator::ExhaustedSandboxClear};
 
 const VERSION_HEADER: &str = "tahiti-protocol-version";
 const IDEMPOTENCY_HEADER: &str = "idempotency-key";
@@ -46,13 +46,18 @@ enum Operation {
     CreateDirectory,
     GetLease(String),
     RenewLease(String),
+    /// An operator command (#145), authorized by the operator bindings.
+    ClearExhaustedSandbox,
 }
 
 impl Operation {
     /// The lowest negotiated minor whose guarantees the operation needs.
     const fn min_minor(&self) -> u16 {
         match self {
-            Self::CreateSandbox | Self::ReleaseSandbox(_) | Self::GetLease(_) => 0,
+            Self::CreateSandbox
+            | Self::ReleaseSandbox(_)
+            | Self::GetLease(_)
+            | Self::ClearExhaustedSandbox => 0,
             Self::Exec
             | Self::ReadFile
             | Self::ListFiles
@@ -117,6 +122,13 @@ where
         return Err(ServiceError::new(ServiceErrorKind::IncompatibleVersion));
     }
     let now = service.now_unix_ms()?;
+    if matches!(operation, Operation::ClearExhaustedSandbox) {
+        let operator = service
+            .operators()
+            .authorize(peer.map(Vec::as_slice), now)?;
+        let request: ExhaustedSandboxClear = json_body(&parts.headers, body).await?;
+        return reply(&service.clear_exhausted_sandbox(&operator, &request).await?);
+    }
     let authorization = service
         .identities()
         .authorize(peer.map(Vec::as_slice), now)?;
@@ -179,6 +191,10 @@ where
             )
         }
         Operation::WriteFile => write(service, &authorization, headers, body).await,
+        // Served above, under operator authorization.
+        Operation::ClearExhaustedSandbox => {
+            Err(ServiceError::new(ServiceErrorKind::UnknownOperation))
+        }
     }
 }
 
@@ -230,6 +246,9 @@ fn route(method: &Method, path: &str, query: Option<&str>) -> Result<Operation, 
         ["files", "mkdir"] => (Method::POST, Operation::CreateDirectory),
         ["leases", id] => (Method::GET, Operation::GetLease(identifier(id)?)),
         ["leases", id, "renew"] => (Method::POST, Operation::RenewLease(identifier(id)?)),
+        ["operator", "sandboxes", "clear-exhausted"] => {
+            (Method::POST, Operation::ClearExhaustedSandbox)
+        }
         _ => return Err(ServiceError::new(ServiceErrorKind::UnknownOperation)),
     };
     if method != expected {
@@ -409,5 +428,6 @@ versioned!(
     FileReadRequest,
     FileListRequest,
     FileWriteRequest,
-    DirectoryCreateRequest
+    DirectoryCreateRequest,
+    ExhaustedSandboxClear
 );

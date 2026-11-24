@@ -16,8 +16,9 @@ use tokio::{net::TcpListener, sync::watch};
 use crate::{
     EgressGrants, GuestDelivery, SandboxBackend, Service, ServiceConfig, ServiceParts,
     WorkspaceVolumes,
-    audit::{FileControlAuditSink, probe},
+    audit::{FileControlAuditSink, FileOperatorAuditSink, probe},
     identity::IdentityPolicy,
+    operator::OperatorPolicy,
     server,
 };
 
@@ -108,6 +109,8 @@ pub async fn prepare(
     let tls = server::tls_config(config.tls()).map_err(|_error| StartupError::Tls)?;
     let identities = IdentityPolicy::new(config.take_identities())
         .map_err(|_error| StartupError::Configuration)?;
+    let operators = operators(&mut config)?;
+    let operator_audit = operators.as_ref().map(|(audit, _policy)| audit.clone());
     let audit = config.audit().clone();
     let volume_audit = config.workspace_volumes().map(|volumes| &volumes.audit);
     let egress_audit = config.egress().map(|egress| egress.audit().to_owned());
@@ -120,6 +123,7 @@ pub async fn prepare(
     .into_iter()
     .chain(volume_audit)
     .chain(egress_audit.as_ref())
+    .chain(operator_audit.as_ref())
     {
         probe(path).map_err(|()| StartupError::Audit)?;
     }
@@ -159,6 +163,7 @@ pub async fn prepare(
         volumes,
     })
     .map_err(|_error| StartupError::Internal)?;
+    let service = with_operators(service, operators)?;
     let egress = match egress {
         Some((listen, advertised, roots, policy)) => {
             let identity = service
@@ -195,6 +200,32 @@ pub async fn prepare(
         reconcile_interval: config.reconcile_interval(),
         egress,
     })
+}
+
+/// The operator policy and its audit stream, when operators are configured.
+fn operators(
+    config: &mut ServiceConfig,
+) -> Result<Option<(std::path::PathBuf, OperatorPolicy)>, StartupError> {
+    config
+        .operators_mut()
+        .map(|settings| {
+            let policy = OperatorPolicy::new(settings.take_bindings())
+                .map_err(|_error| StartupError::Configuration)?;
+            Ok((settings.audit().to_owned(), policy))
+        })
+        .transpose()
+}
+
+fn with_operators<S: tahiti_manager::StateStore + 'static>(
+    service: Service<S, SystemClock>,
+    operators: Option<(std::path::PathBuf, OperatorPolicy)>,
+) -> Result<Service<S, SystemClock>, StartupError> {
+    match operators {
+        Some((audit, policy)) => service
+            .with_operators(policy, Arc::new(FileOperatorAuditSink::new(audit)))
+            .map_err(|_error| StartupError::Configuration),
+        None => Ok(service),
+    }
 }
 
 /// The destination roots in `path`: at least one certificate, nothing else.
