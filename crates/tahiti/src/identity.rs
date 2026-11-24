@@ -69,6 +69,11 @@ impl IdentityPolicy {
         Ok(self)
     }
 
+    /// Whether a workload binding names `principal`.
+    pub(crate) fn binds(&self, principal: &str) -> bool {
+        self.bindings.contains_key(principal)
+    }
+
     /// Whether the caller's binding carries egress rules.
     #[must_use]
     pub fn allows_egress(&self, authorization: &AuthorizationContext) -> bool {
@@ -107,7 +112,7 @@ const fn invalid_identity() -> ServiceError {
 }
 
 /// The leaf's only SPIFFE URI SAN and its expiry in Unix milliseconds.
-fn principal(leaf: &CertificateDer<'_>) -> Result<(String, u64), ServiceError> {
+pub(crate) fn principal(leaf: &CertificateDer<'_>) -> Result<(String, u64), ServiceError> {
     let (rest, certificate) = x509_parser::certificate::X509Certificate::from_der(leaf.as_ref())
         .map_err(|_error| invalid_identity())?;
     if !rest.is_empty() || certificate.version() != X509Version::V3 {

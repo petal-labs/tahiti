@@ -13,6 +13,11 @@ pub enum ManagerErrorCode {
     Capacity,
     Reconciliation,
     RetriesExhausted,
+    /// An operator named a sandbox that is live or still being retried.
+    NotExhausted,
+    /// The sandbox resource still runs, and the operator did not confirm
+    /// its UID.
+    ResourceUnconfirmed,
     Audit,
     Persistence,
     Cancelled,
@@ -95,6 +100,22 @@ impl ManagerError {
             ManagerErrorCode::RetriesExhausted,
             ErrorCode::Internal,
             "sandbox cleanup retry budget is exhausted",
+        )
+    }
+
+    pub(crate) fn not_exhausted() -> Self {
+        Self::new(
+            ManagerErrorCode::NotExhausted,
+            ErrorCode::LeaseConflict,
+            "sandbox is live or its cleanup is still retrying",
+        )
+    }
+
+    pub(crate) fn resource_unconfirmed() -> Self {
+        Self::new(
+            ManagerErrorCode::ResourceUnconfirmed,
+            ErrorCode::LeaseConflict,
+            "sandbox resource does not match the confirmed UID",
         )
     }
 

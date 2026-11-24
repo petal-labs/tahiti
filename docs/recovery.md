@@ -133,7 +133,36 @@ closed rather than risk a running sandbox without a lease. To recover:
 1. Restore the cluster API.
 2. Confirm in the cluster that the sandbox resource is gone, or delete it by
    its UID.
-3. Clear the record from the manager's state, which this release supports
-   only through a reviewed state edit.
+3. Clear the record with the operator command below.
 
-An operator command for that last step is not yet provided.
+`POST /v1/operator/sandboxes/clear-exhausted`, sent with an operator
+certificate (ADR-047), clears one record:
+
+```json
+{
+  "version": {"major": 1, "minor": 7},
+  "tenant": "<tenant>",
+  "workspace": "<workspace>",
+  "sandbox_id": "<sandbox ID>",
+  "lease_id": "<lease ID from the lifecycle audit>",
+  "resource_uid": "<the Sandbox's metadata.uid, only while it still exists>"
+}
+```
+
+The command observes the cluster once more:
+
+| Cluster | Request | Result |
+| --- | --- | --- |
+| The resource is gone | Any `resource_uid`, or none | `already_absent`. The record is cleared. |
+| The resource still exists, with the UID named | `resource_uid` matches | `reaped`. That resource is deleted, then the record is cleared. |
+| The resource still exists | No `resource_uid`, or another one | `409 lease_conflict`. Nothing is deleted or cleared. |
+| Unreachable | Any | `500 internal`. The record stays reserved; retry once the cluster is back. |
+
+Clearing also withdraws the sandbox's guest credentials and releases its
+workspace volume, as any reap does. Repeating the command afterwards
+returns `already_clear` and does nothing, so it is safe to retry after a
+timeout. It refuses a sandbox whose lease is still active or whose cleanup
+still has retries left (`409 lease_conflict`), and a tenant the operator
+does not manage (`403 forbidden`). Every request is in the operator audit
+stream, and each outcome in the lifecycle stream with reason
+`operator_requested`.

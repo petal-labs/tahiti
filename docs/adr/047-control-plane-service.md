@@ -3,6 +3,8 @@
 - Status: Accepted
 - Date: 2026-11-19
 - Amended: 2026-11-21 (workspace volumes and their RBAC, ADR-057, issue #169)
+- Amended: 2026-11-24 (operator identities and the exhausted-cleanup command,
+  issue #145)
 
 ## Context
 
@@ -112,12 +114,40 @@ audits, how the data plane reaches a guest, and when it reconciles.
 - A failed pass stops and is retried at the next tick. Its RTO terms are in
   `docs/recovery.md`.
 
+### Operator commands
+
+- An operator is its own principal, bound in an optional `operators`
+  section to the tenants it manages. Its certificate is verified under the
+  same client CA. No principal is both a workload and an operator, so
+  neither can act as the other.
+- Operator routes live under `/v1/operator/`. They run the same fixed
+  checks, but authorize against the operator bindings: a workload or
+  unbound principal is `forbidden` there, and an operator is
+  `invalid_identity` on every workload route.
+- A command names its resource in full. It is refused with `forbidden`
+  for a tenant the operator does not manage, before any audit or effect.
+  Otherwise it records an operator audit event, in its own stream, naming
+  the operator and the resource, before it acts. If that event cannot be
+  recorded, it is refused with `internal` and nothing happens.
+- The first command is `POST /v1/operator/sandboxes/clear-exhausted`
+  (#145). It finishes the cleanup of one sandbox whose retries are
+  exhausted, by tenant, workspace, sandbox, and lease. A resource that still
+  runs is deleted only by the UID the operator confirmed in the cluster.
+  It takes the reconciler's own guard, so it never runs alongside a pass,
+  and it ends the way a reap does. Each outcome is in the lifecycle audit,
+  with reason `operator_requested`.
+- It is idempotent: a lease with no record awaiting cleanup, because it was
+  cleared or never existed there, is `already_clear` and changes nothing.
+  A live lease, or a cleanup with retries left, is `lease_conflict`, and so
+  is a running resource without its confirmed UID. Neither changes anything.
+
 ### Fail-closed startup
 
 - Before it listens, the service proves these, in order:
   1. the TLS material;
   2. the identity policy;
-  3. that every audit file opens for owner-only appending;
+  3. that every audit file, the operator stream included, opens for
+     owner-only appending;
   4. the driver's preflight: the `kata-qemu` `RuntimeClass` is backed by its
      handler, and the namespace's isolation policy denies all traffic, with
      the runtime decision audited;

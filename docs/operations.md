@@ -189,6 +189,28 @@ Snapshots are secret-free by design (ADR-030), and a restore re-authorizes
 instead of reusing old credentials. [`recovery.md`](recovery.md) gives the
 RPO for each kind of state.
 
+## Operator commands
+
+Operator commands finish states that Tahiti deliberately leaves fail-closed
+(ADR-047, #145). They are served only when the configuration has an
+`operators` section ([`configuration.md`](configuration.md#service)):
+
+- **Identity:** each operator has its own SPIFFE certificate under the
+  service's client CA, bound to the tenants it manages. Issue operator
+  certificates separately from workload certificates, and keep them short
+  lived.
+- **Authorization:** a command for a tenant the operator does not manage is
+  `403 forbidden`, and does nothing. A workload certificate cannot run one.
+- **Audit:** every authorized command is recorded in the operator audit
+  stream, naming the operator and the resource, before it acts. Without
+  that record it does nothing. Keep the stream with the others for review.
+- **Idempotence:** every command can be repeated. A repeat after success
+  reports that nothing was left to do.
+
+| Command | Use |
+| --- | --- |
+| `POST /v1/operator/sandboxes/clear-exhausted` | Clear a sandbox whose cleanup reported `retries_exhausted`, so its ID can be leased again. See [`recovery.md`](recovery.md#when-cleanup-is-exhausted). |
+
 ## Incident response
 
 Each action below is fail-closed. First, contain the incident without
@@ -202,4 +224,4 @@ destroying evidence. Then restore from trusted pins.
 | RuntimeClass handler changed or missing | Nothing more: the driver already refuses every create, and audits the refusal (`RT-RUNTIME-001`). | Restore the class with `install-addons.sh`. Investigate who changed cluster-scoped objects. |
 | Audit store outage | Nothing more: protected actions and cleanup already deny (`FAULT-AUDIT-001`). | Restore the store. Reconciliation resumes within its retry budget. |
 | Cross-tenant exposure suspected | Release the affected leases. Detach and quarantine the affected volumes. Keep the audit. | Re-run the red-team suite. Treat any finding as a release blocker. |
-| Cleanup exhausted (`retries_exhausted`) | The sandbox ID stays reserved. | Follow [`recovery.md`](recovery.md#when-cleanup-is-exhausted). |
+| Cleanup exhausted (`retries_exhausted`) | The sandbox ID stays reserved. | Restore the cluster API, then clear the record with the operator command in [`recovery.md`](recovery.md#when-cleanup-is-exhausted). |

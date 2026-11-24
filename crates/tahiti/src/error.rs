@@ -18,6 +18,12 @@ pub enum ServiceErrorKind {
     Forbidden,
     StaleLease,
     LeaseConflict,
+    /// An operator named a sandbox that is live, or whose cleanup still has
+    /// retries left (#145).
+    SandboxLive,
+    /// The sandbox resource still runs, under another UID than the one the
+    /// operator confirmed.
+    ResourceUnconfirmed,
     UnknownOperation,
     MethodNotAllowed,
     GuestUnavailable,
@@ -64,7 +70,10 @@ impl ServiceError {
             | ServiceErrorKind::InvalidIdentity
             | ServiceErrorKind::ExpiredIdentity => StatusCode::UNAUTHORIZED,
             ServiceErrorKind::Forbidden => StatusCode::FORBIDDEN,
-            ServiceErrorKind::StaleLease | ServiceErrorKind::LeaseConflict => StatusCode::CONFLICT,
+            ServiceErrorKind::StaleLease
+            | ServiceErrorKind::LeaseConflict
+            | ServiceErrorKind::SandboxLive
+            | ServiceErrorKind::ResourceUnconfirmed => StatusCode::CONFLICT,
             ServiceErrorKind::UnknownOperation => StatusCode::NOT_FOUND,
             ServiceErrorKind::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
             ServiceErrorKind::GuestUnavailable | ServiceErrorKind::Internal => {
@@ -87,7 +96,9 @@ impl ServiceError {
             ServiceErrorKind::ExpiredIdentity => ErrorCode::ExpiredIdentity,
             ServiceErrorKind::Forbidden => ErrorCode::Forbidden,
             ServiceErrorKind::StaleLease => ErrorCode::StaleLease,
-            ServiceErrorKind::LeaseConflict => ErrorCode::LeaseConflict,
+            ServiceErrorKind::LeaseConflict
+            | ServiceErrorKind::SandboxLive
+            | ServiceErrorKind::ResourceUnconfirmed => ErrorCode::LeaseConflict,
             ServiceErrorKind::GuestUnavailable | ServiceErrorKind::Internal => ErrorCode::Internal,
         }
     }
@@ -107,6 +118,10 @@ impl ServiceError {
             ServiceErrorKind::Forbidden => "request is not authorized",
             ServiceErrorKind::StaleLease => "lease is no longer active",
             ServiceErrorKind::LeaseConflict => "sandbox already has an active lease",
+            ServiceErrorKind::SandboxLive => "sandbox is live or its cleanup is still retrying",
+            ServiceErrorKind::ResourceUnconfirmed => {
+                "sandbox resource does not match the confirmed UID"
+            }
             ServiceErrorKind::UnknownOperation => "operation is not published",
             ServiceErrorKind::MethodNotAllowed => "method is not allowed for this operation",
             ServiceErrorKind::GuestUnavailable => "sandbox guest is unavailable",

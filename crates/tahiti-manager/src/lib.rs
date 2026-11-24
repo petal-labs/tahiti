@@ -16,15 +16,15 @@ pub use audit::{AuditEvent, LeaseAudit};
 pub use clock::{Clock, FakeClock, SystemClock};
 pub use error::{ManagerError, ManagerErrorCode};
 pub use input::{
-    IdempotentAcquireRequest, LeaseRequest, LeaseTarget, MAX_IDEMPOTENCY_KEY_BYTES,
-    MAX_LEASE_DURATION_MS,
+    ExhaustedCleanup, IdempotentAcquireRequest, LeaseRequest, LeaseTarget,
+    MAX_IDEMPOTENCY_KEY_BYTES, MAX_LEASE_DURATION_MS,
 };
 pub use manager::LeaseManager;
 pub use pause_audit::{
     MemoryPauseResumeAuditSink, PauseResumeAuditDecision, PauseResumeAuditError,
     PauseResumeAuditEvent, PauseResumeAuditSink,
 };
-pub use reconcile::{ReconcileReport, ReconcileStatus};
+pub use reconcile::{ExhaustedCleanupStatus, ReconcileReport, ReconcileStatus};
 pub use reconcile_audit::{
     AuditSinkError, CleanupOutcome, CleanupReason, FileLifecycleAuditSink, LifecycleAuditEvent,
     LifecycleAuditSink, MemoryLifecycleAuditSink,

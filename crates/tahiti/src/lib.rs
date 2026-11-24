@@ -15,6 +15,7 @@ mod error;
 mod guest;
 mod http;
 mod identity;
+mod operator;
 mod server;
 mod service;
 mod startup;
@@ -22,18 +23,24 @@ mod volumes;
 
 pub use audit::{
     CONTROL_AUDIT_VERSION, ControlAuditError, ControlAuditEvent, ControlAuditSink,
-    ControlOperation, FileControlAuditSink, FileRuntimeAuditSink, MemoryControlAuditSink,
+    ControlOperation, FileControlAuditSink, FileOperatorAuditSink, FileRuntimeAuditSink,
+    MemoryControlAuditSink, MemoryOperatorAuditSink, OPERATOR_AUDIT_VERSION, OperatorAuditEvent,
+    OperatorAuditSink, OperatorOperation,
 };
 pub use config::{
     AuditPaths, CONFIG_VERSION, ConfigError, EgressSettings, MAX_CONFIG_BYTES,
     MAX_EGRESS_RULES_PER_IDENTITY, MAX_IDENTITIES, MAX_RECONCILE_INTERVAL_MS,
-    MIN_LEASE_DURATION_MS, MIN_RECONCILE_INTERVAL_MS, ServiceConfig, TlsPaths,
+    MIN_LEASE_DURATION_MS, MIN_RECONCILE_INTERVAL_MS, OperatorSettings, ServiceConfig, TlsPaths,
     WorkspaceVolumePaths,
 };
 pub use egress::{EgressGrants, EgressRegistrationError};
 pub use error::{ServiceError, ServiceErrorKind};
 pub use guest::{DeliveryError, DeliveryFuture, GuestDelivery, NoGuestHelper};
 pub use identity::IdentityPolicy;
+pub use operator::{
+    ClearOutcome, ExhaustedSandboxClear, ExhaustedSandboxCleared, MAX_OPERATOR_TENANTS,
+    MAX_OPERATORS, OperatorBinding, OperatorContext, OperatorPolicy,
+};
 pub use server::{
     HANDSHAKE_TIMEOUT, HEADER_TIMEOUT, MAX_CONNECTIONS, REQUEST_TIMEOUT, TlsError,
     reconcile_continuously, serve, tls_config,

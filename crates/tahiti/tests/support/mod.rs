@@ -18,8 +18,9 @@ use http_body_util::{BodyExt as _, Full};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tahiti::{
     DeliveryError, DeliveryFuture, EgressGrants, EgressRegistrationError, GuestDelivery,
-    IdentityPolicy, ManagedVolumes, MemoryControlAuditSink, NoGuestHelper, PreflightFuture,
-    SandboxBackend, Service, ServiceParts, TlsPaths, WorkspaceVolumes,
+    IdentityPolicy, ManagedVolumes, MemoryControlAuditSink, MemoryOperatorAuditSink, NoGuestHelper,
+    OperatorBinding, OperatorPolicy, PreflightFuture, SandboxBackend, Service, ServiceParts,
+    TlsPaths, WorkspaceVolumes,
 };
 use tahiti_auth::{AuthorizationContext, IdentityBinding};
 use tahiti_client::{Client, ClientIdentity};
@@ -42,6 +43,8 @@ use tokio::{net::TcpListener, sync::watch};
 
 pub const WORKLOAD_A: &str = "spiffe://tahiti.test/workload/a";
 pub const WORKLOAD_B: &str = "spiffe://tahiti.test/workload/b";
+/// The operator, who may manage tenant A's resources only.
+pub const OPERATOR: &str = "spiffe://tahiti.test/operator/a";
 /// A well-formed principal that no binding names.
 pub const UNBOUND: &str = "spiffe://tahiti.test/workload/unbound";
 /// Text a test plants in requests; no response may ever echo it.
@@ -190,6 +193,7 @@ pub struct TestBackend {
     creates: AtomicUsize,
     reaps: AtomicUsize,
     fail_creates: AtomicBool,
+    fail_reaps: AtomicBool,
     pending: AtomicBool,
     fail_preflight: AtomicBool,
 }
@@ -275,6 +279,23 @@ impl TestBackend {
         self.running.lock().expect("running").len()
     }
 
+    /// Fails every later reap while set, as when the cluster API is down.
+    pub fn fail_reaps(&self, failing: bool) {
+        self.fail_reaps.store(failing, Ordering::SeqCst);
+    }
+
+    /// The UID of the lease's running sandbox resource, as an operator
+    /// reads it from the cluster.
+    pub fn uid(&self, lease_id: &str) -> Option<String> {
+        self.running.lock().expect("running").get(lease_id).cloned()
+    }
+
+    /// Deletes the lease's sandbox resource outside the service, as an
+    /// operator may in the cluster.
+    pub fn remove(&self, lease_id: &str) {
+        self.running.lock().expect("running").remove(lease_id);
+    }
+
     pub fn fail_creates(&self, failing: bool) {
         self.fail_creates.store(failing, Ordering::SeqCst);
     }
@@ -338,6 +359,9 @@ impl ReconcileDriver for TestBackend {
         _cancellation: &'a CancellationToken,
     ) -> ReconcileFuture<'a, ()> {
         Box::pin(async move {
+            if self.fail_reaps.load(Ordering::SeqCst) {
+                return Err(DriverError::internal());
+            }
             if self
                 .running
                 .lock()
@@ -571,6 +595,7 @@ pub struct TestService {
     pub control_audit: Arc<MemoryControlAuditSink>,
     pub lifecycle_audit: Arc<MemoryLifecycleAuditSink>,
     pub exec_audit: Arc<MemoryExecAuditSink>,
+    pub operator_audit: Arc<MemoryOperatorAuditSink>,
     stop: watch::Sender<bool>,
     _files: TempDir,
 }
@@ -602,6 +627,7 @@ impl TestService {
         let control_audit = Arc::new(MemoryControlAuditSink::new());
         let lifecycle_audit = Arc::new(MemoryLifecycleAuditSink::new());
         let exec_audit = Arc::new(MemoryExecAuditSink::new());
+        let operator_audit = Arc::new(MemoryOperatorAuditSink::new());
         let in_process = Arc::new(InProcessGuests::default());
         let guests: Arc<dyn GuestDelivery> = match options.guests {
             Guests::InProcess => Arc::clone(&in_process) as _,
@@ -624,7 +650,15 @@ impl TestService {
                 lease_duration_ms: options.lease_duration_ms,
                 volumes: options.volumes,
             })
-            .expect("service"),
+            .expect("service")
+            .with_operators(
+                OperatorPolicy::new(vec![
+                    OperatorBinding::new(OPERATOR, &["tenant-a"]).expect("operator"),
+                ])
+                .expect("operators"),
+                Arc::clone(&operator_audit) as _,
+            )
+            .expect("operators are not workloads"),
         );
         let grants = Arc::new(RecordingGrants::default());
         if options.egress {
@@ -662,6 +696,7 @@ impl TestService {
             control_audit,
             lifecycle_audit,
             exec_audit,
+            operator_audit,
             stop,
             _files: files,
         }
@@ -686,6 +721,18 @@ impl TestService {
     ) -> Raw {
         let leaf = self.pki.workload(&[WORKLOAD_A]);
         raw_request(self, &leaf, method, path, headers, body).await
+    }
+
+    /// Sends one hand-built request with `leaf`'s certificate.
+    pub async fn raw_with(
+        &self,
+        leaf: &Leaf,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Vec<u8>,
+    ) -> Raw {
+        raw_request(self, leaf, method, path, headers, body).await
     }
 }
 

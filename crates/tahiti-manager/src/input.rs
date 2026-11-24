@@ -138,6 +138,81 @@ impl fmt::Debug for LeaseTarget {
     }
 }
 
+/// An operator's request to finish a cleanup that exhausted its retries:
+/// one tenant's sandbox, under one lease, and the UID of the resource the
+/// operator confirmed in the cluster, if it still runs.
+#[derive(Clone, Eq, PartialEq)]
+pub struct ExhaustedCleanup {
+    tenant: String,
+    workspace: String,
+    sandbox_id: String,
+    lease_id: String,
+    resource_uid: Option<String>,
+}
+
+impl ExhaustedCleanup {
+    /// Validates the request.
+    ///
+    /// # Errors
+    ///
+    /// Returns a sanitized error for a malformed identifier or UID.
+    pub fn new(
+        tenant: &str,
+        workspace: &str,
+        sandbox_id: &str,
+        lease_id: &str,
+        resource_uid: Option<&str>,
+    ) -> Result<Self, ManagerError> {
+        for value in [tenant, workspace] {
+            tahiti_protocol::validate_identifier(value)
+                .map_err(|_error| ManagerError::invalid_request())?;
+        }
+        validate_identifiers(lease_id, sandbox_id)?;
+        if let Some(uid) = resource_uid {
+            tahiti_driver::ReconcileObservation::new(uid)
+                .map_err(|_error| ManagerError::invalid_request())?;
+        }
+        Ok(Self {
+            tenant: tenant.to_owned(),
+            workspace: workspace.to_owned(),
+            sandbox_id: sandbox_id.to_owned(),
+            lease_id: lease_id.to_owned(),
+            resource_uid: resource_uid.map(str::to_owned),
+        })
+    }
+
+    #[must_use]
+    pub fn tenant(&self) -> &str {
+        &self.tenant
+    }
+
+    #[must_use]
+    pub fn workspace(&self) -> &str {
+        &self.workspace
+    }
+
+    #[must_use]
+    pub fn sandbox_id(&self) -> &str {
+        &self.sandbox_id
+    }
+
+    #[must_use]
+    pub fn lease_id(&self) -> &str {
+        &self.lease_id
+    }
+
+    #[must_use]
+    pub fn resource_uid(&self) -> Option<&str> {
+        self.resource_uid.as_deref()
+    }
+}
+
+impl fmt::Debug for ExhaustedCleanup {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("ExhaustedCleanup { redacted: true }")
+    }
+}
+
 pub(crate) fn validate_duration(duration_ms: u64) -> Result<(), ManagerError> {
     if !(1..=MAX_LEASE_DURATION_MS).contains(&duration_ms) {
         return Err(ManagerError::invalid_request());

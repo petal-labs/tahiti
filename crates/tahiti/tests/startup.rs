@@ -6,7 +6,7 @@ mod support;
 use std::{path::Path, process::Command, sync::Arc};
 
 use serde_json::{Value, json};
-use support::{MARKER, Pki, TempDir, TestBackend, TestVolumes, WORKLOAD_A, WORKLOAD_B};
+use support::{MARKER, OPERATOR, Pki, TempDir, TestBackend, TestVolumes, WORKLOAD_A, WORKLOAD_B};
 use tahiti::{NoGuestHelper, ServiceConfig, StartupError, WorkspaceVolumes, prepare};
 
 /// `document` with a workspace volumes section whose files live in `dir`.
@@ -552,4 +552,161 @@ async fn the_egress_proxy_starts_only_with_its_address_roots_and_audit() {
             .unwrap_or_else(|| panic!("{name} must not start"));
         assert_eq!(error, expected, "{name}");
     }
+}
+
+/// `document` with an operators section whose audit lives in `dir`: the
+/// operator manages tenant A.
+fn with_operators(document: &Value, dir: &TempDir) -> Value {
+    let mut changed = document.clone();
+    changed["operators"] = json!({
+        "audit": dir.join("operator.jsonl"),
+        "identities": [{"principal": OPERATOR, "tenants": ["tenant-a"]}],
+    });
+    changed
+}
+
+#[test]
+fn an_operators_section_is_closed_bounded_and_separate_from_workloads() {
+    let dir = TempDir::new("operator-config");
+    let pki = Pki::new();
+    let valid = document(&dir, &pki);
+    parse(&with_operators(&valid, &dir)).expect("a complete section");
+    let configured = with_operators(&valid, &dir);
+    let too_many: Vec<Value> = (0..=tahiti::MAX_OPERATORS)
+        .map(|index| json!({"principal": format!("spiffe://tahiti.test/operator/{index}"), "tenants": ["tenant-a"]}))
+        .collect();
+    let invalid = [
+        (
+            "no operators",
+            set(&configured, "/operators/identities", json!([])),
+        ),
+        (
+            "too many operators",
+            set(&configured, "/operators/identities", json!(too_many)),
+        ),
+        (
+            "an operator that is also a workload",
+            set(
+                &configured,
+                "/operators/identities/0/principal",
+                json!(WORKLOAD_A),
+            ),
+        ),
+        (
+            "a duplicate operator",
+            set(
+                &configured,
+                "/operators/identities",
+                json!([
+                    {"principal": OPERATOR, "tenants": ["tenant-a"]},
+                    {"principal": OPERATOR, "tenants": ["tenant-b"]},
+                ]),
+            ),
+        ),
+        (
+            "no tenants",
+            set(&configured, "/operators/identities/0/tenants", json!([])),
+        ),
+        (
+            "a duplicate tenant",
+            set(
+                &configured,
+                "/operators/identities/0/tenants",
+                json!(["tenant-a", "tenant-a"]),
+            ),
+        ),
+        (
+            "a malformed tenant",
+            set(
+                &configured,
+                "/operators/identities/0/tenants",
+                json!(["Tenant:A"]),
+            ),
+        ),
+        (
+            "a principal that is not a SPIFFE ID",
+            set(
+                &configured,
+                "/operators/identities/0/principal",
+                json!("https://operator"),
+            ),
+        ),
+        (
+            "a relative audit",
+            set(&configured, "/operators/audit", json!("operator.jsonl")),
+        ),
+        (
+            "operator audit shared with control",
+            set(
+                &configured,
+                "/operators/audit",
+                valid["audit"]["control"].clone(),
+            ),
+        ),
+        ("unknown operator field", {
+            let mut unknown = configured.clone();
+            unknown["operators"]["identities"][0]["admin"] = json!(true);
+            unknown
+        }),
+        (
+            "no operator audit",
+            remove(&configured, "/operators", "audit"),
+        ),
+    ];
+    for (name, document) in invalid {
+        assert!(parse(&document).is_err(), "{name} must be refused");
+    }
+}
+
+#[tokio::test]
+async fn operators_are_served_only_once_their_audit_is_proven() {
+    let dir = TempDir::new("operator-startup");
+    let pki = Pki::new();
+    let configured = with_operators(&document(&dir, &pki), &dir);
+    let start_with = |document: Value| async move {
+        prepare(
+            parse(&document).expect("config"),
+            Arc::new(TestBackend::default()),
+            Arc::new(NoGuestHelper),
+            None,
+        )
+        .await
+    };
+    let unwritable = dir.join("no-such-directory").join("operator.jsonl");
+    let error = start_with(set(&configured, "/operators/audit", json!(unwritable)))
+        .await
+        .expect_err("an unwritable operator audit must not start");
+    assert_eq!(error, StartupError::Audit);
+
+    let prepared = start_with(configured)
+        .await
+        .expect("a service with operators");
+    let now = prepared.service.now_unix_ms().expect("now");
+    let operator = pki.workload(&[OPERATOR]);
+    let authorized = prepared
+        .service
+        .operators()
+        .authorize(Some(&operator.chain), now)
+        .expect("the configured operator");
+    assert!(
+        prepared
+            .service
+            .operators()
+            .manages(&authorized, "tenant-a")
+    );
+    assert!(
+        !prepared
+            .service
+            .operators()
+            .manages(&authorized, "tenant-b")
+    );
+    // A workload is never an operator.
+    let workload = pki.workload(&[WORKLOAD_A]);
+    assert!(
+        prepared
+            .service
+            .operators()
+            .authorize(Some(&workload.chain), now)
+            .is_err()
+    );
 }
