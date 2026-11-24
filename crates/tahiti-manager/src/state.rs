@@ -10,8 +10,11 @@ use crate::{
     input::{validate_duration, validate_idempotency_key, validate_identifiers},
 };
 
-/// Version 2 keys sandbox records by owning tenant, workspace, and sandbox ID.
-pub(crate) const STATE_VERSION: u16 = 2;
+/// Version 3 adds the commit generation the rollback anchor binds (#146).
+pub(crate) const STATE_VERSION: u16 = 3;
+/// Version 2 keys sandbox records by owning tenant, workspace, and sandbox
+/// ID, without a generation. It is migrated on open at generation 0.
+const UNNUMBERED_STATE_VERSION: u16 = 2;
 /// Version 1 keyed sandbox records by sandbox ID alone, shared by every
 /// tenant. It is migrated on open, never read as version 2.
 const UNSCOPED_STATE_VERSION: u16 = 1;
@@ -24,6 +27,10 @@ pub const MAX_RECONCILE_ATTEMPTS: u8 = 3;
 #[serde(deny_unknown_fields)]
 pub(crate) struct PersistedState {
     pub version: u16,
+    /// Counts commits: every saved snapshot has a higher generation than
+    /// the one before it (#146).
+    #[serde(default)]
+    pub generation: u64,
     pub records: BTreeMap<String, Record>,
     #[serde(default)]
     pub idempotency: BTreeMap<String, IdempotencyRecord>,
@@ -33,6 +40,7 @@ impl Default for PersistedState {
     fn default() -> Self {
         Self {
             version: STATE_VERSION,
+            generation: 0,
             records: BTreeMap::new(),
             idempotency: BTreeMap::new(),
         }
@@ -40,8 +48,9 @@ impl Default for PersistedState {
 }
 
 impl PersistedState {
-    /// Decodes a snapshot. A version-1 snapshot is re-keyed by owning
-    /// workspace; `true` says it was, so the caller commits the new version.
+    /// Decodes a snapshot. A version-2 snapshot gains generation 0, and a
+    /// version-1 snapshot is also re-keyed by owning workspace; `true` says
+    /// it was migrated, so the caller commits the new version.
     ///
     /// # Errors
     ///
@@ -54,7 +63,15 @@ impl PersistedState {
                 state.validate()?;
                 Ok((state, false))
             }
-            UNSCOPED_STATE_VERSION => Ok((state.scope_records()?, true)),
+            UNNUMBERED_STATE_VERSION if state.generation == 0 => {
+                let numbered = Self {
+                    version: STATE_VERSION,
+                    ..state
+                };
+                numbered.validate()?;
+                Ok((numbered, true))
+            }
+            UNSCOPED_STATE_VERSION if state.generation == 0 => Ok((state.scope_records()?, true)),
             _ => Err(ManagerError::persistence()),
         }
     }
@@ -75,6 +92,7 @@ impl PersistedState {
         }
         let scoped = Self {
             version: STATE_VERSION,
+            generation: 0,
             records,
             idempotency: self.idempotency,
         };

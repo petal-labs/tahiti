@@ -20,6 +20,11 @@ pub enum ManagerErrorCode {
     ResourceUnconfirmed,
     Audit,
     Persistence,
+    /// Another manager holds the state file (#146).
+    StateHeld,
+    /// The state is older than its rollback anchor, or another manager
+    /// committed after it: a restored snapshot or a second writer (#146).
+    StateRolledBack,
     Cancelled,
     Internal,
 }
@@ -133,6 +138,24 @@ impl ManagerError {
             ManagerErrorCode::Persistence,
             ErrorCode::Internal,
             "manager state is unavailable",
+        )
+    }
+
+    #[must_use]
+    pub fn state_held() -> Self {
+        Self::new(
+            ManagerErrorCode::StateHeld,
+            ErrorCode::Internal,
+            "manager state is held by another manager",
+        )
+    }
+
+    #[must_use]
+    pub fn state_rolled_back() -> Self {
+        Self::new(
+            ManagerErrorCode::StateRolledBack,
+            ErrorCode::Internal,
+            "manager state is older than its rollback anchor",
         )
     }
 

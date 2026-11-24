@@ -32,8 +32,8 @@ fn open(
     state: &Path,
     clock: &FakeClock,
 ) -> Result<LeaseManager<FileStateStore, FakeClock>, Denial> {
-    LeaseManager::open(FileStateStore::new(state), clock.clone())
-        .map_err(|error| code(error.code()))
+    let store = FileStateStore::open(state).map_err(|error| code(error.code()))?;
+    LeaseManager::open(store, clock.clone()).map_err(|error| code(error.code()))
 }
 
 fn run(trial: &mut Trial, bystander: &TenantFixture, faulted: &TenantFixture) -> Option<EndState> {

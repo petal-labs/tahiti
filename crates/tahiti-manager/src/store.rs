@@ -56,17 +56,47 @@ impl StateStore for MemoryStateStore {
     }
 }
 
+/// The manager's state in one file, held exclusively (#146).
+///
+/// Opening takes an exclusive advisory lock on a sibling `.lock` file and
+/// keeps it while any clone of the store lives. A second manager, in this
+/// process or another on the same host, cannot open the same state. The
+/// lock is the kernel's, so it ends with the process, even on a crash. It
+/// is reliable on local file systems only, which is where the state lives.
 #[derive(Clone)]
 pub struct FileStateStore {
     path: PathBuf,
+    _lock: Arc<File>,
 }
 
 impl FileStateStore {
-    #[must_use]
-    pub fn new(path: impl AsRef<Path>) -> Self {
-        Self {
-            path: path.as_ref().to_owned(),
+    /// Opens the state at `path` and locks it for this store's lifetime.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StateHeld` while another store holds the lock, and a
+    /// persistence error when the lock file cannot be opened.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, ManagerError> {
+        let path = path.as_ref().to_owned();
+        let mut options = OpenOptions::new();
+        options.create(true).truncate(false).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
         }
+        let lock = options
+            .open(path.with_extension("lock"))
+            .map_err(|_error| ManagerError::persistence())?;
+        match rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => {}
+            Err(rustix::io::Errno::WOULDBLOCK) => return Err(ManagerError::state_held()),
+            Err(_error) => return Err(ManagerError::persistence()),
+        }
+        Ok(Self {
+            path,
+            _lock: Arc::new(lock),
+        })
     }
 
     fn temporary_path(&self) -> PathBuf {

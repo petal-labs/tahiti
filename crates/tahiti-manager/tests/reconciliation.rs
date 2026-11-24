@@ -30,8 +30,11 @@ fn manager_restart_deterministically_reaps_an_expired_sandbox() {
     let clock = FakeClock::new(1_000);
     let owner = authorization("tenant-a", "workspace-a", "run-a");
     {
-        let manager = LeaseManager::open(FileStateStore::new(&state_path), clock.clone())
-            .expect("open manager");
+        let manager = LeaseManager::open(
+            FileStateStore::open(&state_path).expect("state lock"),
+            clock.clone(),
+        )
+        .expect("open manager");
         manager
             .acquire(
                 &owner,
@@ -43,8 +46,11 @@ fn manager_restart_deterministically_reaps_an_expired_sandbox() {
     clock.set(1_100);
     let driver = FakeReconcileDriver::present("uid-1");
     let audit = MemoryLifecycleAuditSink::new();
-    let restarted = LeaseManager::open(FileStateStore::new(&state_path), clock.clone())
-        .expect("restart manager");
+    let restarted = LeaseManager::open(
+        FileStateStore::open(&state_path).expect("state lock"),
+        clock.clone(),
+    )
+    .expect("restart manager");
     let report = block_on(restarted.reconcile_once(&driver, &audit, &CancellationToken::new()))
         .expect("reconcile expired lease");
     assert_eq!(report.status(), ReconcileStatus::Reaped);
@@ -70,8 +76,13 @@ fn manager_restart_deterministically_reaps_an_expired_sandbox() {
         assert_eq!(event.lease_id(), "lease-1");
     }
 
-    let after_restart =
-        LeaseManager::open(FileStateStore::new(&state_path), clock).expect("restart after cleanup");
+    // The restarted manager stops before the next one takes the state.
+    drop(restarted);
+    let after_restart = LeaseManager::open(
+        FileStateStore::open(&state_path).expect("state lock"),
+        clock,
+    )
+    .expect("restart after cleanup");
     let idle = block_on(after_restart.reconcile_once(&driver, &audit, &CancellationToken::new()))
         .expect("completed cleanup is idempotent");
     assert_eq!(idle.status(), ReconcileStatus::NoWork);
@@ -84,8 +95,11 @@ fn failed_cleanup_remains_visible_and_resumes_after_restart() {
     let state_path = directory.path().join("state.json");
     let clock = FakeClock::new(2_000);
     let owner = authorization("tenant-a", "workspace-a", "run-a");
-    let manager =
-        LeaseManager::open(FileStateStore::new(&state_path), clock.clone()).expect("open manager");
+    let manager = LeaseManager::open(
+        FileStateStore::open(&state_path).expect("state lock"),
+        clock.clone(),
+    )
+    .expect("open manager");
     manager
         .acquire(
             &owner,
@@ -97,8 +111,11 @@ fn failed_cleanup_remains_visible_and_resumes_after_restart() {
 
     let driver = FakeReconcileDriver::failing("uid-1", 1);
     let audit = MemoryLifecycleAuditSink::new();
-    let first =
-        LeaseManager::open(FileStateStore::new(&state_path), clock.clone()).expect("first restart");
+    let first = LeaseManager::open(
+        FileStateStore::open(&state_path).expect("state lock"),
+        clock.clone(),
+    )
+    .expect("first restart");
     let error = block_on(first.reconcile_once(&driver, &audit, &CancellationToken::new()))
         .expect_err("driver failure must be returned");
     assert_eq!(error.code(), ManagerErrorCode::Reconciliation);
@@ -113,8 +130,11 @@ fn failed_cleanup_remains_visible_and_resumes_after_restart() {
     );
     drop(first);
 
-    let resumed =
-        LeaseManager::open(FileStateStore::new(&state_path), clock).expect("second restart");
+    let resumed = LeaseManager::open(
+        FileStateStore::open(&state_path).expect("state lock"),
+        clock,
+    )
+    .expect("second restart");
     let report = block_on(resumed.reconcile_once(&driver, &audit, &CancellationToken::new()))
         .expect("retry succeeds");
     assert_eq!(report.status(), ReconcileStatus::Reaped);

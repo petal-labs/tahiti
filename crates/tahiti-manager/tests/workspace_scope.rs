@@ -340,7 +340,7 @@ fn a_version_1_state_file_is_migrated_to_workspace_scoped_keys() {
     let persisted: serde_json::Value =
         serde_json::from_slice(&store.load().expect("load").expect("state")).expect("json");
     assert_eq!(
-        persisted["version"], 2,
+        persisted["version"], 3,
         "the migration is committed at once"
     );
     let keys: Vec<&String> = persisted["records"]
@@ -377,7 +377,7 @@ fn a_state_file_that_could_be_misread_is_refused() {
         r#"{"tenant-b:workspace-b:sandbox-1":"#,
         1,
     );
-    let unknown_version = VERSION_1_STATE.replacen(r#""version":1"#, r#""version":3"#, 1);
+    let unknown_version = VERSION_1_STATE.replacen(r#""version":1"#, r#""version":4"#, 1);
     for state in [
         unscoped_v2,
         mismatched_v1,

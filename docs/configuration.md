@@ -37,7 +37,8 @@ document.
 | `identities` | 1 to `MAX_IDENTITIES` (10,000) bindings of `principal` (a SPIFFE ID, the workload certificate's only URI SAN) to `tenant`, `workspace`, and `run` identifiers. Principals are unique. Each binding may list `egress` rules, `{"host", "ports"}`: an exact name or `*.suffix` and 1 to 16 ports, at most `MAX_EGRESS_RULES_PER_IDENTITY` (32) per binding and 256 in all, applying only to that binding's tenant, workspace, and run. Only a binding with rules gets egress, and only for a sandbox that asks for `network.egress` (ADR-059). |
 | `leases.duration_ms` | `MIN_LEASE_DURATION_MS` (1 second) to 24 hours. Every grant and renewal lasts exactly this long. Suggested: 900,000 (15 minutes). |
 | `reconcile.interval_ms` | `MIN_RECONCILE_INTERVAL_MS` (100 ms) to `MAX_RECONCILE_INTERVAL_MS` (60 s). Suggested: 5,000. |
-| `state.path` | The `FileStateStore` file |
+| `state.path` | The `FileStateStore` file. The service holds an exclusive lock on a sibling `.lock` file while it runs (ADR-062). |
+| `state.anchor` | Required in production (ADR-062, #146). The lease state's rollback anchor: `account_url`, an `https://` Azure Storage origin; `container`, a container name; `blob`, a blob name of lowercase letters, digits, `-`, `_`, `.`, and `/`; and `roots`, an absolute path to a PEM bundle trusted for Azure Storage and Entra. The service reaches it with its workload identity, which needs `Storage Blob Data Contributor` on the container. The container must be outside anything restored with the state's volume. |
 | `audit.control`, `audit.lifecycle`, `audit.exec`, `audit.runtime` | Four distinct append-only, owner-only JSONL files |
 | `kubernetes.namespace` | The sandbox namespace, a DNS label. The runtime is always the production Kata profile; no field selects another. |
 | `workspace_volumes` | Required in production (ADR-057). Five absolute paths: `disk_catalog` (the `DiskCatalog`, whose `namespace` must equal `kubernetes.namespace`), `key_catalog` (the `KeyCatalog`), `record_key` (the `RecordKey` file), `roots` (a PEM bundle trusted for Key Vault and Entra), and `audit` (a fifth append-only JSONL stream for volume decisions). Keys resolve through AKS workload identity. Without the section, sandboxes get an ephemeral workspace, which production refuses. |
@@ -48,7 +49,8 @@ Every path is absolute, with no `.` or `..` component, and no two paths name
 the same file. At startup the service proves its TLS material, its identity
 policy, every audit file, the Kata `RuntimeClass` and namespace isolation,
 and its lease state, in that order. It refuses to start on the first
-failure.
+failure: lease state that another manager holds, or that is older than its
+rollback anchor, is a failure too ([`recovery.md`](recovery.md#recovering-from-a-refused-lease-state)).
 
 With workspace volumes, each sandbox mounts its workspace's claim at
 `/workspace`, attached to its lease before it is created and released only

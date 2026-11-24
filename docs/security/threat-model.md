@@ -74,7 +74,7 @@ probes above.
 | Kernel or hypervisor escape from a Kata guest | VM isolation reduces this risk but cannot eliminate it. The node runs only sandboxes, and holds no credentials. | Accepted architecture (ADR-005); revisit at #57 |
 | Tenancy is not checked at admission | The admission policy pins each object's shape, but cannot look up other objects. A compromised service account could create a hardened sandbox naming another lease's bundle Secret or another workspace's claim. Only the service's own authorization binds those names to a tenant. | ADR-060; accept or reduce at [#57](https://github.com/petal-labs/tahiti/issues/57) |
 | Sandbox IDs are shared across tenants | A claim on an ID another tenant holds is refused, which reveals that ID and lets one tenant block it. Leases, data, and sandboxes stay isolated. | B8, [#150](https://github.com/petal-labs/tahiti/issues/150) |
-| Single manager, no rollback protection | A restored older state snapshot is accepted. | R1, [#146](https://github.com/petal-labs/tahiti/issues/146) |
+| Single manager, no failover | A second manager and a restored older snapshot are refused (ADR-062), but nothing takes over when the state's node is lost. Anyone who can delete the anchor blob can disable rollback detection once. | R1, [#146](https://github.com/petal-labs/tahiti/issues/146); accept at [#57](https://github.com/petal-labs/tahiti/issues/57) |
 | Cluster administrators are trusted | Anyone who can edit RuntimeClasses, node labels, or NetworkPolicies can weaken controls. The driver and checks detect this, but cannot prevent it. | Operational control: `docs/operations.md` incident response |
 
 A passing suite shows only that these attacks, against these fixtures, were

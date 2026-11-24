@@ -64,6 +64,36 @@ the restart. Lease state survives on its volume, and after the restart each
 ready sandbox's guest credentials return with its next renewal
 ([`recovery.md`](recovery.md)).
 
+### One manager
+
+Lease state has exactly one manager, with no standby
+([ADR-062](adr/062-fenced-single-manager-state.md)). The service enforces
+this, and refuses to start rather than share or roll back its state:
+
+| Startup error | Meaning | Do |
+| --- | --- | --- |
+| `lease state is held by another manager` | Another process holds the state file's lock. | Find and stop it. Never run a second replica, or the binary by hand against the state path. |
+| `lease state is older than its rollback anchor` | The state file is older than the last commit, or missing: a restore, or another node's copy. | Follow [Recovering from a refused lease state](recovery.md#recovering-from-a-refused-lease-state). |
+| `the lease state's rollback anchor is unavailable` | Production has no `state.anchor`, or its identity, roots, or container are unusable. | Fix the configuration or the role assignment. |
+
+Operating constraints:
+
+- **One replica.** Keep `replicas: 1` and `strategy: Recreate`. Never scale
+  the deployment up.
+- **Local storage.** Keep the state on a local file system. The lock is
+  `flock`, which network file systems may not enforce.
+- **The anchor stays outside the state's volume.** Never restore the anchor
+  blob along with the state, and never point two deployments at one anchor.
+  Grant `Storage Blob Data Contributor` on the anchor's container to the
+  service's workload identity only. Anyone who can delete the blob can
+  disable rollback detection once.
+- **Azure Storage is on every change.** While it is unavailable, every lease
+  change is refused with `internal`, and reads still answer. Nothing in
+  memory changes, so the retry after recovery commits normally.
+- **No failover.** Losing the state's node stops the service until the
+  node, or its volume, returns. A backup is older than the anchor, so
+  restoring one is an incident step ([`recovery.md`](recovery.md)).
+
 ### Releasing Tahiti's images
 
 The service and guest images are released with `scripts/release-images.sh`
@@ -121,6 +151,28 @@ with its digest in `revoked_digests`. To revoke the key, list
 `tahiti-provenance generate-key`, commit its public half to
 `security/release/release-signing-key.json`, and re-release.
 
+### Manager state version 3
+
+Manager state version 3 adds a commit `generation`, which the rollback
+anchor binds (#146). The first start of a version-3 service on a version-2
+file migrates it in place: the records are unchanged, the generation starts
+at 0, and the file is saved as version 3 before the service serves. A
+version-1 file takes both migrations at once.
+
+Enable the anchor with the upgrade:
+
+1. Create a container for the anchor, in a storage account that is not the
+   state volume's backup target, or reuse the broker's state container
+   with its own blob name (ADR-048).
+2. Assign `Storage Blob Data Contributor` on that container to the
+   service's workload identity.
+3. Add `state.anchor` to the configuration
+   ([`configuration.md`](configuration.md#service)).
+
+On its first start with the anchor, the service adopts the current state
+file and writes the anchor. Back up the state file first, as for any
+change window.
+
 ### Manager state version 2
 
 Manager state version 2 keys each sandbox record by its owning tenant,
@@ -171,13 +223,15 @@ it cannot read, so it fails closed instead of misreading it. Downgrading
 across a state schema change therefore needs a reviewed migration. No
 migration from version 2 back to version 1 exists: once workspaces hold the
 same sandbox ID, version 1 cannot represent them. A version-1 service
-refuses a version-2 file and does not start.
+refuses a version-2 file and does not start. Likewise, a version-2 service refuses a
+version-3 file. Downgrading below version 3 also gives up rollback
+detection.
 
 ## Backup and restore
 
 | State | Where | Back up | Restore |
 | --- | --- | --- | --- |
-| Lease and lifecycle state | `FileStateStore` file, at most 1 MiB, owner-only | A snapshot after each change window, plus continuous copies of the lifecycle audit | Restore the newest snapshot only, then run reconciliation before serving. Leases that expired are reaped, and a released ID stays reserved until it is reaped. |
+| Lease and lifecycle state | `FileStateStore` file, at most 1 MiB, owner-only, anchored by one Azure blob (ADR-062) | A snapshot after each change window, plus continuous copies of the lifecycle audit. Never back up or restore the anchor with it. | Only the state as last committed opens. A snapshot is older than the anchor, and opens only after the reviewed steps in [`recovery.md`](recovery.md#recovering-from-a-refused-lease-state). Then reconciliation runs before serving: leases that expired are reaped, and a released ID stays reserved until it is reaped. |
 | Lifecycle, broker, memory, and other audit | External append-only sinks | The audit store's own retention | Never edit it. A gap in audit is an incident. |
 | Approval grants | Durable `ApprovalStateStore` | With the deployment's database | Never restore an older copy. If it is lost, revoke every outstanding grant and have approvers re-issue. |
 | Revocations | Durable `RevocationStateStore` | With the deployment's database | Never restore an older copy. If it is lost, revoke every connector, then re-enable each one deliberately. |

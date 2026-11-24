@@ -7,6 +7,7 @@ use tahiti_broker::{
     ApprovalStateStore, ApprovalStoreError, MAX_APPROVAL_STATE_BYTES, MAX_REVOCATION_STATE_BYTES,
     RevocationStateStore, RevocationStoreError,
 };
+use tahiti_manager::{MAX_ANCHOR_BYTES, ManagerError, StateAnchor};
 
 /// One snapshot blob, replaced whole by compare-and-swap on its entity tag.
 ///
@@ -139,5 +140,32 @@ impl RevocationStateStore for BlobRevocationStateStore {
         self.0
             .compare_and_swap(expected, state)
             .map_err(|_error| RevocationStoreError::unavailable())
+    }
+}
+
+/// The lease manager's rollback anchor (#146) in one Azure blob, outside
+/// the volume that holds the state it anchors. Restoring that volume never
+/// restores the anchor, so a restored older state is refused.
+#[derive(Debug)]
+pub struct BlobStateAnchor(BlobSnapshot);
+
+impl BlobStateAnchor {
+    /// # Errors
+    ///
+    /// Returns a configuration error when the anchor's runtime cannot start.
+    pub fn new(container: BlobContainer, name: BlobName) -> Result<Self, AzureError> {
+        BlobSnapshot::new(container, name, MAX_ANCHOR_BYTES).map(Self)
+    }
+}
+
+impl StateAnchor for BlobStateAnchor {
+    fn load(&self) -> Result<Option<Vec<u8>>, ManagerError> {
+        self.0.load().map_err(|_error| ManagerError::persistence())
+    }
+
+    fn compare_and_swap(&self, expected: Option<&[u8]>, next: &[u8]) -> Result<bool, ManagerError> {
+        self.0
+            .compare_and_swap(expected, next)
+            .map_err(|_error| ManagerError::persistence())
     }
 }
