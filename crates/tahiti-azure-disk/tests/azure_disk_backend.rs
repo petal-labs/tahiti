@@ -1052,3 +1052,168 @@ fn no_record_key_or_key_reference_appears_in_debug_output_or_errors() {
         "workspace volume backend operation failed"
     );
 }
+
+fn uid_of(fixture: &Fixture, target: &WorkspaceVolumeTarget) -> String {
+    fixture
+        .backend
+        .resource(target.volume_id())
+        .expect("resource")
+        .resource_uid()
+        .to_owned()
+}
+
+#[test]
+fn a_retired_claim_is_signed_never_attaches_and_recovers_while_intact() {
+    let fixture = Fixture::new();
+    let target = fixture.claim("workspace-a");
+    let cancellation = CancellationToken::new();
+    let first = fixture
+        .volumes
+        .attach(&owner("workspace-a"), &target, "compute-a", &cancellation)
+        .expect("attach");
+    fixture.cluster.write(&first, "notes", PAYLOAD);
+    let before = fixture.cluster.checksum(&first);
+    fixture
+        .volumes
+        .detach(&owner("workspace-a"), &first, &cancellation)
+        .expect("detach");
+    let uid = uid_of(&fixture, &target);
+    let claim = fixture.cluster.claim(target.volume_id()).expect("claim");
+    assert_eq!(claim["metadata"]["uid"].as_str(), Some(uid.as_str()));
+
+    let retired = fixture
+        .volumes
+        .retire("tenant-a", "workspace-a", &uid, &cancellation)
+        .expect("retire");
+    assert!(!retired.already_retired());
+    let claim = fixture.cluster.claim(target.volume_id()).expect("claim");
+    assert_eq!(
+        claim["metadata"]["annotations"]["tahiti.dev/abandoned"].as_str(),
+        Some("true")
+    );
+    let resource = fixture
+        .backend
+        .resource(target.volume_id())
+        .expect("resource");
+    assert!(resource.retired() && !resource.terminating());
+    // The marker is signed: the record still verifies, and attach refuses.
+    assert!(resource.record().encrypted_at_rest());
+    let refused = fixture
+        .volumes
+        .attach(&owner("workspace-a"), &target, "compute-b", &cancellation)
+        .expect_err("retired");
+    assert_eq!(refused.code(), VolumeErrorCode::Integrity);
+
+    assert!(
+        fixture
+            .volumes
+            .recover("tenant-a", "workspace-a", &uid, &cancellation)
+            .expect("recover")
+    );
+    let attachment = fixture
+        .volumes
+        .attach(&owner("workspace-a"), &target, "compute-b", &cancellation)
+        .expect("recovered volume attaches");
+    // Its data survived the retirement.
+    assert_eq!(fixture.cluster.checksum(&attachment), before);
+    let error = fixture
+        .volumes
+        .retire("tenant-a", "workspace-a", &uid, &cancellation)
+        .expect_err("attached");
+    assert_eq!(error.code(), VolumeErrorCode::Attached);
+}
+
+#[test]
+fn a_lost_or_deleting_claim_is_retired_but_never_recovered() {
+    for (name, tamper) in [
+        ("disk gone", Tamper::DeleteVolume),
+        ("claim being deleted", Tamper::Deleting),
+    ] {
+        let fixture = Fixture::new();
+        let target = fixture.claim("workspace-a");
+        write_and_detach(&fixture, &target);
+        let uid = uid_of(&fixture, &target);
+        fixture.cluster.tamper(target.volume_id(), tamper);
+        let cancellation = CancellationToken::new();
+
+        assert!(
+            fixture
+                .backend
+                .resource(target.volume_id())
+                .expect("resource")
+                .terminating(),
+            "{name}"
+        );
+        fixture
+            .volumes
+            .retire("tenant-a", "workspace-a", &uid, &cancellation)
+            .unwrap_or_else(|error| panic!("{name}: {:?}", error.code()));
+        let error = fixture
+            .volumes
+            .recover("tenant-a", "workspace-a", &uid, &cancellation)
+            .expect_err("unrecoverable");
+        assert_eq!(error.code(), VolumeErrorCode::Unrecoverable, "{name}");
+        // The backend refuses it too, whoever asks.
+        let refused = fixture
+            .backend
+            .set_retired(target.volume_id(), &uid, false)
+            .expect_err("never returns to service");
+        assert_eq!(refused.code(), VolumeBackendErrorCode::Conflict, "{name}");
+        assert!(
+            fixture
+                .backend
+                .resource(target.volume_id())
+                .expect("resource")
+                .retired(),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn lifecycle_commands_bind_to_the_claim_uid_and_a_verified_record() {
+    let fixture = Fixture::new();
+    let target = fixture.claim("workspace-a");
+    write_and_detach(&fixture, &target);
+    let cancellation = CancellationToken::new();
+
+    let error = fixture
+        .volumes
+        .retire(
+            "tenant-a",
+            "workspace-a",
+            "uid-another-claim",
+            &cancellation,
+        )
+        .expect_err("another claim");
+    assert_eq!(error.code(), VolumeErrorCode::Unconfirmed);
+    // The backend re-checks the UID on the write itself.
+    let refused = fixture
+        .backend
+        .set_retired(target.volume_id(), "uid-another-claim", true)
+        .expect_err("another claim");
+    assert_eq!(refused.code(), VolumeBackendErrorCode::Conflict);
+
+    // A marker set by hand fails the record's MAC, so it is never trusted
+    // or re-signed.
+    let uid = uid_of(&fixture, &target);
+    fixture.cluster.tamper(
+        target.volume_id(),
+        Tamper::Annotation("tahiti.dev/abandoned", "true".to_owned()),
+    );
+    for result in [
+        fixture
+            .volumes
+            .recover("tenant-a", "workspace-a", &uid, &cancellation)
+            .map(|_changed| ()),
+        fixture
+            .volumes
+            .retire("tenant-a", "workspace-a", &uid, &cancellation)
+            .map(|_retired| ()),
+    ] {
+        assert_eq!(
+            result.expect_err("unverified").code(),
+            VolumeErrorCode::Integrity
+        );
+    }
+}

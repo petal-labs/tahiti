@@ -155,6 +155,12 @@ pub(crate) fn validate_compute_id(value: &str) -> Result<(), WorkspaceVolumeErro
     Ok(())
 }
 
+/// A resource UID: the same bounded, opaque form as a compute ID, which a
+/// Kubernetes UID meets.
+pub(crate) fn validate_resource_uid(value: &str) -> Result<(), WorkspaceVolumeError> {
+    validate_compute_id(value)
+}
+
 fn digest(domain: &str, fields: &[&str]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(domain.as_bytes());

@@ -16,7 +16,9 @@ use rustls_pki_types::CertificateDer;
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 use tahiti_browser::{BrowserProfileKeyProvider, BrowserProfileKeyReference, ProfileKeyError};
-use tahiti_workspace::{KeyProviderError, KeyReference, WorkspaceKeyProvider};
+use tahiti_workspace::{
+    KeyDestructionState, KeyProviderError, KeyReference, WorkspaceKeyBinding, WorkspaceKeyProvider,
+};
 
 use crate::{
     AzureError, AzureErrorKind, TokenSource, blocking::BlockingRuntime, endpoint::Origin, https,
@@ -501,12 +503,55 @@ impl KeyVaultKeyProvider {
     }
 }
 
+impl KeyVaultKeyProvider {
+    fn volume_key(&self, tenant: &str, workspace: &str) -> Result<&KeyVersion, KeyProviderError> {
+        self.catalog
+            .workspace_volumes
+            .get(&(tenant.to_owned(), workspace.to_owned()))
+            .ok_or(KeyProviderError)
+    }
+}
+
 impl WorkspaceKeyProvider for KeyVaultKeyProvider {
     fn resolve(&self, tenant: &str, workspace: &str) -> Result<KeyReference, KeyProviderError> {
         let reference = self
             .resolve_in(&self.catalog.workspace_volumes, tenant, workspace)
             .map_err(|_error| KeyProviderError)?;
         KeyReference::new(reference).map_err(|_error| KeyProviderError)
+    }
+
+    /// The catalog's binding, without asking Key Vault. Deleting a key
+    /// deletes every version of its name, so it is exclusive only when no
+    /// other workspace's volume names it at any version.
+    fn key_binding(
+        &self,
+        tenant: &str,
+        workspace: &str,
+    ) -> Result<WorkspaceKeyBinding, KeyProviderError> {
+        let key = self.volume_key(tenant, workspace)?;
+        let reference = KeyReference::new(key_reference(&self.catalog.vault, key))
+            .map_err(|_error| KeyProviderError)?;
+        let users = self
+            .catalog
+            .workspace_volumes
+            .values()
+            .filter(|other| other.name == key.name)
+            .count();
+        Ok(WorkspaceKeyBinding::new(reference, key.name(), users == 1))
+    }
+
+    fn key_destruction(
+        &self,
+        tenant: &str,
+        workspace: &str,
+    ) -> Result<KeyDestructionState, KeyProviderError> {
+        let name = self.volume_key(tenant, workspace)?.name().to_owned();
+        match Self::key_destruction(self, &name) {
+            Ok(KeyDestruction::Present) => Ok(KeyDestructionState::Present),
+            Ok(KeyDestruction::SoftDeleted) => Ok(KeyDestructionState::SoftDeleted),
+            Ok(KeyDestruction::Purged) => Ok(KeyDestructionState::Purged),
+            Err(_error) => Err(KeyProviderError),
+        }
     }
 }
 

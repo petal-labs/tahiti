@@ -40,13 +40,17 @@ use crate::{
     ServiceError, ServiceErrorKind,
     audit::{
         ControlAuditEvent, ControlAuditSink, ControlOperation, OperatorAuditEvent,
-        OperatorAuditSink,
+        OperatorAuditSink, OperatorOperation,
     },
     egress::{EgressAttachment, EgressGrants},
     guest::{DeliveryError, GuestDelivery},
     identity::IdentityPolicy,
-    operator::{ExhaustedSandboxClear, ExhaustedSandboxCleared, OperatorContext, OperatorPolicy},
-    volumes::{VolumeMountError, WorkspaceVolumes},
+    operator::{
+        ExhaustedSandboxClear, ExhaustedSandboxCleared, OperatorContext, OperatorPolicy,
+        RecoverOutcome, RetireOutcome, VolumeDestruction, VolumeLifecycleRequest, VolumeRecovered,
+        VolumeRetired,
+    },
+    volumes::{VolumeLifecycleError, VolumeMountError, WorkspaceVolumes},
 };
 
 /// The most commands running at once across every sandbox. A further exec
@@ -921,6 +925,117 @@ impl<S: StateStore + 'static, C: Clock + Clone + 'static> Service<S, C> {
         })
     }
 
+    /// Operator command: quarantines a workspace's detached volume for
+    /// destruction (#189). From then on it never mounts. The reply names
+    /// the key to destroy, and whether any other workspace uses it.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::volume_command`]; `VolumeAttached` while a sandbox holds
+    /// the volume.
+    pub async fn retire_volume(
+        &self,
+        operator: &OperatorContext,
+        request: &VolumeLifecycleRequest,
+    ) -> Result<VolumeRetired, ServiceError> {
+        let volumes = self.volume_command(operator, request, OperatorOperation::RetireVolume)?;
+        let retirement = volumes
+            .retire(&request.tenant, &request.workspace, &request.resource_uid)
+            .await
+            .map_err(volume_error)?;
+        Ok(VolumeRetired {
+            version: ProtocolVersion::current(),
+            outcome: if retirement.already_retired() {
+                RetireOutcome::AlreadyRetired
+            } else {
+                RetireOutcome::Retired
+            },
+            key_name: retirement.key_name().to_owned(),
+            key_exclusive: retirement.key_exclusive(),
+        })
+    }
+
+    /// Operator command: returns a retired volume to service, while its
+    /// disk is intact and its key still verifies.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::volume_command`]; `VolumeUnrecoverable` for a volume
+    /// being deleted or whose disk is gone, and `Internal` for a key that
+    /// no longer verifies.
+    pub async fn recover_volume(
+        &self,
+        operator: &OperatorContext,
+        request: &VolumeLifecycleRequest,
+    ) -> Result<VolumeRecovered, ServiceError> {
+        let volumes = self.volume_command(operator, request, OperatorOperation::RecoverVolume)?;
+        let changed = volumes
+            .recover(&request.tenant, &request.workspace, &request.resource_uid)
+            .await
+            .map_err(volume_error)?;
+        Ok(VolumeRecovered {
+            version: ProtocolVersion::current(),
+            outcome: if changed {
+                RecoverOutcome::Recovered
+            } else {
+                RecoverOutcome::AlreadyActive
+            },
+        })
+    }
+
+    /// Operator command: the retired volume's key state. Only `purged`
+    /// means its data is unrecoverable. It changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::volume_command`]; `VolumeNotRetired` for a volume that
+    /// is not retired, and `Internal` for an uncertain answer.
+    pub async fn confirm_volume_destroyed(
+        &self,
+        operator: &OperatorContext,
+        request: &VolumeLifecycleRequest,
+    ) -> Result<VolumeDestruction, ServiceError> {
+        let volumes =
+            self.volume_command(operator, request, OperatorOperation::ConfirmVolumeDestroyed)?;
+        let state = volumes
+            .confirm_destroyed(&request.tenant, &request.workspace, &request.resource_uid)
+            .await
+            .map_err(volume_error)?;
+        Ok(VolumeDestruction {
+            version: ProtocolVersion::current(),
+            key: state.into(),
+        })
+    }
+
+    /// Authorizes and audits one volume command: `Forbidden` for a tenant
+    /// the operator does not manage, before any audit or effect; then the
+    /// operator audit event, without which it is `Internal`. A service
+    /// without workspace volumes has none to manage, which is `Internal`.
+    fn volume_command(
+        &self,
+        operator: &OperatorContext,
+        request: &VolumeLifecycleRequest,
+        operation: OperatorOperation,
+    ) -> Result<&dyn WorkspaceVolumes, ServiceError> {
+        if !self.operators.manages(operator, &request.tenant) {
+            return Err(ServiceError::new(ServiceErrorKind::Forbidden));
+        }
+        let volumes = self.volumes.as_deref().ok_or(ServiceError::internal())?;
+        let audit = self
+            .operator_audit
+            .as_ref()
+            .ok_or(ServiceError::internal())?;
+        audit
+            .record(&OperatorAuditEvent::volume(
+                operation,
+                operator.principal(),
+                request,
+                self.now_unix_ms()?,
+            ))
+            .map_err(|_error| ServiceError::internal())?;
+        Ok(volumes)
+    }
+
     /// Forgets the credentials of every ended lease and revokes its egress
     /// grant.
     fn forget_ended_endpoints(&self) {
@@ -1014,6 +1129,18 @@ impl<S: StateStore + 'static, C: Clock + Clone + 'static> Service<S, C> {
             text
         }))
     }
+}
+
+const fn volume_error(error: VolumeLifecycleError) -> ServiceError {
+    ServiceError::new(match error {
+        VolumeLifecycleError::Invalid => ServiceErrorKind::InvalidRequest,
+        VolumeLifecycleError::Unconfirmed => ServiceErrorKind::VolumeUnconfirmed,
+        VolumeLifecycleError::Attached => ServiceErrorKind::VolumeAttached,
+        VolumeLifecycleError::NotRetired => ServiceErrorKind::VolumeNotRetired,
+        VolumeLifecycleError::Unrecoverable => ServiceErrorKind::VolumeUnrecoverable,
+        VolumeLifecycleError::Unverifiable => ServiceErrorKind::VolumeUnverifiable,
+        VolumeLifecycleError::Unavailable => ServiceErrorKind::Internal,
+    })
 }
 
 fn requests_egress(spec: &SandboxSpec) -> bool {

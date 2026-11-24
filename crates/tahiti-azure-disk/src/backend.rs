@@ -21,7 +21,9 @@ use kube::{
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
 use tahiti_azure::{AzureError, AzureErrorKind, BlockingRuntime};
-use tahiti_workspace::{VolumeBackendError, WorkspaceVolumeBackend, WorkspaceVolumeRecord};
+use tahiti_workspace::{
+    VolumeBackendError, VolumeResource, WorkspaceVolumeBackend, WorkspaceVolumeRecord,
+};
 
 use crate::{
     AzureDiskConfig, DiskError,
@@ -164,6 +166,17 @@ impl Shared {
         volume_id: &str,
         claim: &PersistentVolumeClaim,
     ) -> Result<WorkspaceVolumeRecord, VolumeBackendError> {
+        self.observed(volume_id, claim)
+            .await
+            .map(|(record, _terminating)| record)
+    }
+
+    /// The claim's verified record, and whether it is terminating.
+    async fn observed(
+        &self,
+        volume_id: &str,
+        claim: &PersistentVolumeClaim,
+    ) -> Result<(WorkspaceVolumeRecord, bool), VolumeBackendError> {
         let spec = claim.spec.as_ref();
         let storage_class = match spec.and_then(|spec| spec.storage_class_name.as_deref()) {
             Some(name) => {
@@ -179,16 +192,74 @@ impl Shared {
             }
             None => None,
         };
-        record::record(
-            &Observed {
-                claim,
-                storage_class: storage_class.as_ref(),
-                volume: volume.as_ref(),
-            },
+        let observed = Observed {
+            claim,
+            storage_class: storage_class.as_ref(),
+            volume: volume.as_ref(),
+        };
+        let record = record::record(
+            &observed,
             volume_id,
             &self.config.catalog,
             &self.config.record_key,
+        )?;
+        Ok((record, record::terminating(&observed)))
+    }
+
+    /// The claim as an operator lifecycle command sees it (#189).
+    async fn resource(&self, volume_id: &str) -> Result<VolumeResource, VolumeBackendError> {
+        let claim = self.claim(volume_id).await?;
+        let (record, terminating) = self.observed(volume_id, &claim).await?;
+        let holder = match record::holder(&claim, volume_id, &self.config.record_key) {
+            Holder::Nobody => None,
+            Holder::Compute(compute) => Some(compute),
+            Holder::Unverifiable => return Err(conflict()),
+        };
+        let uid = claim.metadata.uid.as_deref().ok_or_else(conflict)?;
+        VolumeResource::new(
+            uid,
+            record,
+            record::retired(&claim),
+            terminating,
+            holder.as_deref(),
         )
+        .map_err(|_error| conflict())
+    }
+
+    /// Re-signs the claim with `uid` with the retirement marker set to
+    /// `retired`. The write is optimistically concurrent, so it never
+    /// lands on a claim that changed, such as one a compute just attached.
+    async fn set_retired(
+        &self,
+        volume_id: &str,
+        uid: &str,
+        retired: bool,
+    ) -> Result<(), VolumeBackendError> {
+        for _attempt in 0..MAX_ATTEMPTS {
+            let mut claim = self.claim(volume_id).await?;
+            if claim.metadata.uid.as_deref() != Some(uid) {
+                return Err(conflict());
+            }
+            let (record, terminating) = self.observed(volume_id, &claim).await?;
+            // An unverified record is never re-signed: that would launder
+            // it. A held claim is never retired, and a lost or deleting one
+            // never returns to service.
+            if !record.encrypted_at_rest()
+                || retired
+                    && record::holder(&claim, volume_id, &self.config.record_key) != Holder::Nobody
+                || !retired && terminating
+            {
+                return Err(conflict());
+            }
+            if record::retired(&claim) == retired {
+                return Ok(());
+            }
+            record::set_retired(&mut claim, &record, retired, &self.config.record_key);
+            if self.replace(&claim).await? {
+                return Ok(());
+            }
+        }
+        Err(conflict())
     }
 
     /// The claim and its record, when the record proves an encrypted,
@@ -476,6 +547,21 @@ impl WorkspaceVolumeBackend for AzureDiskVolumeBackend {
     fn detach(&self, volume_id: &str, compute_id: &str) -> Result<(), VolumeBackendError> {
         let (volume_id, compute_id) = (volume_id.to_owned(), compute_id.to_owned());
         self.run(|shared| async move { shared.detach(&volume_id, &compute_id).await })
+    }
+
+    fn resource(&self, volume_id: &str) -> Result<VolumeResource, VolumeBackendError> {
+        let volume_id = volume_id.to_owned();
+        self.run(|shared| async move { shared.resource(&volume_id).await })
+    }
+
+    fn set_retired(
+        &self,
+        volume_id: &str,
+        resource_uid: &str,
+        retired: bool,
+    ) -> Result<(), VolumeBackendError> {
+        let (volume_id, uid) = (volume_id.to_owned(), resource_uid.to_owned());
+        self.run(|shared| async move { shared.set_retired(&volume_id, &uid, retired).await })
     }
 
     fn holder(&self, volume_id: &str) -> Result<Option<String>, VolumeBackendError> {

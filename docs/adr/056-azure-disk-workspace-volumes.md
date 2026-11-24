@@ -3,6 +3,8 @@
 - Status: Accepted
 - Date: 2026-11-21
 - Amended: 2026-11-21 (sandboxes mount the claim, ADR-057, issue #169)
+- Amended: 2026-11-24 (retirement, recovery, and verified destruction,
+  issue #189)
 
 ## Context
 
@@ -160,6 +162,43 @@ The rules:
 The count catches a disk attached, written, and detached while it was being
 read. The attach itself is versioned like any other.
 
+### Retirement, recovery, and verified destruction
+
+Operators retire, recover, and confirm the destruction of a volume with
+the commands of ADR-047 (#189). The service still never deletes a claim,
+a disk, or a key (ADR-050, ADR-057). Destruction is crypto-shredding: the
+operator deletes the key with their own credentials, and the service
+reports it destroyed only when Key Vault is certain it is purged.
+
+- **Every command is bound to one claim.** It names the tenant, workspace,
+  and the claim's `metadata.uid`. The volume ID comes from the tenant and
+  workspace, so no command can name another workspace's claim. A claim
+  with another UID, such as one deleted and created again, is
+  `unconfirmed`. The claim's record must verify against the workspace and
+  the key its binding names.
+- **Retiring signs the marker.** It sets the record's abandoned flag and
+  signs it again with the record key, in one optimistically concurrent
+  write that rechecks the UID and refuses a claim with a holder. A retired
+  claim never attaches, its data and key are untouched, and retiring it
+  again changes nothing. A lost or deleting claim can still be retired, so
+  that its key's destruction can be confirmed: a claim whose disk is gone
+  has nothing left to encrypt. A marker set by hand fails the record's MAC,
+  and an unverified record is never signed again.
+- **Retiring names the key.** The reply names the key in Key Vault and says
+  whether it is exclusive: no other workspace's volume names that key, at
+  any version. Deleting a key deletes every version, and every disk it
+  encrypts.
+- **Recovery needs an intact disk and a usable key.** It clears the marker
+  only for a claim that is not deleting or lost, and only while its key
+  still verifies in Key Vault (ADR-050).
+- **Destruction is reported with certainty.** For a retired claim, the
+  service reports the bound key's state: present, soft-deleted, or purged,
+  from the existing `key_destruction` check. Only purged means the disk is
+  unrecoverable. With purge protection, a deleted key is purged when its
+  retention ends, so a key reaches purged days after its deletion.
+- **No new permission.** Retiring and recovering update the claim, which
+  the service already may. `Key Vault Reader` already reads deleted keys.
+
 ### Errors
 
 The Kubernetes answers map to backend errors:
@@ -256,5 +295,9 @@ live_aks --ignored --nocapture
   records unverifiable, so they fail closed until re-recorded.
 - **Restores read the disk twice.** Each checksum attaches the disk to a
   node, so a restore takes about two disk attaches longer than an attach.
-- **Volumes are never deleted.** Detach keeps the disk, and deletion and
-  key destruction remain the operator commands of #145.
+- **The service never deletes a volume.** Detach keeps the disk. An
+  operator retires a volume, deletes its key, and deletes the claim, the
+  volume, and the managed disk with their own credentials once the service
+  confirms the key purged (`docs/recovery.md`). The service cannot confirm
+  the managed disk's deletion: it holds no Azure permission, and the disk
+  is unreadable once its key is purged.

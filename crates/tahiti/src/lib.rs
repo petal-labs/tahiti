@@ -38,8 +38,9 @@ pub use error::{ServiceError, ServiceErrorKind};
 pub use guest::{DeliveryError, DeliveryFuture, GuestDelivery, NoGuestHelper};
 pub use identity::IdentityPolicy;
 pub use operator::{
-    ClearOutcome, ExhaustedSandboxClear, ExhaustedSandboxCleared, MAX_OPERATOR_TENANTS,
-    MAX_OPERATORS, OperatorBinding, OperatorContext, OperatorPolicy,
+    ClearOutcome, ExhaustedSandboxClear, ExhaustedSandboxCleared, KeyState, MAX_OPERATOR_TENANTS,
+    MAX_OPERATORS, OperatorBinding, OperatorContext, OperatorPolicy, RecoverOutcome, RetireOutcome,
+    VolumeDestruction, VolumeLifecycleRequest, VolumeRecovered, VolumeRetired,
 };
 pub use server::{
     HANDSHAKE_TIMEOUT, HEADER_TIMEOUT, MAX_CONNECTIONS, REQUEST_TIMEOUT, TlsError,
@@ -49,4 +50,7 @@ pub use service::{
     MAX_ACTIVE_EXECS, MAX_REAPS_PER_PASS, PreflightFuture, SandboxBackend, Service, ServiceParts,
 };
 pub use startup::{PROXY_ROTATION_INTERVAL, Prepared, PreparedEgress, StartupError, prepare};
-pub use volumes::{ManagedVolumes, VolumeFuture, VolumeMountError, WorkspaceVolumes};
+pub use volumes::{
+    LifecycleFuture, ManagedVolumes, VolumeFuture, VolumeLifecycleError, VolumeMountError,
+    WorkspaceVolumes,
+};

@@ -11,6 +11,7 @@ use rustls_pki_types::CertificateDer;
 use serde::{Deserialize, Serialize};
 use tahiti_manager::ExhaustedCleanupStatus;
 use tahiti_protocol::{ProtocolError, ProtocolVersion, Validate, validate_identifier};
+use tahiti_workspace::KeyDestructionState;
 
 use crate::{ServiceError, ServiceErrorKind, config::ConfigError, identity::principal};
 
@@ -218,4 +219,91 @@ impl From<ExhaustedCleanupStatus> for ClearOutcome {
 pub struct ExhaustedSandboxCleared {
     pub version: ProtocolVersion,
     pub outcome: ClearOutcome,
+}
+
+/// `POST /v1/operator/volumes/{retire,recover,confirm-destroyed}` (#189):
+/// one workspace's volume, bound to the resource UID the operator confirmed
+/// in the cluster, such as the claim's `metadata.uid`.
+#[derive(Clone, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct VolumeLifecycleRequest {
+    pub version: ProtocolVersion,
+    pub tenant: String,
+    pub workspace: String,
+    pub resource_uid: String,
+}
+
+impl Validate for VolumeLifecycleRequest {
+    fn validate(&self) -> Result<(), ProtocolError> {
+        // The UID is checked by the volume backend's own rule.
+        self.version.validate()?;
+        validate_identifier(&self.tenant)?;
+        validate_identifier(&self.workspace)
+    }
+}
+
+impl std::fmt::Debug for VolumeLifecycleRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("VolumeLifecycleRequest { redacted: true }")
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetireOutcome {
+    Retired,
+    AlreadyRetired,
+}
+
+/// What retiring did, and the key whose destruction destroys the data.
+/// Never destroy a key that is not `key_exclusive`: another workspace's
+/// volume uses it.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct VolumeRetired {
+    pub version: ProtocolVersion,
+    pub outcome: RetireOutcome,
+    pub key_name: String,
+    pub key_exclusive: bool,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoverOutcome {
+    Recovered,
+    AlreadyActive,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct VolumeRecovered {
+    pub version: ProtocolVersion,
+    pub outcome: RecoverOutcome,
+}
+
+/// The retired volume's key, as Key Vault reports it with certainty.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyState {
+    Present,
+    SoftDeleted,
+    /// The data is unrecoverable.
+    Purged,
+}
+
+impl From<KeyDestructionState> for KeyState {
+    fn from(state: KeyDestructionState) -> Self {
+        match state {
+            KeyDestructionState::Present => Self::Present,
+            KeyDestructionState::SoftDeleted => Self::SoftDeleted,
+            KeyDestructionState::Purged => Self::Purged,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct VolumeDestruction {
+    pub version: ProtocolVersion,
+    pub key: KeyState,
 }

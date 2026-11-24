@@ -878,6 +878,7 @@ pub fn test_claim(volume_id: &str) -> Option<String> {
 pub struct TestVolumes {
     pub volumes: Arc<dyn WorkspaceVolumes>,
     pub backend: MemoryWorkspaceVolumeBackend,
+    pub keys: MemoryWorkspaceKeyProvider,
     pub audit: Arc<MemoryVolumeAuditSink>,
 }
 
@@ -898,15 +899,27 @@ impl TestVolumes {
         .expect("keys");
         let manager = WorkspaceVolumeManager::new(
             backend.clone(),
-            keys,
+            keys.clone(),
             SystemClock,
             Arc::clone(&audit) as Arc<dyn VolumeAuditSink>,
         );
         Self {
             volumes: Arc::new(ManagedVolumes::new(manager, test_claim)),
             backend,
+            keys,
             audit,
         }
+    }
+
+    /// The resource UID of the volume `claim` names, as an operator reads
+    /// it from the cluster.
+    pub fn uid(&self, claim: &str) -> String {
+        let volume_id = claim.replace("tahiti-ws-", "vol_");
+        self.backend
+            .resource(&volume_id)
+            .expect("resource")
+            .resource_uid()
+            .to_owned()
     }
 
     /// The compute holding `tenant`/`workspace`'s volume.

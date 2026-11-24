@@ -12,6 +12,15 @@ pub enum VolumeErrorCode {
     AuditUnavailable,
     ClockUnavailable,
     Cancelled,
+    /// No volume of the workspace has the resource UID the operator named.
+    Unconfirmed,
+    /// The volume is attached to a compute, so it is live.
+    Attached,
+    /// The volume is not retired, so its destruction cannot be confirmed.
+    NotRetired,
+    /// The volume is being deleted or its disk is gone, so it cannot be
+    /// recovered.
+    Unrecoverable,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

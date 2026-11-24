@@ -112,8 +112,8 @@ async fn an_operator_clears_an_exhausted_sandbox_by_its_confirmed_uid() {
         assert_eq!(event.operation(), OperatorOperation::ClearExhaustedSandbox);
         assert_eq!(event.principal(), OPERATOR);
         assert_eq!(event.tenant(), "tenant-a");
-        assert_eq!(event.sandbox_id(), "sbx-1");
-        assert_eq!(event.lease_id(), lease);
+        assert_eq!(event.sandbox_id(), Some("sbx-1"));
+        assert_eq!(event.lease_id(), Some(lease.as_str()));
     }
     let lifecycle = service.lifecycle_audit.events().expect("lifecycle audit");
     let operator: Vec<_> = lifecycle

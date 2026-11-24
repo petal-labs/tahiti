@@ -136,6 +136,78 @@ impl fmt::Debug for WorkspaceVolumeRecord {
     }
 }
 
+/// A volume's live resource, as an operator lifecycle command sees it
+/// (#189). It reads metadata only.
+#[derive(Clone, Eq, PartialEq)]
+pub struct VolumeResource {
+    resource_uid: String,
+    record: WorkspaceVolumeRecord,
+    retired: bool,
+    terminating: bool,
+    holder: Option<String>,
+}
+
+impl VolumeResource {
+    /// # Errors
+    ///
+    /// Rejects a malformed resource UID or holder.
+    pub fn new(
+        resource_uid: &str,
+        record: WorkspaceVolumeRecord,
+        retired: bool,
+        terminating: bool,
+        holder: Option<&str>,
+    ) -> Result<Self, WorkspaceVolumeError> {
+        crate::model::validate_resource_uid(resource_uid)?;
+        if let Some(holder) = holder {
+            crate::model::validate_compute_id(holder)?;
+        }
+        Ok(Self {
+            resource_uid: resource_uid.to_owned(),
+            record,
+            retired,
+            terminating,
+            holder: holder.map(str::to_owned),
+        })
+    }
+
+    /// The identity of this one disk instance, such as a Kubernetes UID. A
+    /// volume deleted and created again has a new one.
+    #[must_use]
+    pub fn resource_uid(&self) -> &str {
+        &self.resource_uid
+    }
+
+    /// The verified record. It is abandoned when retired or terminating.
+    #[must_use]
+    pub const fn record(&self) -> &WorkspaceVolumeRecord {
+        &self.record
+    }
+
+    /// Whether the record carries the signed retirement marker.
+    #[must_use]
+    pub const fn retired(&self) -> bool {
+        self.retired
+    }
+
+    /// Whether the volume is being deleted or its disk is gone.
+    #[must_use]
+    pub const fn terminating(&self) -> bool {
+        self.terminating
+    }
+
+    #[must_use]
+    pub fn holder(&self) -> Option<&str> {
+        self.holder.as_deref()
+    }
+}
+
+impl fmt::Debug for VolumeResource {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("VolumeResource { redacted: true }")
+    }
+}
+
 pub trait WorkspaceVolumeBackend: Send + Sync {
     /// Atomically creates one encrypted volume or returns the existing record.
     ///
@@ -201,6 +273,36 @@ pub trait WorkspaceVolumeBackend: Send + Sync {
     fn holder(&self, _volume_id: &str) -> Result<Option<String>, VolumeBackendError> {
         Err(VolumeBackendError::unavailable())
     }
+
+    /// The volume's live resource, for operator lifecycle commands. Reads
+    /// metadata only. A backend that cannot answer is unavailable.
+    ///
+    /// # Errors
+    ///
+    /// Returns not found for an unknown volume, a conflict for a holder that
+    /// cannot be verified, and unavailable otherwise.
+    fn resource(&self, _volume_id: &str) -> Result<VolumeResource, VolumeBackendError> {
+        Err(VolumeBackendError::unavailable())
+    }
+
+    /// Sets or clears the signed retirement marker, only on the resource
+    /// with `resource_uid`. A retired volume never attaches. Retiring
+    /// requires that nothing holds the volume. Setting the marker it
+    /// already has is a no-op.
+    ///
+    /// # Errors
+    ///
+    /// Returns not found for an unknown volume, and a conflict for another
+    /// resource UID, a holder, an unverifiable record, or a concurrent
+    /// change.
+    fn set_retired(
+        &self,
+        _volume_id: &str,
+        _resource_uid: &str,
+        _retired: bool,
+    ) -> Result<(), VolumeBackendError> {
+        Err(VolumeBackendError::unavailable())
+    }
 }
 
 #[derive(Clone, Default)]
@@ -209,6 +311,7 @@ pub struct MemoryWorkspaceVolumeBackend {
     failing: Arc<AtomicBool>,
     attach_calls: Arc<AtomicUsize>,
     payload_reads: Arc<AtomicUsize>,
+    created: Arc<AtomicUsize>,
 }
 
 #[derive(Default)]
@@ -217,9 +320,23 @@ struct MemoryState {
 }
 
 struct MemoryVolume {
+    /// The record; its `abandoned` flag is the retirement marker.
     record: WorkspaceVolumeRecord,
     attached_compute: Option<String>,
     payload: Vec<u8>,
+    resource_uid: String,
+    /// Being deleted, or its disk lost.
+    terminating: bool,
+}
+
+impl MemoryVolume {
+    /// The record as a reader sees it: abandoned when retired or
+    /// terminating.
+    fn observed(&self) -> WorkspaceVolumeRecord {
+        let mut record = self.record.clone();
+        record.abandoned |= self.terminating;
+        record
+    }
 }
 
 impl MemoryWorkspaceVolumeBackend {
@@ -328,6 +445,7 @@ impl MemoryWorkspaceVolumeBackend {
             .ok_or_else(VolumeBackendError::not_found)?;
         match mutation {
             "abandoned" => volume.record.abandoned = true,
+            "lost" => volume.terminating = true,
             "owner" => "tampered-owner".clone_into(&mut volume.record.owner_binding),
             "key" => {
                 volume.record.key_reference = KeyReference::new("keyref_tampered_0123456789")
@@ -359,6 +477,7 @@ impl WorkspaceVolumeBackend for MemoryWorkspaceVolumeBackend {
             .state
             .lock()
             .map_err(|_error| VolumeBackendError::unavailable())?;
+        let created = &self.created;
         let volume = state
             .volumes
             .entry(desired.volume_id.clone())
@@ -366,8 +485,10 @@ impl WorkspaceVolumeBackend for MemoryWorkspaceVolumeBackend {
                 record: desired.clone(),
                 attached_compute: None,
                 payload: Vec::new(),
+                resource_uid: format!("uid-{}", created.fetch_add(1, Ordering::AcqRel) + 1),
+                terminating: false,
             });
-        Ok(volume.record.clone())
+        Ok(volume.observed())
     }
 
     fn inspect(&self, volume_id: &str) -> Result<WorkspaceVolumeRecord, VolumeBackendError> {
@@ -377,7 +498,7 @@ impl WorkspaceVolumeBackend for MemoryWorkspaceVolumeBackend {
             .map_err(|_error| VolumeBackendError::unavailable())?
             .volumes
             .get(volume_id)
-            .map(|volume| volume.record.clone())
+            .map(MemoryVolume::observed)
             .ok_or_else(VolumeBackendError::not_found)
     }
 
@@ -473,6 +594,48 @@ impl WorkspaceVolumeBackend for MemoryWorkspaceVolumeBackend {
             return Err(VolumeBackendError::conflict());
         }
         volume.attached_compute = None;
+        Ok(())
+    }
+
+    fn resource(&self, volume_id: &str) -> Result<VolumeResource, VolumeBackendError> {
+        self.available()?;
+        let state = self
+            .state
+            .lock()
+            .map_err(|_error| VolumeBackendError::unavailable())?;
+        let volume = state
+            .volumes
+            .get(volume_id)
+            .ok_or_else(VolumeBackendError::not_found)?;
+        VolumeResource::new(
+            &volume.resource_uid,
+            volume.observed(),
+            volume.record.abandoned,
+            volume.terminating,
+            volume.attached_compute.as_deref(),
+        )
+        .map_err(|_error| VolumeBackendError::conflict())
+    }
+
+    fn set_retired(
+        &self,
+        volume_id: &str,
+        resource_uid: &str,
+        retired: bool,
+    ) -> Result<(), VolumeBackendError> {
+        self.available()?;
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_error| VolumeBackendError::unavailable())?;
+        let volume = state
+            .volumes
+            .get_mut(volume_id)
+            .ok_or_else(VolumeBackendError::not_found)?;
+        if volume.resource_uid != resource_uid || (retired && volume.attached_compute.is_some()) {
+            return Err(VolumeBackendError::conflict());
+        }
+        volume.record.abandoned = retired;
         Ok(())
     }
 }

@@ -263,23 +263,75 @@ pub(crate) fn record(
             && match (bound, observed.volume) {
                 (None, _) => true,
                 (Some(_name), Some(volume)) => volume_encrypts(volume, claim, class),
-                (Some(_name), None) => false,
+                // The disk is gone, so there is nothing to encrypt. The
+                // claim is abandoned, and nothing of it ever attaches, but
+                // its signed record can still be retired (#189).
+                (Some(_name), None) => true,
             }
     });
-    let lost = bound.is_some() && observed.volume.is_none()
-        || claim
-            .status
-            .as_ref()
-            .and_then(|status| status.phase.as_deref())
-            == Some("Lost");
     WorkspaceVolumeRecord::from_metadata(
         volume_id,
         owner,
         key_reference,
         encrypted == "true" && authentic && single_pod && encrypted_disks,
-        abandoned == "true" || claim.metadata.deletion_timestamp.is_some() || lost,
+        abandoned == "true" || terminating(observed),
     )
     .map_err(|_error| VolumeBackendError::conflict())
+}
+
+/// Whether the claim is being deleted, or its disk is gone: it can only be
+/// destroyed, never recovered.
+pub(crate) fn terminating(observed: &Observed<'_>) -> bool {
+    let claim = observed.claim;
+    let bound = claim
+        .spec
+        .as_ref()
+        .and_then(|spec| spec.volume_name.as_deref());
+    claim.metadata.deletion_timestamp.is_some()
+        || bound.is_some() && observed.volume.is_none()
+        || claim
+            .status
+            .as_ref()
+            .and_then(|status| status.phase.as_deref())
+            == Some("Lost")
+}
+
+/// Whether the claim carries the retirement marker. Only meaningful once
+/// [`record`] has verified the claim's MAC.
+pub(crate) fn retired(claim: &PersistentVolumeClaim) -> bool {
+    claim
+        .metadata
+        .annotations
+        .as_ref()
+        .and_then(|all| all.get(ABANDONED))
+        .is_some_and(|value| value == "true")
+}
+
+/// Re-signs the claim's verified `record` with the retirement marker set
+/// to `retired`, leaving every other field as it is.
+pub(crate) fn set_retired(
+    claim: &mut PersistentVolumeClaim,
+    record: &WorkspaceVolumeRecord,
+    retired: bool,
+    key: &RecordKey,
+) {
+    let storage_class = claim
+        .spec
+        .as_ref()
+        .and_then(|spec| spec.storage_class_name.clone())
+        .unwrap_or_default();
+    let fields = Fields {
+        volume_id: record.volume_id(),
+        owner_binding: record.owner_binding(),
+        key_reference: record.key_reference().as_str(),
+        encrypted: flag(true),
+        abandoned: flag(retired),
+        storage_class: &storage_class,
+    };
+    let tag = hex(&fields.mac(key).finalize().into_bytes());
+    let annotations = claim.metadata.annotations.get_or_insert_with(BTreeMap::new);
+    annotations.insert(ABANDONED.to_owned(), flag(retired).to_owned());
+    annotations.insert(RECORD_MAC.to_owned(), tag);
 }
 
 fn parameter<'a>(parameters: Option<&'a BTreeMap<String, String>>, name: &str) -> Option<&'a str> {
