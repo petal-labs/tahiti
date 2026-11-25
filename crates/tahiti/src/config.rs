@@ -62,6 +62,16 @@ struct Document {
     egress: Option<EgressDocument>,
     #[serde(default)]
     operators: Option<OperatorsDocument>,
+    #[serde(default)]
+    browser_profiles: Option<BrowserProfilesDocument>,
+}
+
+/// The browser profile store (#190): a dedicated, broker-only, encrypted
+/// mount. Its keys come from the workspace volumes' key catalog.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BrowserProfilesDocument {
+    root: PathBuf,
 }
 
 /// The operators (#145): their own audit stream, and each operator's
@@ -180,6 +190,13 @@ pub struct WorkspaceVolumePaths {
     pub record_key: PathBuf,
     pub roots: PathBuf,
     pub audit: PathBuf,
+}
+
+/// Where the browser profile store is (#190).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BrowserProfilePaths {
+    /// The store's root: a dedicated, broker-only, encrypted mount.
+    pub root: PathBuf,
 }
 
 /// Where the lease state's rollback anchor is (#146): one blob in an Azure
@@ -305,6 +322,7 @@ pub struct ServiceConfig {
     workspace_volumes: Option<WorkspaceVolumePaths>,
     egress: Option<EgressSettings>,
     operators: Option<OperatorSettings>,
+    browser_profiles: Option<BrowserProfilePaths>,
 }
 
 impl fmt::Debug for ServiceConfig {
@@ -358,6 +376,17 @@ impl ServiceConfig {
         let state_path = absolute(document.state.path)?;
         let state_anchor = document.state.anchor.map(state_anchor).transpose()?;
         let workspace_volumes = document.workspace_volumes.map(volume_paths).transpose()?;
+        // Profiles take their keys from the volumes' key catalog, and only
+        // operators act on them.
+        let browser_profiles = match document.browser_profiles.take() {
+            Some(profiles) if workspace_volumes.is_some() && document.operators.is_some() => {
+                Some(BrowserProfilePaths {
+                    root: absolute(profiles.root)?,
+                })
+            }
+            Some(_unusable) => return Err(ConfigError),
+            None => None,
+        };
         let mut files: Vec<&PathBuf> = vec![
             &state_path,
             &audit.control,
@@ -428,7 +457,14 @@ impl ServiceConfig {
             workspace_volumes,
             egress,
             operators,
+            browser_profiles,
         })
+    }
+
+    /// The browser profile store's configuration, when it is set (#190).
+    #[must_use]
+    pub const fn browser_profiles(&self) -> Option<&BrowserProfilePaths> {
+        self.browser_profiles.as_ref()
     }
 
     /// The operators, when they are configured, for moving their bindings

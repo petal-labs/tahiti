@@ -24,7 +24,7 @@ use tahiti_protocol::{
 
 use crate::{
     Service, ServiceError, ServiceErrorKind,
-    operator::{ExhaustedSandboxClear, VolumeLifecycleRequest},
+    operator::{BrowserProfileRequest, ExhaustedSandboxClear, VolumeLifecycleRequest},
 };
 
 const VERSION_HEADER: &str = "tahiti-protocol-version";
@@ -49,12 +49,14 @@ enum Operation {
     CreateDirectory,
     GetLease(String),
     RenewLease(String),
-    /// Operator commands (#145, #189), authorized by the operator
+    /// Operator commands (#145, #189, #190), authorized by the operator
     /// bindings.
     ClearExhaustedSandbox,
     RetireVolume,
     RecoverVolume,
     ConfirmVolumeDestroyed,
+    DeleteBrowserProfile,
+    ConfirmBrowserProfileDestroyed,
 }
 
 impl Operation {
@@ -67,7 +69,9 @@ impl Operation {
             | Self::ClearExhaustedSandbox
             | Self::RetireVolume
             | Self::RecoverVolume
-            | Self::ConfirmVolumeDestroyed => 0,
+            | Self::ConfirmVolumeDestroyed
+            | Self::DeleteBrowserProfile
+            | Self::ConfirmBrowserProfileDestroyed => 0,
             Self::Exec
             | Self::ReadFile
             | Self::ListFiles
@@ -87,6 +91,8 @@ impl Operation {
                 | Self::RetireVolume
                 | Self::RecoverVolume
                 | Self::ConfirmVolumeDestroyed
+                | Self::DeleteBrowserProfile
+                | Self::ConfirmBrowserProfileDestroyed
         )
     }
 }
@@ -214,7 +220,9 @@ where
         Operation::ClearExhaustedSandbox
         | Operation::RetireVolume
         | Operation::RecoverVolume
-        | Operation::ConfirmVolumeDestroyed => {
+        | Operation::ConfirmVolumeDestroyed
+        | Operation::DeleteBrowserProfile
+        | Operation::ConfirmBrowserProfileDestroyed => {
             Err(ServiceError::new(ServiceErrorKind::UnknownOperation))
         }
     }
@@ -254,6 +262,18 @@ where
             reply(
                 &service
                     .confirm_volume_destroyed(&operator, &request)
+                    .await?,
+            )
+        }
+        Operation::DeleteBrowserProfile => {
+            let request: BrowserProfileRequest = json_body(headers, body).await?;
+            reply(&service.delete_browser_profile(&operator, &request).await?)
+        }
+        Operation::ConfirmBrowserProfileDestroyed => {
+            let request: BrowserProfileRequest = json_body(headers, body).await?;
+            reply(
+                &service
+                    .confirm_browser_profile_destroyed(&operator, &request)
                     .await?,
             )
         }
@@ -316,6 +336,12 @@ fn route(method: &Method, path: &str, query: Option<&str>) -> Result<Operation, 
         ["operator", "volumes", "recover"] => (Method::POST, Operation::RecoverVolume),
         ["operator", "volumes", "confirm-destroyed"] => {
             (Method::POST, Operation::ConfirmVolumeDestroyed)
+        }
+        ["operator", "browser-profiles", "delete"] => {
+            (Method::POST, Operation::DeleteBrowserProfile)
+        }
+        ["operator", "browser-profiles", "confirm-destroyed"] => {
+            (Method::POST, Operation::ConfirmBrowserProfileDestroyed)
         }
         _ => return Err(ServiceError::new(ServiceErrorKind::UnknownOperation)),
     };
@@ -498,5 +524,6 @@ versioned!(
     FileWriteRequest,
     DirectoryCreateRequest,
     ExhaustedSandboxClear,
-    VolumeLifecycleRequest
+    VolumeLifecycleRequest,
+    BrowserProfileRequest
 );

@@ -101,6 +101,18 @@ isolation and requires latency and login-retention benchmarks.
   generic snapshot manifest never includes them (ADR-030). Deletion, key
   destruction, and key rotation follow ADR-028: each needs a separately
   audited workflow. Abandoned profiles remain quarantined and cannot launch.
+- Deletion is the operator command of #190 (ADR-047). Each session's hold
+  is an exclusive lock on the store's root, so a profile held by any process
+  on that root is refused. Deleting writes a durable tombstone naming the
+  key, then removes the profile's files. Under that key the profile is
+  abandoned from then on; a new key binding starts a new, empty profile.
+  The operator destroys the key, and the service confirms it only when the
+  key manager reports it purged.
+- While every profile shares one store volume, a profile's own key does not
+  encrypt its files: the store volume's key does. Purging a profile's key
+  therefore does not crypto-shred the blocks its deletion freed; they stay
+  protected by the store volume's key until that volume is destroyed.
+  Giving each profile its own volume, encrypted with its own key, is #195.
 
 ### Failure, audit, and retry semantics
 

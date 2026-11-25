@@ -861,3 +861,58 @@ fn the_rollback_anchor_configuration_is_closed_and_bounded() {
         assert!(parse(&document).is_err(), "{name} must be refused");
     }
 }
+
+#[test]
+fn a_browser_profiles_section_needs_operators_and_a_key_catalog() {
+    let dir = TempDir::new("profile-config");
+    let pki = Pki::new();
+    let valid = document(&dir, &pki);
+    let profiles = |document: &Value, root: Value| {
+        let mut changed = document.clone();
+        changed["browser_profiles"] = json!({ "root": root });
+        changed
+    };
+    let complete = with_operators(&with_volumes(&valid, &dir), &dir);
+    let config = parse(&profiles(
+        &complete,
+        json!("/var/lib/tahiti/browser-profiles"),
+    ))
+    .expect("a complete section");
+    assert_eq!(
+        config.browser_profiles().map(|paths| paths.root.clone()),
+        Some(std::path::PathBuf::from("/var/lib/tahiti/browser-profiles"))
+    );
+    assert!(
+        parse(&complete)
+            .expect("without")
+            .browser_profiles()
+            .is_none()
+    );
+    let invalid = [
+        ("relative root", profiles(&complete, json!("profiles"))),
+        (
+            "no key catalog",
+            profiles(&with_operators(&valid, &dir), json!("/profiles")),
+        ),
+        (
+            "no operators",
+            profiles(&with_volumes(&valid, &dir), json!("/profiles")),
+        ),
+        ("unknown field", {
+            let mut unknown = profiles(&complete, json!("/profiles"));
+            unknown["browser_profiles"]["extra"] = json!(true);
+            unknown
+        }),
+        (
+            "missing root",
+            remove(
+                &profiles(&complete, json!("/profiles")),
+                "/browser_profiles",
+                "root",
+            ),
+        ),
+    ];
+    for (name, document) in invalid {
+        assert!(parse(&document).is_err(), "{name} must be refused");
+    }
+}

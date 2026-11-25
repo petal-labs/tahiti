@@ -17,6 +17,20 @@ use crate::{
 
 const PROFILE_MODE: u32 = 0o700;
 const MAX_KEY_BINDINGS: usize = 10_000;
+/// The largest tombstone read back: one key reference and a newline.
+const MAX_TOMBSTONE_BYTES: u64 = 512;
+
+/// The profile ID of one workspace's browser profile, for an operator
+/// command that must be bound to it (#190).
+///
+/// # Errors
+///
+/// Rejects a malformed tenant or workspace.
+pub fn browser_profile_id(tenant: &str, workspace: &str) -> Result<String, BrowserError> {
+    ProfileScope::from_parts(tenant, workspace)
+        .map(|scope| scope.profile_id())
+        .map_err(|()| BrowserError::invalid_request())
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ProfileKeyError;
@@ -28,6 +42,64 @@ impl fmt::Display for ProfileKeyError {
 }
 
 impl Error for ProfileKeyError {}
+
+/// The key bound to one workspace's profile, as the catalog names it,
+/// without asking the key manager (#190).
+#[derive(Clone, Eq, PartialEq)]
+pub struct ProfileKeyBinding {
+    reference: BrowserProfileKeyReference,
+    name: String,
+    exclusive: bool,
+}
+
+impl ProfileKeyBinding {
+    #[must_use]
+    pub fn new(
+        reference: BrowserProfileKeyReference,
+        name: impl Into<String>,
+        exclusive: bool,
+    ) -> Self {
+        Self {
+            reference,
+            name: name.into(),
+            exclusive,
+        }
+    }
+
+    #[must_use]
+    pub const fn reference(&self) -> &BrowserProfileKeyReference {
+        &self.reference
+    }
+
+    /// The key's name in the key manager: what the operator destroys.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Whether no other profile is bound to the same key. Destroying a key
+    /// that is not exclusive destroys another profile's key too.
+    #[must_use]
+    pub const fn exclusive(&self) -> bool {
+        self.exclusive
+    }
+}
+
+impl fmt::Debug for ProfileKeyBinding {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("ProfileKeyBinding { redacted: true }")
+    }
+}
+
+/// A profile key's state in the key manager, reported only with certainty.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProfileKeyDestruction {
+    Present,
+    /// Deleted, but recoverable until the retention period ends.
+    SoftDeleted,
+    /// Gone for good.
+    Purged,
+}
 
 pub trait BrowserProfileKeyProvider: Send + Sync {
     /// Resolves the opaque key-manager reference for one workspace's profile.
@@ -42,11 +114,41 @@ pub trait BrowserProfileKeyProvider: Send + Sync {
         tenant: &str,
         workspace: &str,
     ) -> Result<BrowserProfileKeyReference, ProfileKeyError>;
+
+    /// The catalog's binding for a workspace's profile, without verifying
+    /// the key: deleting a profile must work whatever state its key is in.
+    ///
+    /// # Errors
+    ///
+    /// Returns a sanitized error without a binding. Providers without a
+    /// catalog refuse.
+    fn key_binding(
+        &self,
+        _tenant: &str,
+        _workspace: &str,
+    ) -> Result<ProfileKeyBinding, ProfileKeyError> {
+        Err(ProfileKeyError)
+    }
+
+    /// The bound key's state in the key manager. Only `Purged` means the
+    /// key can never decrypt anything again.
+    ///
+    /// # Errors
+    ///
+    /// Returns a sanitized error whenever the answer is uncertain.
+    fn key_destruction(
+        &self,
+        _tenant: &str,
+        _workspace: &str,
+    ) -> Result<ProfileKeyDestruction, ProfileKeyError> {
+        Err(ProfileKeyError)
+    }
 }
 
 #[derive(Clone)]
 pub struct MemoryBrowserProfileKeyProvider {
     bindings: Arc<BTreeMap<(String, String), BrowserProfileKeyReference>>,
+    destruction: Arc<Mutex<BTreeMap<BrowserProfileKeyReference, ProfileKeyDestruction>>>,
     failing: Arc<AtomicBool>,
 }
 
@@ -83,8 +185,43 @@ impl MemoryBrowserProfileKeyProvider {
         }
         Ok(Self {
             bindings: Arc::new(catalog),
+            destruction: Arc::new(Mutex::new(BTreeMap::new())),
             failing: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// Sets a key's state, as the key manager would report it. A key that
+    /// is not present no longer resolves.
+    pub fn set_destruction(&self, key: &BrowserProfileKeyReference, state: ProfileKeyDestruction) {
+        if let Ok(mut destruction) = self.destruction.lock() {
+            destruction.insert(key.clone(), state);
+        }
+    }
+
+    fn state_of(
+        &self,
+        key: &BrowserProfileKeyReference,
+    ) -> Result<ProfileKeyDestruction, ProfileKeyError> {
+        if self.failing.load(Ordering::Acquire) {
+            return Err(ProfileKeyError);
+        }
+        Ok(self
+            .destruction
+            .lock()
+            .map_err(|_error| ProfileKeyError)?
+            .get(key)
+            .copied()
+            .unwrap_or(ProfileKeyDestruction::Present))
+    }
+
+    fn binding(
+        &self,
+        tenant: &str,
+        workspace: &str,
+    ) -> Result<&BrowserProfileKeyReference, ProfileKeyError> {
+        self.bindings
+            .get(&(tenant.to_owned(), workspace.to_owned()))
+            .ok_or(ProfileKeyError)
     }
 
     pub fn fail(&self) {
@@ -102,13 +239,38 @@ impl BrowserProfileKeyProvider for MemoryBrowserProfileKeyProvider {
         tenant: &str,
         workspace: &str,
     ) -> Result<BrowserProfileKeyReference, ProfileKeyError> {
+        let key = self.binding(tenant, workspace)?;
+        if self.state_of(key)? != ProfileKeyDestruction::Present {
+            return Err(ProfileKeyError);
+        }
+        Ok(key.clone())
+    }
+
+    /// The reference names the key; it is exclusive when no other
+    /// workspace is bound to it.
+    fn key_binding(
+        &self,
+        tenant: &str,
+        workspace: &str,
+    ) -> Result<ProfileKeyBinding, ProfileKeyError> {
         if self.failing.load(Ordering::Acquire) {
             return Err(ProfileKeyError);
         }
-        self.bindings
-            .get(&(tenant.to_owned(), workspace.to_owned()))
-            .cloned()
-            .ok_or(ProfileKeyError)
+        let key = self.binding(tenant, workspace)?;
+        let users = self.bindings.values().filter(|other| *other == key).count();
+        Ok(ProfileKeyBinding::new(
+            key.clone(),
+            key.as_str(),
+            users == 1,
+        ))
+    }
+
+    fn key_destruction(
+        &self,
+        tenant: &str,
+        workspace: &str,
+    ) -> Result<ProfileKeyDestruction, ProfileKeyError> {
+        self.state_of(self.binding(tenant, workspace)?)
     }
 }
 
@@ -136,6 +298,21 @@ impl BrowserProfileRecord {
             encrypted_at_rest: true,
             abandoned: false,
         }
+    }
+
+    /// The record a workspace's profile has under `key_reference`.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a malformed tenant or workspace.
+    pub fn for_workspace(
+        tenant: &str,
+        workspace: &str,
+        key_reference: BrowserProfileKeyReference,
+    ) -> Result<Self, BrowserError> {
+        let scope = ProfileScope::from_parts(tenant, workspace)
+            .map_err(|()| BrowserError::invalid_request())?;
+        Ok(Self::desired(&scope, key_reference))
     }
 
     /// Reconstructs validated metadata returned by a durable profile store.
@@ -279,6 +456,17 @@ impl fmt::Display for ProfileStoreError {
 
 impl Error for ProfileStoreError {}
 
+/// What deleting a profile did (#190).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProfileRemoval {
+    /// The profile's files were removed.
+    Deleted,
+    /// It was deleted before; nothing was left.
+    AlreadyDeleted,
+    /// It never had files. It is closed to its key all the same.
+    AlreadyAbsent,
+}
+
 pub trait BrowserProfileStore: Send + Sync {
     /// Idempotently creates or returns the profile record for `desired`.
     ///
@@ -309,6 +497,36 @@ pub trait BrowserProfileStore: Send + Sync {
     ///
     /// Returns a sanitized error when the release cannot be recorded.
     fn release(&self, profile_id: &str, session_id: &str) -> Result<(), ProfileStoreError>;
+
+    /// Deletes an unheld profile and closes it to `key_reference` for good:
+    /// under that key it is abandoned from then on, and never launches.
+    /// Repeating it changes nothing. Stores without deletion refuse.
+    ///
+    /// # Errors
+    ///
+    /// `Conflict` while any session holds the profile, `NotFound` for a
+    /// malformed ID, and `Unavailable` when deletion cannot be proven,
+    /// including a profile deleted under another key.
+    fn delete(
+        &self,
+        _profile_id: &str,
+        _key_reference: &BrowserProfileKeyReference,
+    ) -> Result<ProfileRemoval, ProfileStoreError> {
+        Err(ProfileStoreError::unavailable())
+    }
+
+    /// The key a profile was deleted under, if it was deleted.
+    ///
+    /// # Errors
+    ///
+    /// `NotFound` for a malformed ID, and `Unavailable` when the store
+    /// cannot answer authoritatively.
+    fn deleted_key(
+        &self,
+        _profile_id: &str,
+    ) -> Result<Option<BrowserProfileKeyReference>, ProfileStoreError> {
+        Err(ProfileStoreError::unavailable())
+    }
 }
 
 /// Directory-backed profile store for development and contract tests.
@@ -316,6 +534,11 @@ pub trait BrowserProfileStore: Send + Sync {
 /// It enforces identity, exclusivity, and owner-only directory permissions but
 /// does not itself encrypt: `root` must be a dedicated broker-only mount, and
 /// production stores must provide provider-managed encryption (ADR-032).
+///
+/// A session's hold is an exclusive lock on `.<profile ID>.lock` in the
+/// root, so stores in other processes on the same root see it. A deleted
+/// profile leaves `.<profile ID>.deleted`, naming the key it was deleted
+/// under (#190).
 pub struct LocalBrowserProfileStore {
     root: PathBuf,
     state: Mutex<LocalState>,
@@ -326,6 +549,8 @@ pub struct LocalBrowserProfileStore {
 struct LocalState {
     records: BTreeMap<String, BrowserProfileRecord>,
     holders: BTreeMap<String, String>,
+    /// The lock file behind each hold; dropping it releases the lock.
+    locks: BTreeMap<String, fs::File>,
 }
 
 impl LocalBrowserProfileStore {
@@ -378,6 +603,82 @@ impl LocalBrowserProfileStore {
         verify_private_directory(&path)?;
         Ok(path)
     }
+
+    fn marker(&self, profile_id: &str, suffix: &str) -> PathBuf {
+        self.root.join(format!(".{profile_id}.{suffix}"))
+    }
+
+    /// Takes the profile's exclusive lock, shared with every process on
+    /// this root. Another holder is `Conflict`.
+    fn lock(&self, profile_id: &str) -> Result<fs::File, ProfileStoreError> {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(nofollow())
+            .open(self.marker(profile_id, "lock"))
+            .map_err(|_error| ProfileStoreError::unavailable())?;
+        match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => Ok(file),
+            Err(rustix::io::Errno::WOULDBLOCK) => Err(ProfileStoreError::conflict()),
+            Err(_error) => Err(ProfileStoreError::unavailable()),
+        }
+    }
+
+    /// The key a profile's tombstone names, if it has one.
+    fn tombstone(
+        &self,
+        profile_id: &str,
+    ) -> Result<Option<BrowserProfileKeyReference>, ProfileStoreError> {
+        let path = self.marker(profile_id, "deleted");
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_error) => return Err(ProfileStoreError::unavailable()),
+        };
+        if !metadata.is_file() || metadata.len() > MAX_TOMBSTONE_BYTES {
+            return Err(ProfileStoreError::unavailable());
+        }
+        let text = fs::read_to_string(&path).map_err(|_error| ProfileStoreError::unavailable())?;
+        BrowserProfileKeyReference::new(text.trim_end_matches('\n'))
+            .map(Some)
+            .map_err(|_error| ProfileStoreError::unavailable())
+    }
+
+    /// Durably records that the profile is deleted under `key`.
+    fn write_tombstone(
+        &self,
+        profile_id: &str,
+        key: &BrowserProfileKeyReference,
+    ) -> Result<(), ProfileStoreError> {
+        let staging = self.marker(profile_id, "deleted.staging");
+        let _stale = fs::remove_file(&staging);
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&staging)
+            .map_err(|_error| ProfileStoreError::unavailable())?;
+        std::io::Write::write_all(&mut file, format!("{}\n", key.as_str()).as_bytes())
+            .and_then(|()| file.sync_all())
+            .map_err(|_error| ProfileStoreError::unavailable())?;
+        fs::rename(&staging, self.marker(profile_id, "deleted"))
+            .map_err(|_error| ProfileStoreError::unavailable())?;
+        self.sync_root()
+    }
+
+    fn sync_root(&self) -> Result<(), ProfileStoreError> {
+        fs::File::open(&self.root)
+            .and_then(|root| root.sync_all())
+            .map_err(|_error| ProfileStoreError::unavailable())
+    }
+}
+
+/// `O_NOFOLLOW`: a lock file replaced by a symlink is never opened.
+fn nofollow() -> i32 {
+    i32::try_from(rustix::fs::OFlags::NOFOLLOW.bits()).unwrap_or(i32::MAX)
 }
 
 impl BrowserProfileStore for LocalBrowserProfileStore {
@@ -386,6 +687,23 @@ impl BrowserProfileStore for LocalBrowserProfileStore {
         desired: &BrowserProfileRecord,
     ) -> Result<BrowserProfileRecord, ProfileStoreError> {
         let mut state = self.available()?;
+        match self.tombstone(desired.profile_id())? {
+            // Deleted under this key: it never launches again.
+            Some(key) if key == desired.key_reference => {
+                state.records.remove(desired.profile_id());
+                let mut abandoned = desired.clone();
+                abandoned.abandoned = true;
+                return Ok(abandoned);
+            }
+            // A new key starts a new profile; the old one's files are gone.
+            Some(_old) => {
+                fs::remove_file(self.marker(desired.profile_id(), "deleted"))
+                    .map_err(|_error| ProfileStoreError::unavailable())?;
+                self.sync_root()?;
+                state.records.remove(desired.profile_id());
+            }
+            None => {}
+        }
         if let Some(existing) = state.records.get(desired.profile_id()) {
             return Ok(existing.clone());
         }
@@ -405,15 +723,24 @@ impl BrowserProfileStore for LocalBrowserProfileStore {
             return Err(ProfileStoreError::not_found());
         }
         let mut state = self.available()?;
-        if !state.records.contains_key(profile_id) {
+        if !state.records.contains_key(profile_id) || self.tombstone(profile_id)?.is_some() {
             return Err(ProfileStoreError::not_found());
         }
         match state.holders.get(profile_id) {
             Some(holder) if holder != session_id => return Err(ProfileStoreError::conflict()),
-            _ => {}
+            Some(_same) => {}
+            None => {
+                let lock = self.lock(profile_id)?;
+                state.locks.insert(profile_id.to_owned(), lock);
+            }
         }
         let path = self.root.join(profile_id);
-        verify_private_directory(&path)?;
+        if let Err(error) = verify_private_directory(&path) {
+            if !state.holders.contains_key(profile_id) {
+                state.locks.remove(profile_id);
+            }
+            return Err(error);
+        }
         state
             .holders
             .insert(profile_id.to_owned(), session_id.to_owned());
@@ -428,8 +755,63 @@ impl BrowserProfileStore for LocalBrowserProfileStore {
             .is_some_and(|holder| holder == session_id)
         {
             state.holders.remove(profile_id);
+            state.locks.remove(profile_id);
         }
         Ok(())
+    }
+
+    fn delete(
+        &self,
+        profile_id: &str,
+        key_reference: &BrowserProfileKeyReference,
+    ) -> Result<ProfileRemoval, ProfileStoreError> {
+        if !valid_profile_id(profile_id) {
+            return Err(ProfileStoreError::not_found());
+        }
+        let mut state = self.available()?;
+        if state.holders.contains_key(profile_id) {
+            return Err(ProfileStoreError::conflict());
+        }
+        // Held for the whole deletion, so no process can start a browser
+        // on the profile meanwhile.
+        let _lock = self.lock(profile_id)?;
+        let existing = self.tombstone(profile_id)?;
+        let path = self.root.join(profile_id);
+        let present = match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_dir() => true,
+            Ok(_symlink_or_file) => return Err(ProfileStoreError::unavailable()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_error) => return Err(ProfileStoreError::unavailable()),
+        };
+        match &existing {
+            Some(key) if key != key_reference => return Err(ProfileStoreError::unavailable()),
+            Some(_same) => {}
+            // The tombstone comes first: an interrupted deletion leaves a
+            // profile that never launches, and a retry finishes it.
+            None => self.write_tombstone(profile_id, key_reference)?,
+        }
+        state.records.remove(profile_id);
+        if present {
+            fs::remove_dir_all(&path).map_err(|_error| ProfileStoreError::unavailable())?;
+            self.sync_root()?;
+            return Ok(ProfileRemoval::Deleted);
+        }
+        Ok(if existing.is_some() {
+            ProfileRemoval::AlreadyDeleted
+        } else {
+            ProfileRemoval::AlreadyAbsent
+        })
+    }
+
+    fn deleted_key(
+        &self,
+        profile_id: &str,
+    ) -> Result<Option<BrowserProfileKeyReference>, ProfileStoreError> {
+        if !valid_profile_id(profile_id) {
+            return Err(ProfileStoreError::not_found());
+        }
+        let _state = self.available()?;
+        self.tombstone(profile_id)
     }
 }
 

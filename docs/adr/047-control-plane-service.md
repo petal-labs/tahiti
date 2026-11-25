@@ -150,6 +150,17 @@ audits, how the data plane reaches a guest, and when it reconciles.
   `purged`. A UID mismatch, an attached volume, a volume that is not
   retired, one that cannot be recovered, and an unverified record are each
   `lease_conflict`. A service without workspace volumes refuses them.
+- The browser profile commands (#190) are
+  `POST /v1/operator/browser-profiles/delete` and `.../confirm-destroyed`,
+  each naming a tenant, workspace, and the profile's ID, which must be the
+  one derived from them (ADR-032). Delete removes a profile no browser
+  session holds, in this process or any other on the store's root, and
+  closes it to its key; it names the key to destroy and whether it is
+  exclusive. Confirm reports that key `present`, `soft_deleted`, or
+  `purged`. Another workspace's ID, a held profile, and a profile not yet
+  deleted are each `lease_conflict`. An uncertain key binding, store, or
+  key manager is `internal`. A service without a browser profile store
+  refuses them.
 
 ### Fail-closed startup
 

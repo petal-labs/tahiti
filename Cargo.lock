@@ -1587,6 +1587,7 @@ dependencies = [
  "tahiti-auth",
  "tahiti-azure",
  "tahiti-azure-disk",
+ "tahiti-browser",
  "tahiti-client",
  "tahiti-driver",
  "tahiti-driver-k8s",

@@ -11,7 +11,7 @@ use tahiti_azure::{
     KeyVersion, MAX_KEY_BINDINGS, key_reference,
     testing::{FAKE_TOKEN, FailingToken, FakeKey, FakeKeyVault, FixedToken, KeyVaultFault},
 };
-use tahiti_browser::BrowserProfileKeyProvider;
+use tahiti_browser::{BrowserProfileKeyProvider, ProfileKeyDestruction};
 use tahiti_driver::CancellationToken;
 use tahiti_manager::FakeClock;
 use tahiti_workspace::{
@@ -327,6 +327,60 @@ fn destruction_is_reported_only_when_certain() {
 }
 
 #[test]
+fn a_profile_key_is_named_without_key_vault_and_its_destruction_only_when_certain() {
+    let vault = vault();
+    let keys = provider(&vault, V1);
+    let requests = vault.requests();
+    let binding =
+        BrowserProfileKeyProvider::key_binding(&keys, "tenant-a", "workspace-a").expect("binding");
+    assert_eq!(vault.requests(), requests, "naming the key asks nothing");
+    assert_eq!(binding.name(), PROFILE_KEY);
+    assert!(binding.exclusive());
+    assert_eq!(
+        binding.reference(),
+        &BrowserProfileKeyProvider::resolve(&keys, "tenant-a", "workspace-a").expect("resolve")
+    );
+    assert!(BrowserProfileKeyProvider::key_binding(&keys, "tenant-b", "workspace-a").is_err());
+
+    let state = || BrowserProfileKeyProvider::key_destruction(&keys, "tenant-a", "workspace-a");
+    assert_eq!(state(), Ok(ProfileKeyDestruction::Present));
+    vault.delete_key(PROFILE_KEY);
+    assert_eq!(state(), Ok(ProfileKeyDestruction::SoftDeleted));
+    // Naming the key still works once it is gone from Key Vault.
+    assert!(BrowserProfileKeyProvider::key_binding(&keys, "tenant-a", "workspace-a").is_ok());
+    vault.purge_key(PROFILE_KEY);
+    assert_eq!(state(), Ok(ProfileKeyDestruction::Purged));
+    for fault in [
+        KeyVaultFault::Unavailable,
+        KeyVaultFault::Unauthenticated,
+        KeyVaultFault::Stall,
+    ] {
+        vault.set_fault(fault);
+        assert!(state().is_err(), "{fault:?} is never purged");
+    }
+
+    // Two profiles bound to one key: neither binding is exclusive.
+    let mut shared: serde_json::Value =
+        serde_json::from_str(&catalog_json(&vault.url(), V1)).expect("json");
+    shared["browser_profiles"]
+        .as_array_mut()
+        .expect("profiles")
+        .push(serde_json::json!({
+            "tenant": "tenant-a", "workspace": "workspace-b", "key": PROFILE_KEY, "key_version": V1
+        }));
+    let shared = KeyVaultKeyProvider::new(
+        client(&vault),
+        KeyCatalog::from_json(shared.to_string().as_bytes()).expect("catalog"),
+    )
+    .expect("provider");
+    assert!(
+        !BrowserProfileKeyProvider::key_binding(&shared, "tenant-a", "workspace-a")
+            .expect("binding")
+            .exclusive()
+    );
+}
+
+#[test]
 fn the_catalog_is_closed_bounded_and_keeps_profiles_off_volume_keys() {
     let vault = "https://vault.test";
     let good: serde_json::Value = serde_json::from_str(&catalog_json(vault, V1)).expect("json");
@@ -416,9 +470,8 @@ fn a_workspace_key_binding_and_destruction_come_from_the_catalog_and_vault() {
     let vault = vault();
     let keys = provider(&vault, V1);
     let requests = vault.requests();
-    let binding = keys
-        .key_binding("tenant-a", "workspace-a")
-        .expect("binding");
+    let binding =
+        WorkspaceKeyProvider::key_binding(&keys, "tenant-a", "workspace-a").expect("binding");
     // The binding is the catalog's: no Key Vault call, so it is known even
     // once the key is gone.
     assert_eq!(vault.requests(), requests);
@@ -428,7 +481,7 @@ fn a_workspace_key_binding_and_destruction_come_from_the_catalog_and_vault() {
         binding.reference().as_str(),
         key_reference(&vault.url(), &KeyVersion::new(VOLUME_KEY, V1).expect("key"))
     );
-    assert!(keys.key_binding("tenant-a", "workspace-b").is_err());
+    assert!(WorkspaceKeyProvider::key_binding(&keys, "tenant-a", "workspace-b").is_err());
 
     let state = |keys: &KeyVaultKeyProvider| {
         WorkspaceKeyProvider::key_destruction(keys, "tenant-a", "workspace-a")
@@ -464,8 +517,7 @@ fn a_key_bound_to_two_workspaces_is_not_exclusive() {
     let keys = KeyVaultKeyProvider::new(client(&vault), catalog).expect("provider");
     for (tenant, workspace) in [("tenant-a", "workspace-a"), ("tenant-b", "workspace-b")] {
         assert!(
-            !keys
-                .key_binding(tenant, workspace)
+            !WorkspaceKeyProvider::key_binding(&keys, tenant, workspace)
                 .expect("binding")
                 .exclusive()
         );

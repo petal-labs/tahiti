@@ -15,7 +15,10 @@ use http_body_util::Full;
 use rustls_pki_types::CertificateDer;
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
-use tahiti_browser::{BrowserProfileKeyProvider, BrowserProfileKeyReference, ProfileKeyError};
+use tahiti_browser::{
+    BrowserProfileKeyProvider, BrowserProfileKeyReference, ProfileKeyBinding,
+    ProfileKeyDestruction, ProfileKeyError,
+};
 use tahiti_workspace::{
     KeyDestructionState, KeyProviderError, KeyReference, WorkspaceKeyBinding, WorkspaceKeyProvider,
 };
@@ -512,6 +515,15 @@ impl KeyVaultKeyProvider {
     }
 }
 
+impl KeyVaultKeyProvider {
+    fn profile_key(&self, tenant: &str, workspace: &str) -> Result<&KeyVersion, ProfileKeyError> {
+        self.catalog
+            .browser_profiles
+            .get(&(tenant.to_owned(), workspace.to_owned()))
+            .ok_or(ProfileKeyError)
+    }
+}
+
 impl WorkspaceKeyProvider for KeyVaultKeyProvider {
     fn resolve(&self, tenant: &str, workspace: &str) -> Result<KeyReference, KeyProviderError> {
         let reference = self
@@ -565,6 +577,40 @@ impl BrowserProfileKeyProvider for KeyVaultKeyProvider {
             .resolve_in(&self.catalog.browser_profiles, tenant, workspace)
             .map_err(|_error| ProfileKeyError)?;
         BrowserProfileKeyReference::new(reference).map_err(|_error| ProfileKeyError)
+    }
+
+    /// The catalog's binding, without asking Key Vault. No volume shares a
+    /// profile's key (ADR-032), so it is exclusive when no other profile
+    /// names it at any version.
+    fn key_binding(
+        &self,
+        tenant: &str,
+        workspace: &str,
+    ) -> Result<ProfileKeyBinding, ProfileKeyError> {
+        let key = self.profile_key(tenant, workspace)?;
+        let reference = BrowserProfileKeyReference::new(key_reference(&self.catalog.vault, key))
+            .map_err(|_error| ProfileKeyError)?;
+        let users = self
+            .catalog
+            .browser_profiles
+            .values()
+            .filter(|other| other.name == key.name)
+            .count();
+        Ok(ProfileKeyBinding::new(reference, key.name(), users == 1))
+    }
+
+    fn key_destruction(
+        &self,
+        tenant: &str,
+        workspace: &str,
+    ) -> Result<ProfileKeyDestruction, ProfileKeyError> {
+        let name = self.profile_key(tenant, workspace)?.name().to_owned();
+        match Self::key_destruction(self, &name) {
+            Ok(KeyDestruction::Present) => Ok(ProfileKeyDestruction::Present),
+            Ok(KeyDestruction::SoftDeleted) => Ok(ProfileKeyDestruction::SoftDeleted),
+            Ok(KeyDestruction::Purged) => Ok(ProfileKeyDestruction::Purged),
+            Err(_error) => Err(ProfileKeyError),
+        }
     }
 }
 

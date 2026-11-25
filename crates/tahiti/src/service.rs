@@ -46,10 +46,12 @@ use crate::{
     guest::{DeliveryError, GuestDelivery},
     identity::IdentityPolicy,
     operator::{
+        BrowserProfileDeleted, BrowserProfileDestruction, BrowserProfileRequest,
         ExhaustedSandboxClear, ExhaustedSandboxCleared, OperatorContext, OperatorPolicy,
         RecoverOutcome, RetireOutcome, VolumeDestruction, VolumeLifecycleRequest, VolumeRecovered,
         VolumeRetired,
     },
+    profiles::{BrowserProfiles, ProfileCommandError},
     volumes::{VolumeLifecycleError, VolumeMountError, WorkspaceVolumes},
 };
 
@@ -124,6 +126,8 @@ pub struct Service<S, C> {
     exec_audit: Arc<dyn ExecAuditSink>,
     lease_duration_ms: u64,
     volumes: Option<Arc<dyn WorkspaceVolumes>>,
+    /// The browser profile store the operator commands act on (#190).
+    profiles: OnceLock<Arc<dyn BrowserProfiles>>,
     /// The egress proxy, once attached. Until then no sandbox gets egress.
     egress: OnceLock<EgressAttachment>,
     issuer: GuestCredentialIssuer<C>,
@@ -165,6 +169,7 @@ impl<S: StateStore + 'static, C: Clock + Clone + 'static> Service<S, C> {
             exec_audit: parts.exec_audit,
             lease_duration_ms: parts.lease_duration_ms,
             volumes: parts.volumes,
+            profiles: OnceLock::new(),
             egress: OnceLock::new(),
             issuer,
             endpoints: Mutex::new(HashMap::new()),
@@ -205,6 +210,21 @@ impl<S: StateStore + 'static, C: Clock + Clone + 'static> Service<S, C> {
     #[must_use]
     pub const fn operators(&self) -> &OperatorPolicy {
         &self.operators
+    }
+
+    /// Attaches the browser profile store the operator profile commands act
+    /// on (#190), before the service serves.
+    ///
+    /// # Errors
+    ///
+    /// `Internal` when profiles are already attached.
+    pub fn attach_browser_profiles(
+        &self,
+        profiles: Arc<dyn BrowserProfiles>,
+    ) -> Result<(), ServiceError> {
+        self.profiles
+            .set(profiles)
+            .map_err(|_attached| ServiceError::internal())
     }
 
     /// Attaches the egress proxy, which guests reach at `proxy` (ADR-059).
@@ -1007,6 +1027,91 @@ impl<S: StateStore + 'static, C: Clock + Clone + 'static> Service<S, C> {
         })
     }
 
+    /// Operator command: deletes a workspace's browser profile, bound to its
+    /// profile ID, unless a browser session holds it (#190). The profile
+    /// never launches again under its key. The reply names the key to
+    /// destroy, and whether any other profile uses it.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::profile_command`]; `ProfileUnconfirmed` for another
+    /// workspace's profile ID, `ProfileHeld` while a session holds it, and
+    /// `Internal` when the key binding or the store is uncertain.
+    pub async fn delete_browser_profile(
+        &self,
+        operator: &OperatorContext,
+        request: &BrowserProfileRequest,
+    ) -> Result<BrowserProfileDeleted, ServiceError> {
+        let profiles =
+            self.profile_command(operator, request, OperatorOperation::DeleteBrowserProfile)?;
+        let deletion = profiles
+            .delete(&request.tenant, &request.workspace, &request.profile_id)
+            .await
+            .map_err(profile_error)?;
+        Ok(BrowserProfileDeleted {
+            version: ProtocolVersion::current(),
+            outcome: deletion.removal.into(),
+            key_name: deletion.key_name,
+            key_exclusive: deletion.key_exclusive,
+        })
+    }
+
+    /// Operator command: the deleted profile's key state. Only `purged`
+    /// means the key is gone. It changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::profile_command`]; `ProfileNotDeleted` for a profile
+    /// that is not deleted, and `Internal` for an uncertain answer.
+    pub async fn confirm_browser_profile_destroyed(
+        &self,
+        operator: &OperatorContext,
+        request: &BrowserProfileRequest,
+    ) -> Result<BrowserProfileDestruction, ServiceError> {
+        let profiles = self.profile_command(
+            operator,
+            request,
+            OperatorOperation::ConfirmBrowserProfileDestroyed,
+        )?;
+        let state = profiles
+            .confirm_destroyed(&request.tenant, &request.workspace, &request.profile_id)
+            .await
+            .map_err(profile_error)?;
+        Ok(BrowserProfileDestruction {
+            version: ProtocolVersion::current(),
+            key: state.into(),
+        })
+    }
+
+    /// Authorizes and audits one profile command, as [`Self::volume_command`]
+    /// does: `Forbidden` before any audit or effect, then the operator audit
+    /// event. A service without browser profiles has none, which is
+    /// `Internal`.
+    fn profile_command(
+        &self,
+        operator: &OperatorContext,
+        request: &BrowserProfileRequest,
+        operation: OperatorOperation,
+    ) -> Result<&dyn BrowserProfiles, ServiceError> {
+        if !self.operators.manages(operator, &request.tenant) {
+            return Err(ServiceError::new(ServiceErrorKind::Forbidden));
+        }
+        let profiles = self.profiles.get().ok_or(ServiceError::internal())?;
+        let audit = self
+            .operator_audit
+            .as_ref()
+            .ok_or(ServiceError::internal())?;
+        audit
+            .record(&OperatorAuditEvent::browser_profile(
+                operation,
+                operator.principal(),
+                request,
+                self.now_unix_ms()?,
+            ))
+            .map_err(|_error| ServiceError::internal())?;
+        Ok(profiles.as_ref())
+    }
+
     /// Authorizes and audits one volume command: `Forbidden` for a tenant
     /// the operator does not manage, before any audit or effect; then the
     /// operator audit event, without which it is `Internal`. A service
@@ -1140,6 +1245,16 @@ const fn volume_error(error: VolumeLifecycleError) -> ServiceError {
         VolumeLifecycleError::Unrecoverable => ServiceErrorKind::VolumeUnrecoverable,
         VolumeLifecycleError::Unverifiable => ServiceErrorKind::VolumeUnverifiable,
         VolumeLifecycleError::Unavailable => ServiceErrorKind::Internal,
+    })
+}
+
+const fn profile_error(error: ProfileCommandError) -> ServiceError {
+    ServiceError::new(match error {
+        ProfileCommandError::Invalid => ServiceErrorKind::InvalidRequest,
+        ProfileCommandError::Unconfirmed => ServiceErrorKind::ProfileUnconfirmed,
+        ProfileCommandError::Held => ServiceErrorKind::ProfileHeld,
+        ProfileCommandError::NotDeleted => ServiceErrorKind::ProfileNotDeleted,
+        ProfileCommandError::Unavailable => ServiceErrorKind::Internal,
     })
 }
 
