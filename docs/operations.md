@@ -267,6 +267,8 @@ Operator commands finish states that Tahiti deliberately leaves fail-closed
 | `POST /v1/operator/volumes/retire` | Quarantine a detached workspace volume so it never mounts again, before destroying it, or an abandoned one. It names the key to destroy. |
 | `POST /v1/operator/volumes/recover` | Return a retired volume to service while its disk and key are intact. |
 | `POST /v1/operator/volumes/confirm-destroyed` | Report a retired volume's key as `present`, `soft_deleted`, or `purged`. Only `purged` means its data is unrecoverable. See [`recovery.md`](recovery.md#destroying-or-recovering-a-workspace-volume). |
+| `POST /v1/operator/browser-profiles/delete` | Delete a workspace's browser profile that no browser session holds. It never launches again under its key. It names the key to destroy. |
+| `POST /v1/operator/browser-profiles/confirm-destroyed` | Report a deleted profile's key as `present`, `soft_deleted`, or `purged`. See [`recovery.md`](recovery.md#deleting-a-browser-profile). |
 
 ## Incident response
 

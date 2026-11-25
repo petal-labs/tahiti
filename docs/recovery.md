@@ -256,6 +256,67 @@ request is in the operator audit stream before it acts, and each decision
 is in the volume audit stream: `retire_authorized`, `recover_authorized`,
 `destruction_pending`, or `destruction_confirmed`.
 
+## Deleting a browser profile
+
+A browser profile holds a workspace's logins: cookies and site state. To
+delete one, an operator deletes the profile, destroys its key, and confirms
+the destruction (ADR-032, #190). The service never deletes a key itself.
+
+Each command is `POST /v1/operator/browser-profiles/<command>`, sent with an
+operator certificate (ADR-047), with this body:
+
+```json
+{
+  "version": {"major": 1, "minor": 7},
+  "tenant": "<tenant>",
+  "workspace": "<workspace>",
+  "profile_id": "<the profile's bprof_ ID>"
+}
+```
+
+The browser audit stream names each workspace's `profile_id`. The service
+refuses any other ID than the one derived from the tenant and workspace.
+
+1. **Delete it.** `delete` removes the profile's files. Under its current
+   key the profile never launches again. It refuses a profile any browser
+   session holds, in the service or another process on the store's root
+   (`409 lease_conflict`): stop the session first. The reply names the key:
+
+   ```json
+   {"version": {"major": 1, "minor": 7}, "outcome": "deleted", "key_name": "<key>", "key_exclusive": true}
+   ```
+
+   `already_deleted` means it was deleted before, and `already_absent` that
+   it never had files; either way it is closed to its key. **Stop if
+   `key_exclusive` is `false`.** Another workspace's profile uses the same
+   key, and destroying it destroys that profile's key too.
+2. **Delete the key** with your own credentials, not the service's:
+
+   ```sh
+   az keyvault key delete --vault-name <vault> --name <key>
+   ```
+
+3. **Confirm the destruction.** `confirm-destroyed` reports the key as
+   `present`, `soft_deleted`, or `purged`, with the same meanings as for a
+   workspace volume. It refuses a profile that is not deleted
+   (`409 lease_conflict`). An uncertain answer from Key Vault, or a binding
+   that changed since the deletion, is `500 internal`, never `purged`.
+   Keep the workspace's `browser_profiles` binding in the key catalog until
+   the key is `purged`: the confirmation reads it.
+4. **Remove the binding** once the key is `purged`. Binding the workspace
+   to a new key later starts a new, empty profile.
+
+What `purged` proves: no key can read the profile's files again. The files
+themselves are already deleted. While every profile shares one store
+volume, the blocks they occupied stay protected by the store volume's own
+key until that volume is destroyed. Destroy the store volume too if that
+residue matters. Per-profile volumes are #195.
+
+Both commands are idempotent, and both refuse a tenant the operator does not
+manage (`403 forbidden`). Every request is in the operator audit stream,
+with the profile ID, before it acts. A delete that stops part-way leaves a
+profile that never launches; repeating `delete` finishes it.
+
 ## Recovering from a refused lease state
 
 The service refuses to start on lease state that another manager holds, or

@@ -16,6 +16,7 @@ mod guest;
 mod http;
 mod identity;
 mod operator;
+mod profiles;
 mod server;
 mod service;
 mod startup;
@@ -28,7 +29,7 @@ pub use audit::{
     OperatorAuditSink, OperatorOperation,
 };
 pub use config::{
-    AuditPaths, CONFIG_VERSION, ConfigError, EgressSettings, MAX_CONFIG_BYTES,
+    AuditPaths, BrowserProfilePaths, CONFIG_VERSION, ConfigError, EgressSettings, MAX_CONFIG_BYTES,
     MAX_EGRESS_RULES_PER_IDENTITY, MAX_IDENTITIES, MAX_RECONCILE_INTERVAL_MS,
     MIN_LEASE_DURATION_MS, MIN_RECONCILE_INTERVAL_MS, OperatorSettings, ServiceConfig,
     StateAnchorSettings, TlsPaths, WorkspaceVolumePaths,
@@ -38,9 +39,13 @@ pub use error::{ServiceError, ServiceErrorKind};
 pub use guest::{DeliveryError, DeliveryFuture, GuestDelivery, NoGuestHelper};
 pub use identity::IdentityPolicy;
 pub use operator::{
-    ClearOutcome, ExhaustedSandboxClear, ExhaustedSandboxCleared, KeyState, MAX_OPERATOR_TENANTS,
-    MAX_OPERATORS, OperatorBinding, OperatorContext, OperatorPolicy, RecoverOutcome, RetireOutcome,
-    VolumeDestruction, VolumeLifecycleRequest, VolumeRecovered, VolumeRetired,
+    BrowserProfileDeleted, BrowserProfileDestruction, BrowserProfileRequest, ClearOutcome,
+    ExhaustedSandboxClear, ExhaustedSandboxCleared, KeyState, MAX_OPERATOR_TENANTS, MAX_OPERATORS,
+    OperatorBinding, OperatorContext, OperatorPolicy, ProfileOutcome, RecoverOutcome,
+    RetireOutcome, VolumeDestruction, VolumeLifecycleRequest, VolumeRecovered, VolumeRetired,
+};
+pub use profiles::{
+    BrowserProfiles, ManagedProfiles, ProfileCommandError, ProfileDeletion, ProfileFuture,
 };
 pub use server::{
     HANDSHAKE_TIMEOUT, HEADER_TIMEOUT, MAX_CONNECTIONS, REQUEST_TIMEOUT, TlsError,

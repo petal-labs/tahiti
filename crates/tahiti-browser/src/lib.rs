@@ -50,8 +50,8 @@ pub use model::{BrowserElementId, BrowserProfileKeyReference, BrowserSessionId, 
 pub use navigation::{MAX_NAVIGATION_URL_BYTES, NavigationUrl};
 pub use profile::{
     BrowserProfileKeyProvider, BrowserProfileRecord, BrowserProfileStore, LocalBrowserProfileStore,
-    MemoryBrowserProfileKeyProvider, ProfileKeyError, ProfileMount, ProfileStoreError,
-    ProfileStoreErrorCode,
+    MemoryBrowserProfileKeyProvider, ProfileKeyBinding, ProfileKeyDestruction, ProfileKeyError,
+    ProfileMount, ProfileRemoval, ProfileStoreError, ProfileStoreErrorCode, browser_profile_id,
 };
 pub use snapshot::{
     AccessibilitySnapshot, MAX_SNAPSHOT_DEPTH, MAX_SNAPSHOT_INPUT_NODES, MAX_SNAPSHOT_NAME_BYTES,

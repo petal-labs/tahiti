@@ -4,8 +4,9 @@ use std::{ffi::OsString, io::Write as _, path::PathBuf, process::ExitCode, sync:
 
 use rustls_pki_types::{CertificateDer, pem::PemObject as _};
 use tahiti::{
-    FileRuntimeAuditSink, ManagedVolumes, ServiceConfig, StartupError, StateAnchorSettings,
-    WorkspaceVolumePaths, WorkspaceVolumes, prepare,
+    BrowserProfilePaths, BrowserProfiles, FileRuntimeAuditSink, ManagedProfiles, ManagedVolumes,
+    ServiceConfig, StartupError, StateAnchorSettings, WorkspaceVolumePaths, WorkspaceVolumes,
+    prepare,
 };
 use tahiti_azure::{
     BlobContainer, BlobName, BlobStateAnchor, KEY_VAULT_SCOPE, KeyCatalog, KeyVaultClient,
@@ -15,6 +16,7 @@ use tahiti_azure_disk::{
     AzureDiskConfig, AzureDiskVolumeBackend, DiskCatalog, MAX_DISK_CATALOG_BYTES, RecordKey,
     workspace_claim,
 };
+use tahiti_browser::LocalBrowserProfileStore;
 use tahiti_driver_k8s::{KubernetesDriverConfig, KubernetesSandboxDriver};
 use tahiti_manager::{StateAnchor, SystemClock};
 use tahiti_workspace::{FileVolumeAuditSink, WorkspaceVolumeManager};
@@ -34,6 +36,8 @@ enum Failure {
     /// Production needs the lease state's rollback anchor (#146), and it
     /// could not be set up.
     StateAnchor,
+    /// The browser profile store (#190) could not be set up.
+    BrowserProfiles,
     Startup(StartupError),
     Listener,
 }
@@ -49,6 +53,7 @@ impl std::fmt::Display for Failure {
             Self::StateAnchor => {
                 formatter.write_str("the lease state's rollback anchor is unavailable")
             }
+            Self::BrowserProfiles => formatter.write_str("browser profiles are unavailable"),
             Self::Startup(error) => std::fmt::Display::fmt(error, formatter),
             Self::Listener => formatter.write_str("the listen address is unavailable"),
         }
@@ -117,12 +122,24 @@ async fn run(path: PathBuf) -> Result<(), Failure> {
         None if driver.runtime_profile().is_production() => return Err(Failure::StateAnchor),
         None => None,
     };
+    // The browser profile store the operator commands act on (#190).
+    let profiles = match (config.browser_profiles(), config.workspace_volumes()) {
+        (Some(store), Some(keys)) => Some(browser_profiles(store, keys)?),
+        (Some(_store), None) => return Err(Failure::BrowserProfiles),
+        (None, _keys) => None,
+    };
     // Each leased sandbox runs its guest helper, which the driver delivers
     // credentials to and finds (ADR-058).
     let driver = Arc::new(driver);
     let prepared = prepare(config, Arc::clone(&driver) as _, driver, volumes, anchor)
         .await
         .map_err(Failure::Startup)?;
+    if let Some(profiles) = profiles {
+        prepared
+            .service
+            .attach_browser_profiles(profiles)
+            .map_err(|_error| Failure::BrowserProfiles)?;
+    }
     let listener = TcpListener::bind(prepared.listen)
         .await
         .map_err(|_error| Failure::Listener)?;
@@ -185,13 +202,9 @@ fn state_anchor(settings: &StateAnchorSettings) -> Result<Arc<dyn StateAnchor>, 
     Ok(Arc::new(anchor))
 }
 
-/// The Azure Disk workspace volumes (ADR-056, ADR-057): keys resolved
-/// through AKS workload identity and Key Vault, and claims in the sandbox
-/// namespace, which is the only namespace a sandbox can mount one from.
-fn workspace_volumes(
-    paths: &WorkspaceVolumePaths,
-    namespace: &str,
-) -> Result<Arc<dyn WorkspaceVolumes>, Failure> {
+/// The key catalog's keys, resolved through AKS workload identity and Key
+/// Vault.
+fn key_provider(paths: &WorkspaceVolumePaths) -> Result<KeyVaultKeyProvider, Failure> {
     const MAX_ROOTS_BYTES: usize = 1_048_576;
     let roots: Vec<CertificateDer<'static>> =
         CertificateDer::pem_slice_iter(&read(&paths.roots, MAX_ROOTS_BYTES)?)
@@ -207,7 +220,29 @@ fn workspace_volumes(
     .map_err(|_error| Failure::Volumes)?;
     let vault = KeyVaultClient::new(keys.vault(), &roots, Arc::new(identity))
         .map_err(|_error| Failure::Volumes)?;
-    let keys = KeyVaultKeyProvider::new(vault, keys).map_err(|_error| Failure::Volumes)?;
+    KeyVaultKeyProvider::new(vault, keys).map_err(|_error| Failure::Volumes)
+}
+
+/// The browser profile store (ADR-032, #190), on its dedicated mount, with
+/// each profile's key from the catalog's `browser_profiles` section.
+fn browser_profiles(
+    store: &BrowserProfilePaths,
+    keys: &WorkspaceVolumePaths,
+) -> Result<Arc<dyn BrowserProfiles>, Failure> {
+    let keys = key_provider(keys).map_err(|_failure| Failure::BrowserProfiles)?;
+    let store =
+        LocalBrowserProfileStore::new(&store.root).map_err(|_error| Failure::BrowserProfiles)?;
+    Ok(Arc::new(ManagedProfiles::new(Arc::new(store), keys)))
+}
+
+/// The Azure Disk workspace volumes (ADR-056, ADR-057): keys resolved
+/// through AKS workload identity and Key Vault, and claims in the sandbox
+/// namespace, which is the only namespace a sandbox can mount one from.
+fn workspace_volumes(
+    paths: &WorkspaceVolumePaths,
+    namespace: &str,
+) -> Result<Arc<dyn WorkspaceVolumes>, Failure> {
+    let keys = key_provider(paths)?;
     let disks = DiskCatalog::from_json(&read(&paths.disk_catalog, MAX_DISK_CATALOG_BYTES)?)
         .map_err(|_error| Failure::Volumes)?;
     if disks.namespace() != namespace {

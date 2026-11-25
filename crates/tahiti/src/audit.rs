@@ -208,11 +208,14 @@ pub enum OperatorOperation {
     RetireVolume,
     RecoverVolume,
     ConfirmVolumeDestroyed,
+    DeleteBrowserProfile,
+    ConfirmBrowserProfileDestroyed,
 }
 
 /// One authorized operator command, recorded before it acts. It names the
 /// operator, and the resource by tenant and workspace, the sandbox and
-/// lease for a sandbox command, and the UID the operator confirmed.
+/// lease for a sandbox command, and the UID the operator confirmed: a
+/// volume's claim UID, or a browser profile's ID.
 #[derive(Clone, Eq, PartialEq, Serialize)]
 pub struct OperatorAuditEvent {
     version: u16,
@@ -263,6 +266,25 @@ impl OperatorAuditEvent {
             sandbox_id: None,
             lease_id: None,
             resource_uid: Some(request.resource_uid.clone()),
+            recorded_at_unix_ms,
+        }
+    }
+
+    pub(crate) fn browser_profile(
+        operation: OperatorOperation,
+        principal: &str,
+        request: &crate::operator::BrowserProfileRequest,
+        recorded_at_unix_ms: u64,
+    ) -> Self {
+        Self {
+            version: OPERATOR_AUDIT_VERSION,
+            operation,
+            principal: principal.to_owned(),
+            tenant: request.tenant.clone(),
+            workspace: request.workspace.clone(),
+            sandbox_id: None,
+            lease_id: None,
+            resource_uid: Some(request.profile_id.clone()),
             recorded_at_unix_ms,
         }
     }
