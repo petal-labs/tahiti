@@ -72,4 +72,13 @@ run_exact browser_broker unencrypted_abandoned_or_relabelled_profiles_never_laun
 # Measured overhead with loose regression ceilings; prints phase6-overhead lines.
 run_exact phase6_live real_chromium_browser_overhead_is_measured_and_bounded
 
+# The production-runtime benchmark (#108) never measures a substitute: it
+# refuses any runtime but Kata, any storage but the attested kind, and a
+# silent fallback to another filesystem.
+run_exact profile_storage_live the_benchmark_runs_only_on_kata_with_the_attested_storage
+run_exact profile_storage_live the_benchmark_refuses_any_runtime_but_kata
+run_exact profile_storage_live the_benchmark_refuses_any_storage_but_the_production_class
+run_exact profile_storage_live the_benchmark_never_falls_back_to_another_filesystem
+run_exact profile_storage_live the_benchmark_refuses_a_missing_or_malformed_attestation
+
 printf 'Phase 6 exit gate passed\n'

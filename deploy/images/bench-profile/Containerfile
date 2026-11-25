@@ -1,0 +1,28 @@
+# Browser profile-storage benchmark image for
+# scripts/benchmark-profile-storage.sh (#108): Debian's Chromium and the
+# tahiti-browser profile_storage_live test binary, which runs the Phase 6
+# overhead benchmark against the pod's profile mount. The pod idles until the
+# script execs the benchmark. Build from the repository root at the commit
+# being measured:
+#   docker build -f deploy/images/bench-profile/Containerfile \
+#     --build-arg TAHITI_COMMIT="$(git rev-parse HEAD)" -t <registry>/tahiti-bench-profile .
+FROM docker.io/library/rust:1.100.0-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea AS build
+WORKDIR /src
+COPY . .
+RUN cargo test --locked --release -p tahiti-browser --features test-fixtures \
+      --test profile_storage_live --no-run 2>&1 | tee /tmp/build.log \
+  && binary="$(sed -n 's/^ *Executable .*(\(.*\))$/\1/p' /tmp/build.log)" \
+  && test -x "${binary}" \
+  && cp "${binary}" /tahiti-profile-bench
+
+FROM docker.io/library/debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc
+ARG TAHITI_COMMIT
+RUN test -n "${TAHITI_COMMIT}" \
+  && apt-get update \
+  && apt-get install -y --no-install-recommends chromium \
+  && rm -rf /var/lib/apt/lists/* \
+  && printf '%s\n' "${TAHITI_COMMIT}" >/etc/tahiti-commit
+COPY --from=build /tahiti-profile-bench /usr/local/bin/tahiti-profile-bench
+USER 65532:65532
+ENV TAHITI_CHROMIUM=/usr/bin/chromium TAHITI_REQUIRE_CHROMIUM=1
+ENTRYPOINT ["/bin/sleep", "infinity"]

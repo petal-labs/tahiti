@@ -4,6 +4,8 @@
 //! proxy's upstream connector dials the local server in their place).
 #![allow(dead_code)]
 
+pub mod overhead;
+
 use std::{
     convert::Infallible,
     fs,
@@ -124,6 +126,16 @@ pub struct Site {
 
 impl Site {
     pub async fn start() -> Self {
+        let mut key = [0_u8; 32];
+        getrandom::getrandom(&mut key).expect("site session key");
+        Self::start_with_key(key).await
+    }
+
+    /// A site that accepts every session issued under `key`, by this process
+    /// or an earlier one. A session stays valid across a restart of the site
+    /// as long as the browser kept its cookie.
+    pub async fn start_with_key(key: [u8; 32]) -> Self {
+        let key = Arc::new(key);
         let authority_key = rcgen::KeyPair::generate().expect("key");
         let mut authority = rcgen::CertificateParams::default();
         authority.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
@@ -163,6 +175,7 @@ impl Site {
                 let acceptor = acceptor.clone();
                 let recorded = recorded.clone();
                 let session_log = session_log.clone();
+                let key = key.clone();
                 tokio::spawn(async move {
                     let Ok(tls) = acceptor.accept(stream).await else {
                         return;
@@ -170,11 +183,12 @@ impl Site {
                     let service = service_fn(move |request: Request<Incoming>| {
                         let recorded = recorded.clone();
                         let session_log = session_log.clone();
+                        let key = key.clone();
                         async move {
                             if request.uri().path() == "/trickle.bin" {
                                 return Ok::<_, Infallible>(trickle());
                             }
-                            Ok(route(request, &recorded, &session_log)
+                            Ok(route(request, &recorded, &session_log, &key)
                                 .await
                                 .map(BodyExt::boxed))
                         }
@@ -217,6 +231,7 @@ pub async fn route(
     request: Request<Incoming>,
     hits: &Mutex<Vec<Hit>>,
     sessions: &Mutex<Vec<String>>,
+    key: &[u8; 32],
 ) -> Response<Full<Bytes>> {
     let cookie = request
         .headers()
@@ -252,14 +267,15 @@ pub async fn route(
             usize::try_from(LIVE_MAX_DOWNLOAD * 2)
                 .expect("size")
         ]),
-        ("POST", "/session") => {
-            sign_in(&hits.lock().expect("hits").last().expect("hit").3, sessions)
-        }
+        ("POST", "/session") => sign_in(
+            &hits.lock().expect("hits").last().expect("hit").3,
+            sessions,
+            key,
+        ),
         ("GET", "/account") => {
-            let signed_in = sessions.lock().expect("sessions").iter().any(|session| {
-                cookie
-                    .split("; ")
-                    .any(|pair| pair == format!("sid={session}"))
+            let signed_in = cookie.split("; ").any(|pair| {
+                pair.strip_prefix("sid=")
+                    .is_some_and(|session| session_is_valid(key, session))
             });
             html(if signed_in {
                 "<!doctype html><title>Account</title><main><h1>Signed in as ada</h1></main>"
@@ -431,7 +447,31 @@ pub fn form_fields(body: &str) -> Vec<(String, String)> {
 
 static NEXT_SESSION: AtomicUsize = AtomicUsize::new(1);
 
-fn sign_in(body: &str, sessions: &Mutex<Vec<String>>) -> Response<Full<Bytes>> {
+/// The tag that binds a session nonce to the site's key.
+fn session_tag(key: &[u8; 32], nonce: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::new()
+        .chain_update(b"tahiti-test-site-session-v1")
+        .chain_update(key)
+        .chain_update(nonce.as_bytes())
+        .finalize();
+    digest[..16]
+        .iter()
+        .fold(String::with_capacity(32), |mut hex, byte| {
+            use std::fmt::Write as _;
+            let _infallible = write!(hex, "{byte:02x}");
+            hex
+        })
+}
+
+/// A session is `<nonce><tag>`: 32 hex digits each.
+fn session_is_valid(key: &[u8; 32], session: &str) -> bool {
+    session.len() == 64
+        && session.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && session_tag(key, &session[..32]) == session[32..]
+}
+
+fn sign_in(body: &str, sessions: &Mutex<Vec<String>>, key: &[u8; 32]) -> Response<Full<Bytes>> {
     let fields = form_fields(body);
     let field = |name: &str| {
         fields
@@ -448,11 +488,12 @@ fn sign_in(body: &str, sessions: &Mutex<Vec<String>>) -> Response<Full<Bytes>> {
             )))
             .expect("response");
     }
-    let session = format!(
+    let nonce = format!(
         "{:016x}{:016x}",
         std::process::id(),
         NEXT_SESSION.fetch_add(1, Ordering::Relaxed)
     );
+    let session = format!("{nonce}{}", session_tag(key, &nonce));
     sessions.lock().expect("sessions").push(session.clone());
     Response::builder()
         .status(StatusCode::SEE_OTHER)
@@ -560,6 +601,23 @@ impl OAuthTokenResolver for LiveLoginResolver {
     }
 }
 
+/// Where a live harness keeps its browser profiles.
+pub enum ProfileRoot {
+    /// Removed when the harness is dropped.
+    Temporary(TestDirectory),
+    /// An existing, canonical directory the harness never removes.
+    Retained(PathBuf),
+}
+
+impl ProfileRoot {
+    pub fn path(&self) -> &std::path::Path {
+        match self {
+            Self::Temporary(directory) => &directory.0,
+            Self::Retained(path) => path,
+        }
+    }
+}
+
 pub struct Live {
     pub broker: LiveBroker,
     pub owner: AuthorizationContext,
@@ -573,7 +631,7 @@ pub struct Live {
     ledger: Arc<LiveLedger>,
     /// Every serialized broker response, for secret sweeps.
     surfaces: Mutex<Vec<String>>,
-    directory: TestDirectory,
+    profile_root: ProfileRoot,
     downloads_directory: TestDirectory,
     pub scanner: MemoryArtifactScanner,
     pub artifacts: MemoryArtifactStore,
@@ -589,6 +647,24 @@ impl Live {
         executable: PathBuf,
         policy: ResolvingPolicy,
         options: ProxyOptions,
+    ) -> Self {
+        Self::start_on(
+            runtime,
+            executable,
+            policy,
+            options,
+            ProfileRoot::Temporary(TestDirectory::new()),
+        )
+    }
+
+    /// Starts on `profile_root`, which outlives this harness when it is
+    /// `Retained`, so a later process can reopen the same profiles.
+    pub fn start_on(
+        runtime: &Runtime,
+        executable: PathBuf,
+        policy: ResolvingPolicy,
+        options: ProxyOptions,
+        profile_root: ProfileRoot,
     ) -> Self {
         let manager =
             Arc::new(LeaseManager::open(MemoryStateStore::new(), SystemClock).expect("manager"));
@@ -627,12 +703,11 @@ impl Live {
             .expect("lease");
         let peer = leased_peer(&manager);
         let (authorizer, ledger, broker_audit, approval_audit) = autofill_pipeline(&manager);
-        let directory = TestDirectory::new();
         let (downloads, downloads_directory, scanner, artifacts, artifact_audit) = live_downloads();
         let browser_audit = Arc::new(MemoryBrowserAuditSink::new());
         let broker = BrowserBroker::new(
             ChromiumLauncher::new(executable, Duration::from_secs(30)).expect("launcher"),
-            LocalBrowserProfileStore::new(&directory.0).expect("store"),
+            LocalBrowserProfileStore::new(profile_root.path()).expect("store"),
             live_profile_keys(),
             SystemClock,
             browser_audit.clone(),
@@ -671,7 +746,7 @@ impl Live {
             authorizer,
             ledger,
             surfaces: Mutex::new(Vec::new()),
-            directory,
+            profile_root,
             downloads_directory,
             scanner,
             artifacts,
@@ -736,7 +811,7 @@ impl Live {
 
     /// The broker's profile store root; nothing else holds browser state.
     pub fn profile_root(&self) -> &std::path::Path {
-        &self.directory.0
+        self.profile_root.path()
     }
 
     pub fn handle(

@@ -1,0 +1,205 @@
+{
+  "schema_version": 1,
+  "issue": 108,
+  "captured_at": "2026-11-25T00:37:47Z",
+  "commit": "7e7916d13510166a964865f3c78360991a143613",
+  "passed": true,
+  "runtime_class": {
+    "name": "kata-qemu",
+    "handler": "kata-qemu",
+    "overhead": {
+      "cpu": "250m",
+      "memory": "320Mi"
+    }
+  },
+  "node": {
+    "kernelVersion": "6.8.0-1073-azure",
+    "containerRuntimeVersion": "containerd://2.3.7-4",
+    "kubeletVersion": "v1.36.5",
+    "osImage": "Ubuntu 24.04.5 LTS",
+    "architecture": "amd64"
+  },
+  "guest_kernel": "6.18.56",
+  "chromium": "Chromium 156.0.8078.108 ",
+  "storage_class": {
+    "name": "tahiti-profile",
+    "provisioner": "disk.csi.azure.com",
+    "customer_managed_key": true,
+    "sku": "StandardSSD_LRS",
+    "binding": "WaitForFirstConsumer",
+    "reclaim": "Retain"
+  },
+  "runs": 10,
+  "results": {
+    "encrypted-volume": {
+      "profile_storage": {
+        "storage": "encrypted-volume",
+        "storage_class": "tahiti-profile",
+        "filesystem": "virtiofs"
+      },
+      "bare_launch": {
+        "runs": 10,
+        "p50_ms": 2072,
+        "p95_ms": 2335
+      },
+      "cold_start": {
+        "runs": 10,
+        "p50_ms": 2316,
+        "p95_ms": 2502
+      },
+      "broker_cold_overhead": {
+        "p50_ms": 243
+      },
+      "warm_start": {
+        "runs": 10,
+        "p50_ms": 1208,
+        "p95_ms": 1362
+      },
+      "idle_rss": {
+        "kib": 732928
+      },
+      "idle_pss": {
+        "kib": 359648
+      },
+      "profile_growth": {
+        "first_session_kib": 2539,
+        "after_11_sessions_kib": 2635
+      },
+      "navigate": {
+        "runs": 10,
+        "p50_ms": 73,
+        "p95_ms": 92
+      },
+      "snapshot": {
+        "runs": 10,
+        "p50_ms": 5,
+        "p95_ms": 7
+      },
+      "action": {
+        "runs": 10,
+        "p50_ms": 428,
+        "p95_ms": 443
+      },
+      "login_retention": {
+        "retained": 10,
+        "runs": 10
+      }
+    },
+    "tmpfs": {
+      "profile_storage": {
+        "storage": "tmpfs",
+        "storage_class": "none",
+        "filesystem": "tmpfs"
+      },
+      "bare_launch": {
+        "runs": 10,
+        "p50_ms": 1130,
+        "p95_ms": 1334
+      },
+      "cold_start": {
+        "runs": 10,
+        "p50_ms": 1187,
+        "p95_ms": 1282
+      },
+      "broker_cold_overhead": {
+        "p50_ms": 57
+      },
+      "warm_start": {
+        "runs": 10,
+        "p50_ms": 1277,
+        "p95_ms": 1706
+      },
+      "idle_rss": {
+        "kib": 736268
+      },
+      "idle_pss": {
+        "kib": 360759
+      },
+      "profile_growth": {
+        "first_session_kib": 2539,
+        "after_11_sessions_kib": 2659
+      },
+      "navigate": {
+        "runs": 10,
+        "p50_ms": 42,
+        "p95_ms": 67
+      },
+      "snapshot": {
+        "runs": 10,
+        "p50_ms": 5,
+        "p95_ms": 21
+      },
+      "action": {
+        "runs": 10,
+        "p50_ms": 427,
+        "p95_ms": 436
+      },
+      "login_retention": {
+        "retained": 10,
+        "runs": 10
+      }
+    }
+  },
+  "pod_start_ms": {
+    "volume_first_attach": 15736,
+    "volume_attach": {
+      "samples": 10,
+      "p50": 25139,
+      "p95": 26800
+    },
+    "tmpfs": {
+      "samples": 10,
+      "p50": 3010,
+      "p95": 3116
+    },
+    "attach_overhead_p50": 22129
+  },
+  "restart_login_retention": {
+    "retained": 10,
+    "restarts": 10,
+    "alternating_nodes": true
+  },
+  "reproduction": "TAHITI_BENCH_RUNS=10 ./scripts/benchmark-profile-storage.sh <exact-kube-context> tahiti-bench <bench-profile image@sha256:...> tahiti-profile <evidence.json>",
+  "image": "deploy/images/bench-profile, built by ACR at this commit for linux/amd64 and digest-pinned; /etc/tahiti-commit matched the commit",
+  "environment": {
+    "provider": "azure",
+    "region": "westus2",
+    "lifetime": "a resource group created for the run and deleted after it",
+    "aks": {
+      "kubernetes": "v1.36.5",
+      "network_plugin": "kubenet",
+      "system_pool": "1 x Standard_D2s_v5",
+      "sandbox_pool": "2 x Standard_D4s_v5 (amd64, nested virtualization), tainted tahiti.dev/sandbox=true:NoSchedule and labelled katacontainers.io/kata-runtime-host=true"
+    },
+    "kata": "kata-deploy chart 4.3.1, checksum-verified and image-pinned as deploy/cluster/install-addons.sh pins it, on the sandbox nodes only",
+    "network_baseline": "deploy/node/install-sandbox-deny.sh on each sandbox node, which reported Baseline loaded and verified before the node was labelled tahiti.dev/network-baseline=v1",
+    "key_vault": "RBAC, soft delete, purge protection, 7-day retention; an RSA 3072 key used only for browser profiles",
+    "disk_encryption_set": "EncryptionAtRestWithCustomerKey over that key, with Key Vault Crypto Service Encryption User; the cluster identity has Reader on the set",
+    "pod": "kata-qemu, non-root 65532, fsGroup 65532 with fsGroupChangePolicy OnRootMismatch, RuntimeDefault seccomp, read-only root, all capabilities dropped, no service account token; requests 1 CPU and 2 GiB, limits 2 CPU and 4 GiB; /dev/shm a 512 MiB memory emptyDir",
+    "tmpfs_profile": "emptyDir medium Memory, sizeLimit 1Gi, mounted as tmpfs inside the guest",
+    "encrypted_profile": "a ReadWriteOncePod claim of 4 GiB on tahiti-profile, mounted into the guest over virtio-fs"
+  },
+  "method": {
+    "benchmark": "the Phase 6 overhead benchmark (crates/tahiti-browser/tests/support/overhead.rs) with every profile on the pod mount, once per storage kind on the same node",
+    "volume_first_attach": "create to a writable profile mount for the first pod of a new claim: disk provisioning and the first attach",
+    "volume_attach": "create to a writable profile mount for each restart, every restart on the other node, so each waits for the disk to detach from the previous VM and attach to a new one",
+    "tmpfs": "create to a writable profile mount for a tmpfs pod, alternating nodes after both nodes had pulled the image; the Kata VM start every attach sample also pays",
+    "restart_login_retention": "one sign-in pod, then each restart a new pod on the other node that opens the account page without signing in"
+  },
+  "cross_checks": {
+    "azure_disks": "both claims the run created were EncryptionAtRestWithCustomerKey through this run's Disk Encryption Set, whose active key was the vault key",
+    "guest_kernel_differs_from_node": true,
+    "negative_control": "a check with a different site key reports retained=0 and fails, so retention is not vacuous",
+    "left_after_run": "no pods, claims, or volumes"
+  },
+  "earlier_run": {
+    "commit": "85bf638da6460524b2e30d26590550106299b07a",
+    "note": "same cluster, same results within noise (cold start 2426 ms encrypted vs 1129 ms tmpfs at p50, attach p50 23947 ms, 10 of 10 restarts retained). Two script defects were fixed before this run: the first measurement line was not recorded, and the tmpfs p95 (14050 ms) included the second node pulling the image."
+  },
+  "teardown": {
+    "resource_group_deleted": true,
+    "node_resource_group_deleted": true,
+    "key_vault": "soft-deleted under purge protection; it purges itself when the 7-day retention ends",
+    "kubeconfig_deleted": true
+  }
+}
