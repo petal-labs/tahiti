@@ -163,13 +163,104 @@ The test enforces loose ceilings that catch gross regressions:
 - a profile under 256 MiB;
 - every restart keeps the login.
 
-### Not yet measured
+### On the production runtime
 
-ADR-032 also asks to compare the encrypted profile volume against an
-ephemeral tmpfs profile on the production runtime (Kata, ADR-005) and storage
-class, and to measure volume attach time. Neither that runtime nor that
-storage class is available to this gate, which measures the local directory
-profile store on the CI runner and a developer machine. Those comparisons
-must be recorded with the runtime, storage class, Chromium version, and
-commit when the production runtime is available. Until then, the numbers
-above are the evidence that the broker itself adds no material overhead.
+`scripts/benchmark-profile-storage.sh` (#108) runs the same benchmark, with
+the same `phase6-overhead` lines and `TAHITI_BENCH_RUNS`, inside a Kata VM
+(ADR-005). It compares two places for every profile: an encrypted
+per-workspace volume on the production storage class, and an ephemeral tmpfs
+profile. It also measures pod start to a usable profile mount, and login
+retention across restarts on new compute. The record is
+`runtime/evidence/azure-2026-11-25-profile-storage.json`.
+
+Reproduce it on a dedicated cluster with two Kata sandbox nodes that carry
+the network baseline, and an Azure Disk storage class whose
+`diskEncryptionSetID` names a customer-managed key:
+
+```sh
+docker build -f deploy/images/bench-profile/Containerfile \
+  --build-arg TAHITI_COMMIT="$(git rev-parse HEAD)" -t <registry>/tahiti-bench-profile .
+TAHITI_BENCH_RUNS=10 ./scripts/benchmark-profile-storage.sh <exact-kube-context> tahiti-bench \
+  <registry>/tahiti-bench-profile@sha256:<digest> <storage class> <evidence.json>
+```
+
+The benchmark refuses to run, and never measures a substitute, when:
+- the kube context cannot be pinned, or the image is not pinned by digest;
+- `kata-qemu` is missing or backed by another handler;
+- the storage class is not Azure Disk with a customer-managed key;
+- there are fewer than two attested Kata nodes;
+- the working tree is not clean, or the image was not built from the commit.
+
+Nothing is created before those checks pass
+(`tests/profile_storage_refusal_fixture.sh` proves it with a fake `kubectl`).
+Inside each pod, `profile_storage_live` checks again before it measures. The
+API's attestation must name Kata and the production class, the guest's kernel
+must differ from the node's, and the profile root must be its own mount of the
+attested kind: tmpfs for tmpfs, and never tmpfs, ramfs, or overlay for the
+volume. So a fallback to the container's root filesystem is refused.
+
+Environment for the recorded run:
+
+| | |
+| --- | --- |
+| Commit | `7e7916d13510166a964865f3c78360991a143613` |
+| Runtime | Kata 4.3.1, `kata-qemu` handler, pod overhead 250m CPU and 320 MiB; guest kernel 6.18.56 |
+| Nodes | AKS v1.36.5, 2 × `Standard_D4s_v5` (amd64), host kernel 6.8.0-1073-azure, containerd 2.3.7 |
+| Storage class | `tahiti-profile`: `disk.csi.azure.com`, `StandardSSD_LRS`, customer-managed key through a Disk Encryption Set, `Retain`, `WaitForFirstConsumer`; seen in the guest as `virtiofs` |
+| tmpfs profile | `emptyDir` with `medium: Memory`; seen in the guest as `tmpfs` |
+| Chromium | Debian Chromium 156.0.8078.108 |
+| Runs | `TAHITI_BENCH_RUNS=10` |
+
+| Metric | Encrypted volume | tmpfs |
+| --- | --- | --- |
+| `bare_launch` p50 / p95 | 2072 / 2335 ms | 1130 / 1334 ms |
+| `cold_start` p50 / p95 | 2316 / 2502 ms | 1187 / 1282 ms |
+| `broker_cold_overhead` p50 | 243 ms | 57 ms |
+| `warm_start` p50 / p95 | 1208 / 1362 ms | 1277 / 1706 ms |
+| `idle_rss` | 716 MiB | 719 MiB |
+| `idle_pss` | 351 MiB | 352 MiB |
+| `profile_growth` | 2.5 MiB after 1, 2.6 MiB after 11 sessions | 2.5 MiB after 1, 2.6 MiB after 11 sessions |
+| `navigate` p50 / p95 | 73 / 92 ms | 42 / 67 ms |
+| `snapshot` p50 / p95 | 5 / 7 ms | 5 / 21 ms |
+| `action` p50 / p95 | 428 / 443 ms | 427 / 436 ms |
+| `login_retention` (session restarts) | 10 of 10 | 10 of 10 |
+
+| Pod start to a writable profile mount | Samples | p50 | p95 |
+| --- | --- | --- | --- |
+| tmpfs profile, a new Kata VM | 10 | 3.0 s | 3.1 s |
+| Encrypted volume, restart on the other node | 10 | 25.1 s | 26.8 s |
+| Encrypted volume, first pod of a new claim | 1 | 15.7 s | |
+
+Login retention across restarts on the encrypted volume was 10 of 10. The
+first pod signed in, and each of 10 restarts was a new pod on the other node.
+Each opened the account page without signing in and was still signed in. The
+site checks sessions by key, so a pod given a different key is not signed in;
+that negative control fails as it should.
+
+How to read these numbers:
+- **The volume costs about a second, once.** A cold start on the encrypted
+  volume is about 1.1 s slower than on tmpfs at p50, and most of that is
+  Chromium creating a new profile over virtio-fs (`bare_launch` shows the
+  same gap with no broker). A warm start on a retained profile is no slower.
+  Memory, profile growth, snapshots, and typed actions are the same within
+  noise. Navigation is about 30 ms slower.
+- **Attach time is the real cost.** A restart on new compute waits for the
+  disk to detach from the old VM and attach to the new one: about 22 s more
+  than a tmpfs pod at p50. A new claim's first attach is faster, about 16 s,
+  because there is nothing to detach. This is paid once per sandbox start,
+  not per browser session.
+- **Only the volume keeps a login across compute.** A tmpfs profile is gone
+  when its pod ends, so it cannot retain a login across restarts at all.
+- **Kata itself is slower to launch Chromium** than the CI runner (about
+  1.1 s against 0.3 s on tmpfs) whichever storage is used. That is the
+  ADR-005 boundary, measured in `capacity-performance.md`.
+
+The results do not change ADR-032's decision: the profile stays on its own
+encrypted volume with its own key. If attach time matters, the first
+remedies to evaluate are ADR-032's own: pre-provisioning, a pre-warmed broker
+pool, or a faster storage class, all of which keep isolation.
+
+The benchmark pod uses `fsGroupChangePolicy: OnRootMismatch`. A production
+profile volume needs the same setting: kubelet's default recursive `fsGroup`
+change on every mount would loosen each profile's `0700` mode, and the broker
+refuses to launch a profile that is not private.

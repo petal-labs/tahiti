@@ -82,6 +82,33 @@ done
 "${ROOT_DIR}/tests/profile_storage_refusal_fixture.sh" >/dev/null ||
   fail 'the profile storage benchmark ran on a substituted runtime or storage'
 
+# The recorded production-runtime result: Kata, the customer-key class, both
+# storage kinds measured, attach times, and every restart kept the login.
+readonly PROFILE_EVIDENCE=runtime/evidence/azure-2026-11-25-profile-storage.json
+assert_file "${PROFILE_EVIDENCE}"
+assert_contains docs/phase6-exit-gate.md "${PROFILE_EVIDENCE}"
+assert_contains docs/phase6-exit-gate.md '### On the production runtime'
+if grep -Fq 'Not yet measured' "${ROOT_DIR}/docs/phase6-exit-gate.md"; then
+  fail 'the production-runtime comparison is still listed as not measured'
+fi
+command -v jq >/dev/null || fail 'jq is not on PATH'
+jq -e '.passed == true and .issue == 108 and (.commit | test("^[0-9a-f]{40}$"))
+  and .runtime_class.name == "kata-qemu" and .runtime_class.handler == "kata-qemu"
+  and .guest_kernel != .node.kernelVersion and (.chromium | length > 0)
+  and .storage_class.provisioner == "disk.csi.azure.com" and .storage_class.customer_managed_key == true' \
+  "${ROOT_DIR}/${PROFILE_EVIDENCE}" >/dev/null || fail 'the runtime, storage class, Chromium, or commit is missing'
+jq -e '.runs as $runs | .results | (.["encrypted-volume"].profile_storage.storage == "encrypted-volume")
+  and (.tmpfs.profile_storage.filesystem == "tmpfs")
+  and all(.[]; .cold_start.p50_ms > 0 and .warm_start.p50_ms > 0 and .idle_pss.kib > 0
+    and .navigate.p50_ms >= 0 and .snapshot.p50_ms >= 0 and .action.p50_ms > 0
+    and .profile_growth.first_session_kib > 0 and .login_retention.retained == $runs)' \
+  "${ROOT_DIR}/${PROFILE_EVIDENCE}" >/dev/null || fail 'a storage kind is missing a metric'
+jq -e '.runs as $runs | .pod_start_ms | .volume_attach.samples == $runs and .tmpfs.samples == $runs
+  and .volume_attach.p50 <= .volume_attach.p95 and .tmpfs.p50 <= .tmpfs.p95 and .volume_first_attach > 0' \
+  "${ROOT_DIR}/${PROFILE_EVIDENCE}" >/dev/null || fail 'volume attach time is missing'
+jq -e '.restart_login_retention | .retained == .restarts and .restarts >= 3 and .alternating_nodes' \
+  "${ROOT_DIR}/${PROFILE_EVIDENCE}" >/dev/null || fail 'a restart on the encrypted volume lost the login'
+
 for issue in '#37' '#38' '#39' '#40' '#41' '#42'; do
   assert_contains docs/phase6-exit-gate.md "${issue}"
 done
