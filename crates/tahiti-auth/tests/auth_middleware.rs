@@ -1,6 +1,5 @@
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::{Signer as _, SigningKey};
-use rand_core::OsRng;
 use serde::Serialize;
 use tahiti_auth::{
     AuthErrorCode, AuthMiddleware, Ed25519Authenticator, IdentityBinding, MAX_TOKEN_BYTES,
@@ -15,6 +14,11 @@ struct TokenClaims<'a> {
     principal: &'a str,
     expires_at_unix_seconds: u64,
     audience: &'a str,
+}
+
+/// A fixed test key: the tests need a valid key, not a secret one.
+fn signing_key(seed: u8) -> SigningKey {
+    SigningKey::from_bytes(&[seed; 32])
 }
 
 fn sign_payload(signing_key: &SigningKey, payload: &[u8]) -> String {
@@ -52,7 +56,7 @@ fn middleware(signing_key: &SigningKey) -> AuthMiddleware {
 
 #[test]
 fn valid_principal_accesses_only_its_bound_workspace() {
-    let signing_key = SigningKey::generate(&mut OsRng);
+    let signing_key = signing_key(1);
     let middleware = middleware(&signing_key);
     let token = sign_token(
         &signing_key,
@@ -92,7 +96,7 @@ fn valid_principal_accesses_only_its_bound_workspace() {
 
 #[test]
 fn expired_and_invalid_tokens_return_stable_errors() {
-    let signing_key = SigningKey::generate(&mut OsRng);
+    let signing_key = signing_key(2);
     let middleware = middleware(&signing_key);
     let expired = sign_token(&signing_key, "spiffe://tahiti.test/workload/runner-a", NOW);
     let expired_header = format!("Bearer {expired}");
@@ -140,7 +144,7 @@ fn expired_and_invalid_tokens_return_stable_errors() {
 
 #[test]
 fn oversized_authorization_value_is_rejected_without_echo() {
-    let signing_key = SigningKey::generate(&mut OsRng);
+    let signing_key = signing_key(3);
     let middleware = middleware(&signing_key);
     let oversized = format!("Bearer {}", "sensitive".repeat(MAX_TOKEN_BYTES));
     let error = middleware
@@ -152,7 +156,7 @@ fn oversized_authorization_value_is_rejected_without_echo() {
 
 #[test]
 fn missing_unknown_and_wrong_audience_identities_fail_closed() {
-    let signing_key = SigningKey::generate(&mut OsRng);
+    let signing_key = signing_key(4);
     let middleware = middleware(&signing_key);
 
     let error = middleware
@@ -193,7 +197,7 @@ fn missing_unknown_and_wrong_audience_identities_fail_closed() {
 
 #[test]
 fn rejects_spoofed_identity_headers_and_signed_claims() {
-    let signing_key = SigningKey::generate(&mut OsRng);
+    let signing_key = signing_key(5);
     let middleware = middleware(&signing_key);
     let token = sign_token(
         &signing_key,
