@@ -10,12 +10,24 @@ static NEXT_ROOT: AtomicU64 = AtomicU64::new(0);
 #[cfg(target_os = "linux")]
 type Probe = Box<dyn FnOnce()>;
 
+/// A failure injected after the new content is published.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum PostPublishFault {
+    DirectoryFsync,
+    IdentityCheck,
+}
+
 thread_local! {
+    pub(super) static POST_PUBLISH_FAULT: std::cell::Cell<Option<PostPublishFault>> = const { std::cell::Cell::new(None) };
     /// Forces the named fallback for writes begun on this thread.
     pub(super) static FORCE_NAMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Runs inside a replace's window, then fails the write there.
     #[cfg(target_os = "linux")]
     pub(super) static STAGE_PROBE: std::cell::RefCell<Option<Probe>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn post_publish_fault(fault: PostPublishFault) -> bool {
+    POST_PUBLISH_FAULT.with(std::cell::Cell::get) == Some(fault)
 }
 
 #[cfg(target_os = "linux")]
@@ -199,4 +211,56 @@ fn named_fallback_keeps_adr016_guarantees() {
 fn splits_parent_components_from_the_final_name() {
     assert_eq!(split_last("a/b/c.txt"), (vec!["a", "b"], "c.txt"));
     assert_eq!(split_last("c.txt"), (Vec::<&str>::new(), "c.txt"));
+}
+
+fn post_publish_failure_is_unconfirmed(fault: PostPublishFault) {
+    for overwrite in [false, true] {
+        let workspace = Workspace::new();
+        if overwrite {
+            std::fs::write(workspace.path.join("target.txt"), b"old").expect("old");
+        }
+        let content = b"new content".to_vec();
+        let mut pending = begin_write(
+            Some(Arc::clone(&workspace.root)),
+            &request("target.txt", &content, overwrite),
+        )
+        .expect("begin");
+        pending.append(&content).expect("append");
+        POST_PUBLISH_FAULT.with(|cell| cell.set(Some(fault)));
+        let result = pending.finish();
+        POST_PUBLISH_FAULT.with(|cell| cell.set(None));
+        assert_eq!(result.err(), Some(FileError::Unconfirmed), "{fault:?}");
+        assert_eq!(
+            std::fs::read(workspace.path.join("target.txt")).expect("read"),
+            content,
+            "the new content is visible"
+        );
+        assert_eq!(workspace.staged(), Vec::<String>::new());
+    }
+}
+
+#[test]
+fn directory_fsync_failure_after_publish_is_unconfirmed() {
+    post_publish_failure_is_unconfirmed(PostPublishFault::DirectoryFsync);
+}
+
+#[test]
+fn identity_check_failure_after_publish_is_unconfirmed() {
+    post_publish_failure_is_unconfirmed(PostPublishFault::IdentityCheck);
+}
+
+#[test]
+fn checksum_failure_is_not_unconfirmed() {
+    let workspace = Workspace::new();
+    std::fs::write(workspace.path.join("target.txt"), b"old").expect("old");
+    let mut wrong = request("target.txt", b"declared", true);
+    wrong.sha256 = sha256_hex(b"something else");
+    let mut pending = begin_write(Some(Arc::clone(&workspace.root)), &wrong).expect("begin");
+    pending.append(b"declared").expect("append");
+    assert_eq!(pending.finish().err(), Some(FileError::ChecksumMismatch));
+    assert_eq!(
+        std::fs::read(workspace.path.join("target.txt")).expect("read"),
+        b"old"
+    );
+    assert_eq!(workspace.staged(), Vec::<String>::new());
 }

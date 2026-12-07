@@ -95,6 +95,8 @@ pub(crate) enum FileError {
     AlreadyExists,
     QuotaExceeded,
     ChecksumMismatch,
+    /// The new content may be visible but is not confirmed durable.
+    Unconfirmed,
 }
 
 impl FileError {
@@ -109,6 +111,7 @@ impl FileError {
             Self::AlreadyExists => GuestChannelError::already_exists(),
             Self::QuotaExceeded => GuestChannelError::quota_exceeded(),
             Self::ChecksumMismatch => GuestChannelError::checksum_mismatch(),
+            Self::Unconfirmed => GuestChannelError::unconfirmed(),
         }
     }
 }
@@ -380,18 +383,29 @@ impl PendingWrite {
         #[cfg(not(target_os = "linux"))]
         self.publish_named()?;
         self.temporary = None;
-        rustix::fs::fsync(&self.directory).map_err(storage_error)?;
+
+        // From here on the new content may already be visible: any failure
+        // is `Unconfirmed`, never a code that implies the target is unchanged.
+        #[cfg(test)]
+        if tests::post_publish_fault(tests::PostPublishFault::DirectoryFsync) {
+            return Err(FileError::Unconfirmed);
+        }
+        rustix::fs::fsync(&self.directory).map_err(|_error| FileError::Unconfirmed)?;
 
         // The published entry must be the file this helper wrote.
-        let written = rustix::fs::fstat(&self.file).map_err(|_error| FileError::Rejected)?;
+        let written = rustix::fs::fstat(&self.file).map_err(|_error| FileError::Unconfirmed)?;
         let published = rustix::fs::statat(
             &self.directory,
             self.name.as_str(),
             AtFlags::SYMLINK_NOFOLLOW,
         )
-        .map_err(|_error| FileError::Rejected)?;
+        .map_err(|_error| FileError::Unconfirmed)?;
+        #[cfg(test)]
+        if tests::post_publish_fault(tests::PostPublishFault::IdentityCheck) {
+            return Err(FileError::Unconfirmed);
+        }
         if !same_regular_file(&written, &published) {
-            return Err(FileError::Rejected);
+            return Err(FileError::Unconfirmed);
         }
         Ok(WrittenFile {
             size: self.size,
@@ -419,8 +433,9 @@ impl PendingWrite {
                 Errno::EXIST => FileError::AlreadyExists,
                 errno => storage_error(errno),
             })?;
+            // The target is already published.
             rustix::fs::unlinkat(&self.directory, &temporary, AtFlags::empty())
-                .map_err(|_error| FileError::Rejected)
+                .map_err(|_error| FileError::Unconfirmed)
         }
     }
 

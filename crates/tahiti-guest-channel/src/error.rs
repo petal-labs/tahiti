@@ -21,6 +21,8 @@ pub enum GuestChannelErrorCode {
     AlreadyExists,
     QuotaExceeded,
     ChecksumMismatch,
+    /// Written content may be visible but is not confirmed durable.
+    Unconfirmed,
     Privileged,
     Internal,
 }
@@ -165,6 +167,14 @@ impl GuestChannelError {
             GuestChannelErrorCode::ChecksumMismatch,
             ErrorCode::InvalidRequest,
             "written content does not match its checksum",
+        )
+    }
+
+    pub(crate) fn unconfirmed() -> Self {
+        Self::new(
+            GuestChannelErrorCode::Unconfirmed,
+            ErrorCode::Internal,
+            "written content may be visible but is not confirmed durable",
         )
     }
 
