@@ -118,7 +118,8 @@ and the lease's sandbox; `fs.read` alone cannot write.
   beside it.
 - `unconfirmed` means the write failed after its new content may have become
   visible: the parent directory's fsync or the identity check failed, or the
-  reply was lost after the whole content was sent. Treat the write as failed
+  upload or its reply failed after the final chunk was handed to the
+  connection. Treat the write as failed
   but possibly visible, and converge by reading the file or writing it again
   with `overwrite`. Retrying an fsync does not prove durability.
 - `create_directory` without `parents` fails with `already_exists` for any
@@ -129,8 +130,10 @@ Every write and directory creation is audited through the `FileAudit`'s
 `FileAuditSink`. A `started` record is stored before the guest is contacted,
 and if it cannot be, nothing is sent and the call fails with `audit`. Exactly
 one terminal record follows: `written`, `created`, `already_present`,
-`rejected`, `unconfirmed`, or `failed`. If it cannot be stored, the call fails
-with `audit`, even after the operation took effect, as for exec. Records carry
+`rejected`, `unconfirmed`, or `failed`. If it cannot be stored after a
+success, the call fails with `audit`, as for exec. After a failure the call
+keeps its own error, so `unconfirmed` and the refusal codes always reach the
+caller. Records carry
 the declared size and SHA-256 and `path_ref`, a keyed reference to the path
 scoped by the workspace binding (ADR-043). They never carry the path or the
 content. `JsonlFileAuditSink` appends them to an owner-only file.

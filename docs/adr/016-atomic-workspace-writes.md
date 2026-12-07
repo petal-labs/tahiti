@@ -147,9 +147,10 @@ unchanged. This covers:
 - the parent directory's fsync;
 - the identity check.
 
-On the manager side, once the whole content has been sent, any failure other
-than an error the guest reports also returns `unconfirmed`, including a lost
-or malformed reply and the deadline. Protocol 1.8 carries it as HTTP 500
+On the manager side, once the final chunk has been handed to the connection,
+any failure other than an error the guest reports also returns
+`unconfirmed`: a failed flush, the deadline, and a lost or malformed reply.
+Buffered bytes can still reach the guest after the call gives up. Protocol 1.8 carries it as HTTP 500
 `unconfirmed`. A caller negotiated below 1.8 gets `internal`, because a 1.7
 client treats an unknown code as malformed. Callers treat the write as failed
 but possibly visible, and converge by reading the file or writing it again
@@ -165,8 +166,9 @@ manager-side client:
   contacted. If it cannot be stored, nothing is sent.
 - **One outcome.** Exactly one terminal record follows: `written`, `created`,
   `already_present`, `rejected`, `unconfirmed`, or `failed`, with the stable
-  error code when there is one. If it cannot be stored, the call fails with
-  `audit`, even after the operation took effect.
+  error code when there is one. If it cannot be stored after a success, the
+  call fails with `audit`, as for exec. After a failure the call keeps its
+  own error, so the caller still learns that a write is `unconfirmed`.
 - **What a record carries:** the operation, the sandbox and lease, the
   declared size and SHA-256 for a write, and `overwrite` or `parents`.
 - **No path.** A record never carries the path or the content. It carries

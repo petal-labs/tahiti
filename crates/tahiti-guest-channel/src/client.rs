@@ -486,8 +486,7 @@ impl<C: Clock + 'static> GuestChannelClient<C> {
             Ok(_written) => FileAuditOutcome::Written,
             Err(error) => failure_outcome(error),
         };
-        self.finish_file_audit(audit, &started, outcome, result.as_ref().err())?;
-        result
+        self.finish_file_audit(audit, &started, outcome, result)
     }
 
     /// Streams one write. Once the whole content is sent, the guest may have
@@ -503,15 +502,23 @@ impl<C: Clock + 'static> GuestChannelClient<C> {
         let deadline = tokio::time::Instant::now() + WRITE_TIMEOUT;
         let mut stream = self.open_files(session, frame).await?;
         let version = ProtocolVersion::current();
-        tokio::time::timeout_at(deadline, async {
+        let mut final_handed = false;
+        let uploaded = tokio::time::timeout_at(deadline, async {
             match next_file_event(&mut stream, true).await? {
                 FileEvent::Ready => {}
                 FileEvent::Error(error) => return Err(error.into_channel_error()),
                 _ => return Err(GuestChannelError::invalid_response()),
             }
-            for chunk in content.chunks(MAX_WRITE_CHUNK_BYTES) {
+            // An empty write is complete once the guest is ready.
+            final_handed = content.is_empty();
+            let chunks = content.chunks(MAX_WRITE_CHUNK_BYTES);
+            let last = chunks.len().saturating_sub(1);
+            for (index, chunk) in chunks.enumerate() {
                 let frame =
                     encode_frame(&WriteChunk::new(version, chunk), MAX_REQUEST_FRAME_BYTES)?;
+                // From the final chunk on, bytes may reach the guest even if
+                // this call then fails.
+                final_handed = index == last;
                 stream
                     .write_all(&frame)
                     .await
@@ -523,7 +530,8 @@ impl<C: Clock + 'static> GuestChannelClient<C> {
                 .map_err(|_error| GuestChannelError::unavailable())
         })
         .await
-        .map_err(|_elapsed| GuestChannelError::unavailable())??;
+        .unwrap_or_else(|_elapsed| Err(GuestChannelError::unavailable()));
+        uploaded.map_err(|error| upload_failure(final_handed, error))?;
 
         let reply = tokio::time::timeout_at(deadline, async {
             match next_file_event(&mut stream, false).await {
@@ -600,8 +608,7 @@ impl<C: Clock + 'static> GuestChannelClient<C> {
             Ok(_present) => FileAuditOutcome::AlreadyPresent,
             Err(error) => failure_outcome(error),
         };
-        self.finish_file_audit(audit, &started, outcome, result.as_ref().err())?;
-        result
+        self.finish_file_audit(audit, &started, outcome, result)
     }
 
     async fn run_mkdir<S: StateStore, M: Clock>(
@@ -627,21 +634,28 @@ impl<C: Clock + 'static> GuestChannelClient<C> {
         .map_err(|_elapsed| GuestChannelError::unavailable())?
     }
 
-    /// Records the one terminal outcome after `started`. Like exec, a
-    /// terminal record that cannot be stored fails the call, even after a
-    /// successful operation.
-    fn finish_file_audit(
+    /// Records the one terminal outcome after `started`, then returns
+    /// `result`. A terminal record that cannot be stored fails a successful
+    /// operation with `audit`, as for exec. A failed operation keeps its own
+    /// error, so `unconfirmed` and the refusal codes always reach the caller.
+    fn finish_file_audit<T>(
         &self,
         audit: &FileAudit<'_>,
         started: &FileAuditEvent,
         outcome: FileAuditOutcome,
-        error: Option<&GuestChannelError>,
-    ) -> Result<(), GuestChannelError> {
-        let finished = started.finished(outcome, error.map(GuestChannelError::code), self.now()?);
-        audit
-            .sink
-            .record(&finished)
-            .map_err(|_error| GuestChannelError::audit())
+        result: Result<T, GuestChannelError>,
+    ) -> Result<T, GuestChannelError> {
+        let code = result.as_ref().err().map(GuestChannelError::code);
+        let recorded = self.now().and_then(|now| {
+            audit
+                .sink
+                .record(&started.finished(outcome, code, now))
+                .map_err(|_error| GuestChannelError::audit())
+        });
+        match (result, recorded) {
+            (Ok(_value), Err(error)) => Err(error),
+            (result, _recorded) => result,
+        }
     }
 
     fn authorize_files<S: StateStore, M: Clock>(
@@ -854,5 +868,17 @@ fn failure_outcome(error: &GuestChannelError) -> FileAuditOutcome {
         | GuestChannelErrorCode::ChecksumMismatch => FileAuditOutcome::Rejected,
         GuestChannelErrorCode::Unconfirmed => FileAuditOutcome::Unconfirmed,
         _ => FileAuditOutcome::Failed,
+    }
+}
+
+/// The error for a failed upload. Once the final chunk has been handed to
+/// the stream, the guest may still receive the whole content and publish it,
+/// whatever the flush, the deadline, or the connection then does, so the
+/// failure is `Unconfirmed`. Before that, the guest cannot complete.
+pub(crate) fn upload_failure(final_handed: bool, error: GuestChannelError) -> GuestChannelError {
+    if final_handed {
+        GuestChannelError::unconfirmed()
+    } else {
+        error
     }
 }

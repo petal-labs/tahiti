@@ -785,6 +785,25 @@ async fn terminal_audit_failure_after_success_returns_the_audit_error() {
     assert_eq!(outcomes(&sink.inner), vec![FileAuditOutcome::Started]);
 }
 
+#[tokio::test]
+async fn terminal_audit_failure_after_a_failure_keeps_the_original_error() {
+    let fixture = Fixture::new().await;
+    std::fs::write(fixture.workspace.path.join("taken.txt"), b"old").expect("taken");
+    let sink = FailingSink::new(1);
+    let content = b"refused";
+    let result = fixture
+        .client
+        .write_file(
+            &session(&fixture),
+            &fixture.file_audit_into(&sink),
+            &write_request("taken.txt", content, false),
+            content,
+        )
+        .await;
+    assert_eq!(code(result), GuestChannelErrorCode::AlreadyExists);
+    assert_eq!(outcomes(&sink.inner), vec![FileAuditOutcome::Started]);
+}
+
 /// Forwards a connection to `guest`, but once the client has sent at least
 /// `threshold` bytes, drops whatever the guest answers and closes the
 /// client's side: the guest has the whole upload, the client gets no reply.

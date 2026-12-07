@@ -882,3 +882,20 @@ fn a_bundle_is_readable_only_by_the_guest_and_writable_by_no_one_else() {
         );
     }
 }
+
+#[test]
+fn a_failure_after_the_final_chunk_is_handed_over_is_unconfirmed() {
+    use crate::{GuestChannelError, client::upload_failure};
+
+    // Before the last chunk, the guest cannot complete the write.
+    assert_eq!(
+        upload_failure(false, GuestChannelError::unavailable()).code(),
+        GuestChannelErrorCode::Unavailable
+    );
+    // After it, buffered data may still reach the guest and be published,
+    // whatever the flush, the deadline, or the connection does.
+    assert_eq!(
+        upload_failure(true, GuestChannelError::unavailable()).code(),
+        GuestChannelErrorCode::Unconfirmed
+    );
+}

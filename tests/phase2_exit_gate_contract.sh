@@ -56,6 +56,8 @@ for test_name in \
   directory_fsync_failure_after_publish_is_unconfirmed \
   identity_check_failure_after_publish_is_unconfirmed \
   lost_reply_after_full_upload_is_unconfirmed \
+  a_failure_after_the_final_chunk_is_handed_over_is_unconfirmed \
+  terminal_audit_failure_after_a_failure_keeps_the_original_error \
   file_audit_is_recorded_before_the_guest_is_contacted \
   each_file_operation_records_started_then_one_terminal_outcome \
   file_audit_never_contains_the_path; do
