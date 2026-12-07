@@ -245,6 +245,9 @@ spec:
             - name: workspace-volume-key
               mountPath: /etc/tahiti-volume-key
               readOnly: true
+            - name: reference-key
+              mountPath: /etc/tahiti-reference-key
+              readOnly: true
       volumes:
         - name: config
           configMap:
@@ -264,4 +267,10 @@ spec:
         - name: workspace-volume-key
           secret:
             secretName: tahiti-volume-key
+            defaultMode: 0440
+        # The deployment reference key that keys path references in file
+        # audit (ADR-043, #77): the same key the brokers use.
+        - name: reference-key
+          secret:
+            secretName: tahiti-reference-key
             defaultMode: 0440

@@ -12,13 +12,24 @@ the same change.
 
 | ID | Blocker | Impact | Tracking | Owner | Status |
 | --- | --- | --- | --- | --- | --- |
-| B6 | Atomic write follow-ups | Temporary files orphaned by a helper crash, and the other ADR-016 limitations. | [#77](https://github.com/petal-labs/tahiti/issues/77) | Project maintainer | Open |
-| B7 | Browser profile volume not measured on Kata | The browser-beta performance evidence for the encrypted profile volume is missing (ADR-032 DG-03). | [#108](https://github.com/petal-labs/tahiti/issues/108) | Project maintainer | Open |
-| R1 | Single manager, no failover | Lease state has one manager and no standby. Losing the state's node stops the service until the node returns, or until an operator accepts an older snapshot (`recovery.md`). A second manager and a restored older snapshot are refused (ADR-062). | [#146](https://github.com/petal-labs/tahiti/issues/146) | Project maintainer | Needs acceptance at #57 |
+| R1 | Single manager, no failover | Lease state has one manager and no standby. Losing the state's node stops the service until the node returns, or until an operator accepts an older snapshot (`recovery.md`). A second manager and a restored older snapshot are refused (ADR-062). | [#146](https://github.com/petal-labs/tahiti/issues/146) | Project maintainer | Accepted by the maintainer for a later phase (2026-12-07) |
+| R2 | Deleted browser profiles are not crypto-shredded on their own | Every profile shares one store volume, so the blocks a deleted profile freed stay protected by the store volume's key, not the profile's, until that volume is destroyed. Only a holder of that volume and its key could read them; no tenant, guest, or API caller can (ADR-032, `recovery.md`). | [#195](https://github.com/petal-labs/tahiti/issues/195) | Project maintainer | Accepted by the maintainer for #57 (2026-12-07) |
 
 ## Closed for Phase 8
 
 These items closed with published evidence:
+
+- Atomic write follow-ups (B6): [#77](https://github.com/petal-labs/tahiti/issues/77).
+  On Linux a write streams into an anonymous file, so a helper killed
+  mid-write leaves nothing in the workspace. A failure after the content may
+  have become visible is `unconfirmed` (protocol 1.8). Every write and
+  directory creation is audited before effect, with a keyed path reference
+  instead of the path (ADR-016 amendment, ADR-043). The Phase 2 exit gate
+  runs each test by name.
+- Browser profile volume on Kata (B7): [#108](https://github.com/petal-labs/tahiti/issues/108).
+  The encrypted per-workspace profile volume and a tmpfs profile were
+  measured on Kata on the production storage class
+  (`runtime/evidence/azure-2026-11-25-profile-storage.json`).
 
 - Supply-chain admission: #51.
 - Kata production profile: #52.

@@ -1,4 +1,4 @@
-//! Protocol 1.7 over HTTP/1.1: routing, bounded input, version negotiation,
+//! Protocol 1.8 over HTTP/1.1: routing, bounded input, version negotiation,
 //! and redacted error envelopes.
 //!
 //! Checks run in a fixed order, and each refuses before anything later runs:
@@ -123,7 +123,7 @@ where
 
 /// The redacted envelope for `error`.
 pub(crate) fn refusal(error: ServiceError, negotiated: u16) -> Response<Full<Bytes>> {
-    let body = encode(&error.envelope()).unwrap_or_default();
+    let body = encode(&error.envelope_for(negotiated)).unwrap_or_default();
     response(error.status(), negotiated, Some(body))
 }
 

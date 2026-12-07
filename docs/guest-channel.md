@@ -96,9 +96,9 @@ scope (`FS_READ_SCOPE`) and target the lease's sandbox.
 
 ## Writing files and creating directories
 
-`GuestChannelClient::write_file` takes a `FileSession`, a protocol
-`FileWriteRequest`, and the content. `create_directory` takes a
-`DirectoryCreateRequest`. Both require the `fs.write` scope (`FS_WRITE_SCOPE`)
+`GuestChannelClient::write_file` takes a `FileSession`, a `FileAudit`, a
+protocol `FileWriteRequest`, and the content. `create_directory` takes a
+`FileSession`, a `FileAudit`, and a `DirectoryCreateRequest`. Both require the `fs.write` scope (`FS_WRITE_SCOPE`)
 and the lease's sandbox; `fs.read` alone cannot write.
 
 - A write carries at most 16 MiB. The request declares the content's `size`
@@ -111,17 +111,40 @@ and the lease's sandbox; `fs.read` alone cannot write.
   `overwrite`, an existing regular file is atomically replaced. Directories
   (`is_a_directory`), symlinks, and special files (`unsupported_file_type`)
   are never replaced. Replacing a hard-linked name changes only that name.
-- Success means the content and its directory entry were fsynced. On any
-  error, including `checksum_mismatch`, `quota_exceeded`, a dropped connection,
-  or the 60-second `WRITE_TIMEOUT`, the target keeps its previous content or
-  stays absent, and the temporary file is removed.
+- Success means the content and its directory entry were fsynced. On an
+  error before publication, including `checksum_mismatch`, `quota_exceeded`,
+  a connection dropped during the upload, or the 60-second `WRITE_TIMEOUT`,
+  the target keeps its previous content or stays absent, and nothing is left
+  beside it.
+- `unconfirmed` means the write failed after its new content may have become
+  visible: the parent directory's fsync or the identity check failed, or the
+  upload or its reply failed after the final chunk was handed to the
+  connection. Treat the write as failed
+  but possibly visible, and converge by reading the file or writing it again
+  with `overwrite`. Retrying an fsync does not prove durability.
 - `create_directory` without `parents` fails with `already_exists` for any
   existing entry. With `parents`, it creates missing parents and returns
   `created: false` for an existing directory.
 
+Every write and directory creation is audited through the `FileAudit`'s
+`FileAuditSink`. A `started` record is stored before the guest is contacted,
+and if it cannot be, nothing is sent and the call fails with `audit`. Exactly
+one terminal record follows: `written`, `created`, `already_present`,
+`rejected`, `unconfirmed`, or `failed`. If it cannot be stored after a
+success, the call fails with `audit`, as for exec. After a failure the call
+keeps its own error, so `unconfirmed` and the refusal codes always reach the
+caller. Records carry
+the declared size and SHA-256 and `path_ref`, a keyed reference to the path
+scoped by the workspace binding (ADR-043). They never carry the path or the
+content. `JsonlFileAuditSink` appends them to an owner-only file.
+
 The workspace budget comes from the pod's `workspace` emptyDir `sizeLimit`
-(1 GiB) and node storage, not from the helper. If the helper is killed during
-a write, a `.tahiti-write-*` file may remain beside an intact target.
+(1 GiB) and node storage, not from the helper. On Linux a write streams into
+an anonymous file, so a helper killed during a write leaves nothing in the
+workspace. A replace gives that file a `.tahiti-write-*` name only for the
+instant before its rename, so a kill exactly then can leave one complete,
+fsynced temporary file beside an intact target. Elsewhere, a killed write can
+leave a partial `.tahiti-write-*` file.
 
 ## Running the guest helper
 

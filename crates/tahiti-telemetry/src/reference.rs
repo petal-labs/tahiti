@@ -20,6 +20,8 @@ pub enum ReferenceKind {
     Request,
     Approval,
     Artifact,
+    /// A workspace path, for file operation audit (#77).
+    Path,
 }
 
 impl ReferenceKind {
@@ -31,6 +33,7 @@ impl ReferenceKind {
             Self::Request => "request",
             Self::Approval => "approval",
             Self::Artifact => "artifact",
+            Self::Path => "path",
         }
     }
 }
@@ -43,7 +46,7 @@ impl ReferenceKind {
 /// Every reference is scoped, so equal IDs in different tenants never share
 /// a reference: a run is unique per deployment and has an empty scope;
 /// sandbox, request, and approval references are scoped by their run; an
-/// artifact reference is scoped by its workspace binding.
+/// artifact or path reference is scoped by its workspace binding.
 pub struct Pseudonymizer {
     key: Zeroizing<Vec<u8>>,
 }

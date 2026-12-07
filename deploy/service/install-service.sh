@@ -8,7 +8,9 @@
 # - Secret tahiti-tls with tls.crt, tls.key, and client-ca.crt;
 # - ConfigMap tahiti-config with config.json;
 # - ConfigMap tahiti-volumes with disk-catalog.json, key-catalog.json, and
-#   roots.pem, and Secret tahiti-volume-key with record.key (ADR-057).
+#   roots.pem, and Secret tahiti-volume-key with record.key (ADR-057);
+# - Secret tahiti-reference-key with reference.key, the deployment reference
+#   key of at least 32 bytes (ADR-043).
 # The client ID is the managed identity federated with the tahiti service
 # account, which reads the workspace volume keys in Key Vault.
 # The state node is a system node, never a sandbox node, where
@@ -62,6 +64,8 @@ kubectl -n "${SERVICE_NAMESPACE}" get configmap tahiti-volumes -o json |
   fail 'ConfigMap tahiti-volumes needs disk-catalog.json, key-catalog.json, and roots.pem'
 kubectl -n "${SERVICE_NAMESPACE}" get secret tahiti-volume-key -o json |
   jq -e '.data | has("record.key")' >/dev/null || fail 'Secret tahiti-volume-key needs record.key'
+kubectl -n "${SERVICE_NAMESPACE}" get secret tahiti-reference-key -o json |
+  jq -e '.data | has("reference.key")' >/dev/null || fail 'Secret tahiti-reference-key needs reference.key'
 
 sed "s|TAHITI_STATE_NODE|${NODE}|" "${ROOT_DIR}/deploy/service/state-volume.yaml" >"${work}/state-volume.yaml"
 sed -e "s|TAHITI_IMAGE_DIGEST_REFERENCE|${IMAGE}|" -e "s|TAHITI_WORKLOAD_IDENTITY_CLIENT_ID|${CLIENT_ID}|" \

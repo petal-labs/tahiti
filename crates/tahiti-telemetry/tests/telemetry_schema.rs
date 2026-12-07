@@ -116,6 +116,33 @@ fn references_are_keyed_domain_separated_and_reveal_nothing() {
 }
 
 #[test]
+fn path_references_are_scoped_by_workspace_binding() {
+    let pseudonyms = test_key();
+    let path = pseudonyms.reference(ReferenceKind::Path, "binding-a", "notes/plan.txt");
+    assert!(path.starts_with("ref:path:"));
+    let digest = &path["ref:path:".len()..];
+    assert_eq!(digest.len(), 32);
+    assert!(digest.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    assert!(!path.contains("plan"));
+    assert_eq!(
+        path,
+        pseudonyms.reference(ReferenceKind::Path, "binding-a", "notes/plan.txt"),
+        "the same workspace and path always correlate"
+    );
+    assert_ne!(
+        path,
+        pseudonyms.reference(ReferenceKind::Path, "binding-b", "notes/plan.txt"),
+        "the same path in another workspace never correlates"
+    );
+    assert_ne!(
+        path["ref:path:".len()..],
+        pseudonyms.reference(ReferenceKind::Artifact, "binding-a", "notes/plan.txt")
+            ["ref:artifact:".len()..],
+        "paths are domain separated from artifacts"
+    );
+}
+
+#[test]
 fn events_follow_the_closed_v1_schema() {
     let pseudonyms = test_key();
     let event = TelemetryEvent::new(TelemetryCategory::Broker, "denied", 1_000)

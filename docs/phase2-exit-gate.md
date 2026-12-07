@@ -31,6 +31,7 @@ as a non-root user: root bypasses the process budget.
 | Process-tree cancellation and budgets | [#16](https://github.com/petal-labs/tahiti/issues/16) | [PR #74](https://github.com/petal-labs/tahiti/pull/74) |
 | Confined workspace reads and listings | [#17](https://github.com/petal-labs/tahiti/issues/17) | [PR #75](https://github.com/petal-labs/tahiti/pull/75) |
 | Atomic workspace writes | [#18](https://github.com/petal-labs/tahiti/issues/18) | [PR #76](https://github.com/petal-labs/tahiti/pull/76) |
+| Atomic write follow-ups: crash-safe staging, `unconfirmed`, file audit (release blocker B6) | [#77](https://github.com/petal-labs/tahiti/issues/77) | The pull request that closes #77 |
 
 ## Exact gate tests
 
@@ -57,6 +58,8 @@ The required security-negative evidence, by gate failure condition:
 | Path escape | `traversal_and_absolute_paths_are_rejected`, `symlinks_cannot_escape_the_workspace`, `hardlinks_cannot_expose_outside_files`, `toctou_swaps_cannot_escape_the_workspace`, `writes_and_directories_cannot_escape_the_workspace`, `toctou_swaps_cannot_redirect_writes_outside_the_workspace`, `guest_rejects_unsafe_file_requests_independently_of_manager`, `guest_commits_only_complete_checksummed_writes` |
 | Quota bypass | `fork_storm_remains_within_the_process_budget`, `oversized_output_is_bounded_deterministically`, `file_size_budget_is_enforced`, `disk_quota_exhaustion_fails_safely_and_leaves_targets_intact` |
 | External egress | `isolation_policy_denies_all_traffic_for_every_sandbox_pod`, `sandboxes_are_created_only_after_isolation_is_in_place`, `weakened_or_missing_isolation_blocks_create_and_ready`, `vetted_template_is_hardened_owned_and_pinned_to_kata` |
+| Partial or misreported writes (#77) | `linux_write_leaves_no_named_entry_while_streaming`, `linux_replace_window_leaves_only_a_complete_temporary`, `killing_the_helper_mid_write_leaves_no_entry`, `directory_fsync_failure_after_publish_is_unconfirmed`, `identity_check_failure_after_publish_is_unconfirmed`, `lost_reply_after_full_upload_is_unconfirmed`, `a_failure_after_the_final_chunk_is_handed_over_is_unconfirmed`, `terminal_audit_failure_after_a_failure_keeps_the_original_error` |
+| Unaudited file operations (#77) | `file_audit_is_recorded_before_the_guest_is_contacted`, `each_file_operation_records_started_then_one_terminal_outcome`, `file_audit_never_contains_the_path` |
 | Credential exposure | `guest_bundle_contains_no_control_plane_credential`, `guest_refuses_to_start_privileged_or_with_ambient_credentials`, `bundle_file_must_be_owner_only`, `guest_binary_refuses_ambient_credentials_and_bad_arguments`, `environment_is_cleared_for_commands`, `file_audit_sink_is_owner_only_and_redacted`, `write_errors_do_not_disclose_paths` |
 
 Channel identity is covered by `manager_credential_for_other_sandbox_is_denied`,

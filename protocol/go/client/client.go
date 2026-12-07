@@ -34,7 +34,7 @@ import (
 // The protocol version this client requests.
 const (
 	ProtocolMajor = 1
-	ProtocolMinor = 7
+	ProtocolMinor = 8
 )
 
 // LeaseFencedMinor is the first minor whose servers fence data-plane

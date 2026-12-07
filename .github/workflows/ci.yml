@@ -128,7 +128,8 @@ jobs:
   test:
     name: Unit tests
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    # Freeing runner disk takes one to two minutes of this budget.
+    timeout-minutes: 20
     steps:
       # The workspace test build and the suites' own feature builds below
       # share one target directory, which outgrows the runner's free disk.

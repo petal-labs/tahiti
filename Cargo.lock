@@ -1584,6 +1584,7 @@ dependencies = [
  "rustls-pki-types",
  "serde",
  "serde_json",
+ "tahiti-artifacts",
  "tahiti-auth",
  "tahiti-azure",
  "tahiti-azure-disk",
@@ -1595,10 +1596,12 @@ dependencies = [
  "tahiti-guest-channel",
  "tahiti-manager",
  "tahiti-protocol",
+ "tahiti-telemetry",
  "tahiti-workspace",
  "tokio",
  "tokio-rustls",
  "x509-parser",
+ "zeroize",
 ]
 
 [[package]]
@@ -1898,6 +1901,7 @@ dependencies = [
  "tahiti-driver",
  "tahiti-manager",
  "tahiti-protocol",
+ "tahiti-telemetry",
  "time",
  "tokio",
  "tokio-rustls",

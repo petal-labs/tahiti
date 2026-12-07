@@ -171,7 +171,9 @@ struct AuditDocument {
     control: PathBuf,
     lifecycle: PathBuf,
     exec: PathBuf,
+    files: PathBuf,
     runtime: PathBuf,
+    reference_key: PathBuf,
 }
 
 #[derive(Deserialize)]
@@ -305,7 +307,12 @@ pub struct AuditPaths {
     pub control: PathBuf,
     pub lifecycle: PathBuf,
     pub exec: PathBuf,
+    /// File writes and directory creation (#77).
+    pub files: PathBuf,
     pub runtime: PathBuf,
+    /// The deployment reference key that keys path references in file
+    /// audit (ADR-043): a mounted secret, read once at startup.
+    pub reference_key: PathBuf,
 }
 
 /// A validated configuration.
@@ -367,12 +374,7 @@ impl ServiceConfig {
             private_key: absolute(document.tls.private_key)?,
             client_ca: absolute(document.tls.client_ca)?,
         };
-        let audit = AuditPaths {
-            control: absolute(document.audit.control)?,
-            lifecycle: absolute(document.audit.lifecycle)?,
-            exec: absolute(document.audit.exec)?,
-            runtime: absolute(document.audit.runtime)?,
-        };
+        let audit = audit_paths(document.audit)?;
         let state_path = absolute(document.state.path)?;
         let state_anchor = document.state.anchor.map(state_anchor).transpose()?;
         let workspace_volumes = document.workspace_volumes.map(volume_paths).transpose()?;
@@ -392,7 +394,9 @@ impl ServiceConfig {
             &audit.control,
             &audit.lifecycle,
             &audit.exec,
+            &audit.files,
             &audit.runtime,
+            &audit.reference_key,
         ];
         if let Some(volumes) = &workspace_volumes {
             files.push(&volumes.audit);
@@ -593,6 +597,17 @@ fn state_anchor(document: StateAnchorDocument) -> Result<StateAnchorSettings, Co
         container: document.container,
         blob: document.blob,
         roots: absolute(document.roots)?,
+    })
+}
+
+fn audit_paths(audit: AuditDocument) -> Result<AuditPaths, ConfigError> {
+    Ok(AuditPaths {
+        control: absolute(audit.control)?,
+        lifecycle: absolute(audit.lifecycle)?,
+        exec: absolute(audit.exec)?,
+        files: absolute(audit.files)?,
+        runtime: absolute(audit.runtime)?,
+        reference_key: absolute(audit.reference_key)?,
     })
 }
 

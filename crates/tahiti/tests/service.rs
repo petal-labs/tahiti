@@ -10,7 +10,7 @@ use support::{
 };
 use tahiti::ControlOperation;
 use tahiti_client::{Client, ClientError, ClientErrorKind};
-use tahiti_guest_channel::{FS_READ_SCOPE, FS_WRITE_SCOPE};
+use tahiti_guest_channel::{FS_READ_SCOPE, FS_WRITE_SCOPE, FileAuditOutcome};
 use tahiti_protocol::{
     DirectoryCreateRequest, ErrorCode, FileListRequest, FileReadRequest, FileWriteRequest,
     LeaseRenewRequest, ProtocolVersion, SandboxState,
@@ -690,5 +690,52 @@ async fn after_a_restart_renewal_delivers_fresh_guest_credentials() {
         server_code(&reached),
         (400, ErrorCode::InvalidRequest),
         "renewal delivered credentials the guest accepts"
+    );
+}
+
+#[tokio::test]
+async fn service_file_audit_scopes_path_refs_by_workspace() {
+    let service = TestService::start().await;
+    let scopes = [FS_WRITE_SCOPE];
+    let mut leases = Vec::new();
+    for (principal, sandbox) in [(WORKLOAD_A, "sbx-a"), (WORKLOAD_B, "sbx-b")] {
+        let client = service.client(principal);
+        let claim = client
+            .create_sandbox(&key(&format!("claim-{sandbox}")), &spec(sandbox, &scopes))
+            .await
+            .expect("create");
+        write(&client, &claim.lease_id, sandbox, "same.txt", b"one").await;
+        leases.push((client, claim.lease_id, sandbox));
+    }
+    // Tenant A writes the same path again, in a new file name's place.
+    let (client, lease, sandbox) = &leases[0];
+    write(client, lease, sandbox, "other.txt", b"two").await;
+
+    let events = service.file_audit.events();
+    let terminal: Vec<_> = events
+        .iter()
+        .filter(|event| event.outcome() != FileAuditOutcome::Started)
+        .collect();
+    assert_eq!(terminal.len(), 3, "one terminal record per write");
+    assert!(
+        terminal
+            .iter()
+            .all(|event| event.outcome() == FileAuditOutcome::Written)
+    );
+    let (a_same, b_same, a_other) = (
+        terminal[0].path_ref(),
+        terminal[1].path_ref(),
+        terminal[2].path_ref(),
+    );
+    assert!(a_same.starts_with("ref:path:"));
+    assert_ne!(
+        a_same, b_same,
+        "the same path in two workspaces never correlates"
+    );
+    assert_ne!(a_same, a_other);
+    assert_eq!(
+        a_same,
+        support::path_ref("tenant-a", "workspace-a", "same.txt"),
+        "a holder of the key can test a suspected path"
     );
 }

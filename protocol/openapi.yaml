@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: Tahiti Sandbox Protocol
-  version: 1.7.0
+  version: 1.8.0
   description: |
     Versioned control-plane models for Tahiti sandboxes. Tenant identity is
     derived from authenticated transport context and is never accepted in a
@@ -183,8 +183,12 @@ paths:
       operationId: writeFile
       description: |
         Atomically creates, or with `overwrite` replaces, one regular file of at
-        most 16 MiB. The content must match the declared size and SHA-256; on any
-        failure the target is left unchanged. Requires the `fs.write` scope.
+        most 16 MiB. The content must match the declared size and SHA-256. A
+        failure before publication leaves the target unchanged. From protocol
+        1.8, a failure after the new content may have become visible is 500
+        `unconfirmed`: treat the write as failed but possibly visible, and
+        converge by reading the file or writing it again with `overwrite`.
+        Requires the `fs.write` scope.
       parameters:
         - $ref: "#/components/parameters/RequestedProtocolVersion"
         - $ref: "#/components/parameters/LeaseId"
@@ -788,6 +792,7 @@ components:
         - configuration
         - stale_lease
         - lease_conflict
+        - unconfirmed
     ErrorEnvelope:
       type: object
       additionalProperties: false

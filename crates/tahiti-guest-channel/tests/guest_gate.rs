@@ -58,13 +58,8 @@ async fn phase_two_gate_runs_commands_and_confined_file_operations() {
         .client
         .create_directory(
             &session(&fixture),
-            &DirectoryCreateRequest {
-                version: ProtocolVersion::current(),
-                sandbox_id: SANDBOX.to_owned(),
-                path: "src/data".to_owned(),
-                parents: true,
-                scopes: vec![FS_WRITE_SCOPE.to_owned()],
-            },
+            &fixture.file_audit(),
+            &mkdir_request("src/data"),
         )
         .await
         .expect("mkdir");
@@ -74,6 +69,7 @@ async fn phase_two_gate_runs_commands_and_confined_file_operations() {
         .client
         .write_file(
             &session(&fixture),
+            &fixture.file_audit(),
             &FileWriteRequest {
                 version: ProtocolVersion::current(),
                 sandbox_id: SANDBOX.to_owned(),
@@ -154,4 +150,14 @@ async fn phase_two_gate_runs_commands_and_confined_file_operations() {
         .await
         .expect_err("escape");
     assert_eq!(error.code(), GuestChannelErrorCode::InvalidRequest);
+}
+
+fn mkdir_request(path: &str) -> DirectoryCreateRequest {
+    DirectoryCreateRequest {
+        version: ProtocolVersion::current(),
+        sandbox_id: SANDBOX.to_owned(),
+        path: path.to_owned(),
+        parents: true,
+        scopes: vec![FS_WRITE_SCOPE.to_owned()],
+    }
 }

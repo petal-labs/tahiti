@@ -32,6 +32,7 @@ run_exact() {
 
 guest() { run_exact tahiti-guest-channel "--test $1" "$2"; }
 guest_unit() { run_exact tahiti-guest-channel --lib "tests::$1"; }
+files_unit() { run_exact tahiti-guest-channel --lib "files::tests::$1"; }
 driver_unit() { run_exact tahiti-driver-k8s --lib "tests::$1"; }
 
 # End to end: one lease-bound guest runs commands and confined file operations.
@@ -87,5 +88,19 @@ guest guest_binary guest_binary_refuses_ambient_credentials_and_bad_arguments
 guest guest_exec environment_is_cleared_for_commands
 guest guest_exec file_audit_sink_is_owner_only_and_redacted
 guest guest_writes write_errors_do_not_disclose_paths
+
+# Atomic write follow-ups (#77): a crash leaves nothing, a failure after
+# publication is unconfirmed, and every write is audited before effect.
+files_unit linux_write_leaves_no_named_entry_while_streaming
+files_unit linux_replace_window_leaves_only_a_complete_temporary
+guest guest_binary killing_the_helper_mid_write_leaves_no_entry
+files_unit directory_fsync_failure_after_publish_is_unconfirmed
+files_unit identity_check_failure_after_publish_is_unconfirmed
+guest guest_writes lost_reply_after_full_upload_is_unconfirmed
+guest_unit a_failure_after_the_final_chunk_is_handed_over_is_unconfirmed
+guest guest_writes terminal_audit_failure_after_a_failure_keeps_the_original_error
+guest guest_writes file_audit_is_recorded_before_the_guest_is_contacted
+guest guest_writes each_file_operation_records_started_then_one_terminal_outcome
+guest guest_writes file_audit_never_contains_the_path
 
 printf 'Phase 2 exit gate passed\n'

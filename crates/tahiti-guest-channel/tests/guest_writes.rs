@@ -10,15 +10,18 @@ use std::{
 };
 
 use sha2::{Digest, Sha256};
-use support::{Fixture, SANDBOX, Workspace};
+use support::{Fixture, SANDBOX, WORKSPACE_BINDING, Workspace};
 use tahiti_guest_channel::{
-    FS_READ_SCOPE, FS_WRITE_SCOPE, FileSession, GuestChannelError, GuestChannelErrorCode,
+    FS_READ_SCOPE, FS_WRITE_SCOPE, FileAuditError, FileAuditEvent, FileAuditOperation,
+    FileAuditOutcome, FileAuditSink, FileSession, GuestChannelError, GuestChannelErrorCode,
+    MemoryFileAuditSink,
 };
 use tahiti_manager::{MemoryStateStore, SystemClock};
 use tahiti_protocol::{
     DirectoryCreateRequest, DirectoryCreateResult, FileReadRequest, FileWriteRequest,
     FileWriteResult, MAX_READ_BYTES, MAX_WRITE_BYTES, ProtocolVersion,
 };
+use tahiti_telemetry::ReferenceKind;
 
 const OUTSIDE_SECRET: &[u8] = b"OUTSIDE-SECRET";
 /// The fewest write attempts that race the symlink swapper.
@@ -76,6 +79,7 @@ async fn write(
         .client
         .write_file(
             &session(fixture),
+            &fixture.file_audit(),
             &write_request(path, content, overwrite),
             content,
         )
@@ -89,7 +93,11 @@ async fn mkdir(
 ) -> Result<DirectoryCreateResult, GuestChannelError> {
     fixture
         .client
-        .create_directory(&session(fixture), &mkdir_request(path, parents))
+        .create_directory(
+            &session(fixture),
+            &fixture.file_audit(),
+            &mkdir_request(path, parents),
+        )
         .await
 }
 
@@ -391,7 +399,12 @@ async fn client_refuses_unscoped_mismatched_or_oversized_writes() {
     unscoped.scopes = vec![FS_READ_SCOPE.to_owned()];
     let error = fixture
         .client
-        .write_file(&session(&fixture), &unscoped, b"hello")
+        .write_file(
+            &session(&fixture),
+            &fixture.file_audit(),
+            &unscoped,
+            b"hello",
+        )
         .await
         .expect_err("fs.read cannot write");
     assert_eq!(error.code(), GuestChannelErrorCode::Forbidden);
@@ -399,7 +412,7 @@ async fn client_refuses_unscoped_mismatched_or_oversized_writes() {
     unscoped_mkdir.scopes = vec![FS_READ_SCOPE.to_owned()];
     let error = fixture
         .client
-        .create_directory(&session(&fixture), &unscoped_mkdir)
+        .create_directory(&session(&fixture), &fixture.file_audit(), &unscoped_mkdir)
         .await
         .expect_err("fs.read cannot create directories");
     assert_eq!(error.code(), GuestChannelErrorCode::Forbidden);
@@ -408,7 +421,12 @@ async fn client_refuses_unscoped_mismatched_or_oversized_writes() {
     other_sandbox.sandbox_id = "sandbox-2".to_owned();
     let error = fixture
         .client
-        .write_file(&session(&fixture), &other_sandbox, b"hello")
+        .write_file(
+            &session(&fixture),
+            &fixture.file_audit(),
+            &other_sandbox,
+            b"hello",
+        )
         .await
         .expect_err("another sandbox");
     assert_eq!(error.code(), GuestChannelErrorCode::Forbidden);
@@ -418,6 +436,7 @@ async fn client_refuses_unscoped_mismatched_or_oversized_writes() {
             .client
             .write_file(
                 &session(&fixture),
+                &fixture.file_audit(),
                 &write_request("a.txt", b"hello", false),
                 content,
             )
@@ -430,7 +449,7 @@ async fn client_refuses_unscoped_mismatched_or_oversized_writes() {
     oversized.size = MAX_WRITE_BYTES + 1;
     let error = fixture
         .client
-        .write_file(&session(&fixture), &oversized, b"")
+        .write_file(&session(&fixture), &fixture.file_audit(), &oversized, b"")
         .await
         .expect_err("oversized");
     assert_eq!(error.code(), GuestChannelErrorCode::InvalidRequest);
@@ -587,4 +606,328 @@ async fn futures_join_all<F: std::future::Future>(
         .into_iter()
         .map(|output| output.expect("completed"))
         .collect()
+}
+
+/// Fails every record after the first `accepted`.
+struct FailingSink {
+    accepted: usize,
+    inner: MemoryFileAuditSink,
+}
+
+impl FailingSink {
+    fn new(accepted: usize) -> Self {
+        Self {
+            accepted,
+            inner: MemoryFileAuditSink::new(),
+        }
+    }
+}
+
+impl FileAuditSink for FailingSink {
+    fn record(&self, event: &FileAuditEvent) -> Result<(), FileAuditError> {
+        if self.inner.events().len() >= self.accepted {
+            return Err(FileAuditError);
+        }
+        self.inner.record(event)
+    }
+}
+
+fn path_ref(fixture: &Fixture, path: &str) -> String {
+    fixture
+        .references
+        .reference(ReferenceKind::Path, WORKSPACE_BINDING, path)
+}
+
+fn outcomes(sink: &MemoryFileAuditSink) -> Vec<FileAuditOutcome> {
+    sink.events().iter().map(FileAuditEvent::outcome).collect()
+}
+
+#[tokio::test]
+async fn file_audit_is_recorded_before_the_guest_is_contacted() {
+    let fixture = Fixture::new().await;
+    let sink = FailingSink::new(0);
+    let content = b"never written";
+    let result = fixture
+        .client
+        .write_file(
+            &session(&fixture),
+            &fixture.file_audit_into(&sink),
+            &write_request("blocked.txt", content, false),
+            content,
+        )
+        .await;
+    assert_eq!(code(result), GuestChannelErrorCode::Audit);
+    assert!(!fixture.workspace.path.join("blocked.txt").exists());
+
+    let result = fixture
+        .client
+        .create_directory(
+            &session(&fixture),
+            &fixture.file_audit_into(&sink),
+            &mkdir_request("blocked", false),
+        )
+        .await;
+    assert_eq!(code(result), GuestChannelErrorCode::Audit);
+    assert!(!fixture.workspace.path.join("blocked").exists());
+    assert_eq!(sink.inner.events(), Vec::new());
+}
+
+#[tokio::test]
+async fn each_file_operation_records_started_then_one_terminal_outcome() {
+    let fixture = Fixture::new().await;
+    std::fs::write(fixture.workspace.path.join("existing.txt"), b"old").expect("existing");
+    std::fs::create_dir(fixture.workspace.path.join("present")).expect("present");
+    std::os::unix::fs::symlink("/tmp", fixture.workspace.path.join("linked")).expect("link");
+
+    let cases: Vec<(
+        &str,
+        FileAuditOperation,
+        FileAuditOutcome,
+        Option<GuestChannelErrorCode>,
+    )> = vec![
+        (
+            "new.txt",
+            FileAuditOperation::Write,
+            FileAuditOutcome::Written,
+            None,
+        ),
+        (
+            "existing.txt",
+            FileAuditOperation::Write,
+            FileAuditOutcome::Rejected,
+            Some(GuestChannelErrorCode::AlreadyExists),
+        ),
+        (
+            "fresh",
+            FileAuditOperation::Mkdir,
+            FileAuditOutcome::Created,
+            None,
+        ),
+        (
+            "present",
+            FileAuditOperation::Mkdir,
+            FileAuditOutcome::AlreadyPresent,
+            None,
+        ),
+        (
+            "linked/escape.txt",
+            FileAuditOperation::Write,
+            FileAuditOutcome::Rejected,
+            Some(GuestChannelErrorCode::UnsupportedFileType),
+        ),
+    ];
+    let content = b"content";
+    for (path, operation, terminal, error_code) in cases {
+        let sink = MemoryFileAuditSink::new();
+        let audit = fixture.file_audit_into(&sink);
+        let result = match operation {
+            FileAuditOperation::Write => fixture
+                .client
+                .write_file(
+                    &session(&fixture),
+                    &audit,
+                    &write_request(path, content, false),
+                    content,
+                )
+                .await
+                .map(|_written| ()),
+            FileAuditOperation::Mkdir => fixture
+                .client
+                .create_directory(&session(&fixture), &audit, &mkdir_request(path, true))
+                .await
+                .map(|_created| ()),
+        };
+        assert_eq!(
+            result.as_ref().err().map(GuestChannelError::code),
+            error_code,
+            "{path}"
+        );
+        let events = sink.events();
+        assert_eq!(
+            outcomes(&sink),
+            vec![FileAuditOutcome::Started, terminal],
+            "{path}"
+        );
+        let expected_ref = path_ref(&fixture, path);
+        for event in &events {
+            assert_eq!(event.operation(), operation, "{path}");
+            assert_eq!(event.path_ref(), expected_ref, "{path}");
+            if operation == FileAuditOperation::Write {
+                assert_eq!(event.size(), Some(content.len() as u64), "{path}");
+                assert_eq!(event.sha256(), Some(sha256_hex(content).as_str()), "{path}");
+            } else {
+                assert_eq!(event.size(), None, "{path}");
+            }
+        }
+        assert_eq!(events[1].error_code(), error_code, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn terminal_audit_failure_after_success_returns_the_audit_error() {
+    let fixture = Fixture::new().await;
+    let sink = FailingSink::new(1);
+    let content = b"written anyway";
+    let result = fixture
+        .client
+        .write_file(
+            &session(&fixture),
+            &fixture.file_audit_into(&sink),
+            &write_request("done.txt", content, false),
+            content,
+        )
+        .await;
+    assert_eq!(code(result), GuestChannelErrorCode::Audit);
+    assert_eq!(
+        std::fs::read(fixture.workspace.path.join("done.txt")).expect("written"),
+        content
+    );
+    assert_eq!(outcomes(&sink.inner), vec![FileAuditOutcome::Started]);
+}
+
+#[tokio::test]
+async fn terminal_audit_failure_after_a_failure_keeps_the_original_error() {
+    let fixture = Fixture::new().await;
+    std::fs::write(fixture.workspace.path.join("taken.txt"), b"old").expect("taken");
+    let sink = FailingSink::new(1);
+    let content = b"refused";
+    let result = fixture
+        .client
+        .write_file(
+            &session(&fixture),
+            &fixture.file_audit_into(&sink),
+            &write_request("taken.txt", content, false),
+            content,
+        )
+        .await;
+    assert_eq!(code(result), GuestChannelErrorCode::AlreadyExists);
+    assert_eq!(outcomes(&sink.inner), vec![FileAuditOutcome::Started]);
+}
+
+/// Forwards a connection to `guest`, but once the client has sent at least
+/// `threshold` bytes, drops whatever the guest answers and closes the
+/// client's side: the guest has the whole upload, the client gets no reply.
+async fn reply_dropping_proxy(
+    guest: std::net::SocketAddr,
+    threshold: usize,
+) -> std::net::SocketAddr {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let address = listener.local_addr().expect("address");
+    tokio::spawn(async move {
+        let (client, _peer) = listener.accept().await.expect("accept");
+        let upstream = tokio::net::TcpStream::connect(guest)
+            .await
+            .expect("connect");
+        let (mut client_read, mut client_write) = client.into_split();
+        let (mut upstream_read, mut upstream_write) = upstream.into_split();
+        let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&sent);
+        tokio::spawn(async move {
+            let mut buffer = vec![0; 64 * 1024];
+            while let Ok(read) = client_read.read(&mut buffer).await {
+                if read == 0 || upstream_write.write_all(&buffer[..read]).await.is_err() {
+                    break;
+                }
+                counted.fetch_add(read, Ordering::SeqCst);
+            }
+        });
+        let mut buffer = vec![0; 64 * 1024];
+        while let Ok(read) = upstream_read.read(&mut buffer).await {
+            if read == 0 || sent.load(Ordering::SeqCst) >= threshold {
+                break;
+            }
+            if client_write.write_all(&buffer[..read]).await.is_err() {
+                break;
+            }
+        }
+        let _closed = client_write.shutdown().await;
+        // Keep reading the guest so it can finish its reply.
+        while upstream_read
+            .read(&mut buffer)
+            .await
+            .is_ok_and(|read| read > 0)
+        {}
+    });
+    address
+}
+
+#[tokio::test]
+async fn lost_reply_after_full_upload_is_unconfirmed() {
+    let fixture = Fixture::new().await;
+    let content = pattern(1024 * 1024, 3);
+    let proxy = reply_dropping_proxy(fixture.address, content.len()).await;
+    let mut session = session(&fixture);
+    session.address = proxy;
+    let result = fixture
+        .client
+        .write_file(
+            &session,
+            &fixture.file_audit(),
+            &write_request("uncertain.bin", &content, false),
+            &content,
+        )
+        .await;
+    assert_eq!(code(result), GuestChannelErrorCode::Unconfirmed);
+    assert_eq!(
+        outcomes(&fixture.file_audit),
+        vec![FileAuditOutcome::Started, FileAuditOutcome::Unconfirmed]
+    );
+    assert_eq!(
+        fixture.file_audit.events()[1].error_code(),
+        Some(GuestChannelErrorCode::Unconfirmed)
+    );
+
+    // Unreachable before anything is sent: an ordinary failure.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")
+        .expect("reserve")
+        .local_addr()
+        .expect("address");
+    let sink = MemoryFileAuditSink::new();
+    let mut session = self::session(&fixture);
+    session.address = closed;
+    let result = fixture
+        .client
+        .write_file(
+            &session,
+            &fixture.file_audit_into(&sink),
+            &write_request("unsent.bin", &content, false),
+            &content,
+        )
+        .await;
+    assert_eq!(code(result), GuestChannelErrorCode::Unavailable);
+    assert_eq!(
+        outcomes(&sink),
+        vec![FileAuditOutcome::Started, FileAuditOutcome::Failed]
+    );
+}
+
+#[tokio::test]
+async fn file_audit_never_contains_the_path() {
+    let fixture = Fixture::new().await;
+    std::fs::create_dir(fixture.workspace.path.join("secret-dir")).expect("dir");
+    write(&fixture, "secret-dir/payroll-2027.txt", b"salaries", false)
+        .await
+        .expect("write");
+    mkdir(&fixture, "secret-dir/payroll-archive", false)
+        .await
+        .expect("mkdir");
+    let events = fixture.file_audit.events();
+    assert_eq!(events.len(), 4);
+    for event in &events {
+        let json = serde_json::to_string(event).expect("json");
+        let debug = format!("{event:?}");
+        for text in [&json, &debug] {
+            assert!(!text.contains("secret-dir"), "{text}");
+            assert!(!text.contains("payroll"), "{text}");
+        }
+        assert!(event.path_ref().starts_with("ref:path:"));
+        assert!(
+            !debug.contains(event.path_ref()),
+            "Debug redacts the reference"
+        );
+    }
 }

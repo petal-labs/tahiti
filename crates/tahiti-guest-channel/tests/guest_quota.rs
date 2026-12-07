@@ -68,12 +68,19 @@ async fn disk_quota_exhaustion_fails_safely_and_leaves_targets_intact() {
         credential: &fixture.credential,
         address: fixture.address,
     };
+    let audit = fixture.file_audit();
     let write = |path: &'static str, content: Vec<u8>, overwrite: bool| {
         let session = &session;
+        let audit = &audit;
         let client = &fixture.client;
         async move {
             client
-                .write_file(session, &request(path, &content, overwrite), &content)
+                .write_file(
+                    session,
+                    audit,
+                    &request(path, &content, overwrite),
+                    &content,
+                )
                 .await
         }
     };

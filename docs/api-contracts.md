@@ -12,10 +12,10 @@ This page indexes them.
 
 | Contract | Version | Source | Fixtures and tests |
 | --- | --- | --- | --- |
-| Sandbox REST protocol | 1.7.0 | `protocol/openapi.yaml`; ADR-009, ADR-038, ADR-041 | `protocol/fixtures/*.json`, `protocol/fixtures/http/`; `crates/tahiti-protocol/tests/protocol_contract.rs`; `crates/tahiti-client/tests/conformance.rs`; `protocol/go` |
+| Sandbox REST protocol | 1.8.0 | `protocol/openapi.yaml`; ADR-009, ADR-038, ADR-041 | `protocol/fixtures/*.json`, `protocol/fixtures/http/`; `crates/tahiti-protocol/tests/protocol_contract.rs`; `crates/tahiti-client/tests/conformance.rs`; `protocol/go` |
 | Error envelope | 1 | `ErrorEnvelope` in `crates/tahiti-protocol`; ADR-009 | `protocol/fixtures/error-envelope.json` |
-| Rust client | Protocol 1.7 | `crates/tahiti-client` | `crates/tahiti-client/tests/conformance.rs` |
-| Go client | Protocol 1.7, module `v1.7.0` | `protocol/go/client`, generated from the OpenAPI document; released as the tag `protocol/go/v1.7.0` (ADR-061) | `cd protocol/go && go generate ./... && go test ./...`; `./tests/go_module_release_contract.sh` |
+| Rust client | Protocol 1.8 | `crates/tahiti-client` | `crates/tahiti-client/tests/conformance.rs` |
+| Go client | Protocol 1.8, module `v1.8.0` | `protocol/go/client`, generated from the OpenAPI document; released as the tag `protocol/go/v1.8.0` (ADR-061) | `cd protocol/go && go generate ./... && go test ./...`; `./tests/go_module_release_contract.sh` |
 
 The protocol operations are:
 
@@ -39,11 +39,11 @@ a deployed service (`runtime/evidence/azure-2026-11-20-control-plane-service.jso
 ### Importing the Go client
 
 The module `github.com/petal-labs/tahiti/protocol/go` is versioned with the
-protocol it speaks: protocol 1.7.0 is the tag `protocol/go/v1.7.0`. Code
+protocol it speaks: protocol 1.8.0 is the tag `protocol/go/v1.8.0`. Code
 outside this repository requires that version, with no `replace` directive:
 
 ```sh
-go get github.com/petal-labs/tahiti/protocol/go@v1.7.0
+go get github.com/petal-labs/tahiti/protocol/go@v1.8.0
 ```
 
 The repository is private, so the Go tool must fetch it from GitHub

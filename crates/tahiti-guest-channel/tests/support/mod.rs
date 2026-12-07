@@ -11,15 +11,21 @@ use std::{
 use tahiti_auth::{AuthorizationContext, IdentityBinding};
 use tahiti_guest_channel::{
     EXEC_SCOPE, ExecAuditEvent, ExecAuditOutcome, ExecAuditSink, ExecConfig, ExecLimits,
-    ExecSession, ExecTermination, GuestChannelClient, GuestChannelError, GuestCredentialIssuer,
-    GuestServer, ManagerCredential, MemoryExecAuditSink, OutputStream,
+    ExecSession, ExecTermination, FileAudit, GuestChannelClient, GuestChannelError,
+    GuestCredentialIssuer, GuestServer, ManagerCredential, MemoryExecAuditSink,
+    MemoryFileAuditSink, OutputStream,
 };
 use tahiti_manager::{LeaseManager, LeaseRequest, LeaseTarget, MemoryStateStore, SystemClock};
 use tahiti_protocol::{ExecRequest, ProtocolVersion};
+use tahiti_telemetry::Pseudonymizer;
 use tokio::net::TcpListener;
 
 pub const SANDBOX: &str = "sandbox-1";
 pub const SHIM: &str = env!("CARGO_BIN_EXE_tahiti-guest");
+/// The workspace binding the fixture scopes path references by.
+pub const WORKSPACE_BINDING: &str = "workspace-binding-a";
+/// The fixture's deployment reference key.
+pub const REFERENCE_KEY: [u8; 32] = [7; 32];
 
 pub struct Fixture {
     pub manager: LeaseManager<MemoryStateStore, SystemClock>,
@@ -31,6 +37,8 @@ pub struct Fixture {
     pub credential: ManagerCredential,
     pub address: SocketAddr,
     pub audit: MemoryExecAuditSink,
+    pub file_audit: MemoryFileAuditSink,
+    pub references: Pseudonymizer,
     pub workspace: Workspace,
 }
 
@@ -126,7 +134,26 @@ impl Fixture {
             credential,
             address,
             audit: MemoryExecAuditSink::new(),
+            file_audit: MemoryFileAuditSink::new(),
+            references: Pseudonymizer::new(&REFERENCE_KEY).expect("reference key"),
             workspace,
+        }
+    }
+
+    /// File operation audit into the fixture's sink.
+    pub fn file_audit(&self) -> FileAudit<'_> {
+        self.file_audit_into(&self.file_audit)
+    }
+
+    /// File operation audit into another sink.
+    pub fn file_audit_into<'a>(
+        &'a self,
+        sink: &'a dyn tahiti_guest_channel::FileAuditSink,
+    ) -> FileAudit<'a> {
+        FileAudit {
+            sink,
+            references: &self.references,
+            workspace_binding: WORKSPACE_BINDING,
         }
     }
 

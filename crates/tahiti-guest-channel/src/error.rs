@@ -1,8 +1,10 @@
 use std::{error::Error, fmt};
 
+use serde::{Deserialize, Serialize};
 use tahiti_protocol::{ErrorCode, ErrorEnvelope, ProtocolVersion};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum GuestChannelErrorCode {
     Forbidden,
     Expired,
@@ -21,6 +23,8 @@ pub enum GuestChannelErrorCode {
     AlreadyExists,
     QuotaExceeded,
     ChecksumMismatch,
+    /// Written content may be visible but is not confirmed durable.
+    Unconfirmed,
     Privileged,
     Internal,
 }
@@ -100,7 +104,7 @@ impl GuestChannelError {
         Self::new(
             GuestChannelErrorCode::Audit,
             ErrorCode::Internal,
-            "exec audit storage failed",
+            "audit storage failed",
         )
     }
 
@@ -165,6 +169,14 @@ impl GuestChannelError {
             GuestChannelErrorCode::ChecksumMismatch,
             ErrorCode::InvalidRequest,
             "written content does not match its checksum",
+        )
+    }
+
+    pub(crate) fn unconfirmed() -> Self {
+        Self::new(
+            GuestChannelErrorCode::Unconfirmed,
+            ErrorCode::Unconfirmed,
+            "written content may be visible but is not confirmed durable",
         )
     }
 

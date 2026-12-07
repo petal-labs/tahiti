@@ -9,11 +9,12 @@ use tahiti_egress::{
     DirectConnector, EgressProxy, FileEgressAuditSink, ProxyOptions, ResolvingPolicy,
     SystemResolver,
 };
-use tahiti_guest_channel::FileExecAuditSink;
+use tahiti_guest_channel::{FileExecAuditSink, JsonlFileAuditSink};
 use tahiti_manager::{
     FileLifecycleAuditSink, FileStateStore, LeaseManager, ManagerError, ManagerErrorCode,
     StateAnchor, SystemClock,
 };
+use tahiti_telemetry::Pseudonymizer;
 use tokio::{net::TcpListener, sync::watch};
 
 use crate::{
@@ -128,21 +129,8 @@ pub async fn prepare(
     let operators = operators(&mut config)?;
     let operator_audit = operators.as_ref().map(|(audit, _policy)| audit.clone());
     let audit = config.audit().clone();
-    let volume_audit = config.workspace_volumes().map(|volumes| &volumes.audit);
-    let egress_audit = config.egress().map(|egress| egress.audit().to_owned());
-    for path in [
-        &audit.control,
-        &audit.lifecycle,
-        &audit.exec,
-        &audit.runtime,
-    ]
-    .into_iter()
-    .chain(volume_audit)
-    .chain(egress_audit.as_ref())
-    .chain(operator_audit.as_ref())
-    {
-        probe(path).map_err(|()| StartupError::Audit)?;
-    }
+    probe_audit(&config, operator_audit.as_ref())?;
+    let references = Arc::new(reference_key(&audit.reference_key)?);
     // The proxy's policy, roots, and address are proven before anything
     // starts; without them, no sandbox gets egress.
     let egress = match config.egress() {
@@ -174,6 +162,8 @@ pub async fn prepare(
         control_audit: Arc::new(FileControlAuditSink::new(&audit.control)),
         lifecycle_audit: Arc::new(FileLifecycleAuditSink::new(&audit.lifecycle)),
         exec_audit: Arc::new(FileExecAuditSink::new(&audit.exec)),
+        file_audit: Arc::new(JsonlFileAuditSink::new(&audit.files)),
+        references,
         lease_duration_ms: config.lease_duration_ms(),
         volumes,
     })
@@ -215,6 +205,51 @@ pub async fn prepare(
         reconcile_interval: config.reconcile_interval(),
         egress,
     })
+}
+
+/// Proves every audit stream can be appended to.
+fn probe_audit(
+    config: &ServiceConfig,
+    operator_audit: Option<&std::path::PathBuf>,
+) -> Result<(), StartupError> {
+    let audit = config.audit();
+    let volume_audit = config.workspace_volumes().map(|volumes| &volumes.audit);
+    let egress_audit = config.egress().map(|egress| egress.audit().to_owned());
+    for path in [
+        &audit.control,
+        &audit.lifecycle,
+        &audit.exec,
+        &audit.files,
+        &audit.runtime,
+    ]
+    .into_iter()
+    .chain(volume_audit)
+    .chain(egress_audit.as_ref())
+    .chain(operator_audit)
+    {
+        probe(path).map_err(|()| StartupError::Audit)?;
+    }
+    Ok(())
+}
+
+/// The largest reference key file read; ADR-043 keys are 32 bytes or more.
+const MAX_REFERENCE_KEY_BYTES: u64 = 4_096;
+
+/// Reads the deployment reference key once. A missing, unreadable,
+/// oversized, or short key refuses to start: file audit cannot reference
+/// paths without it.
+fn reference_key(path: &std::path::Path) -> Result<Pseudonymizer, StartupError> {
+    use std::io::Read as _;
+
+    let file = std::fs::File::open(path).map_err(|_error| StartupError::Configuration)?;
+    let mut key = zeroize::Zeroizing::new(Vec::new());
+    file.take(MAX_REFERENCE_KEY_BYTES + 1)
+        .read_to_end(&mut key)
+        .map_err(|_error| StartupError::Configuration)?;
+    if key.len() as u64 > MAX_REFERENCE_KEY_BYTES {
+        return Err(StartupError::Configuration);
+    }
+    Pseudonymizer::new(&key).map_err(|_error| StartupError::Configuration)
 }
 
 /// Locks the lease state and opens it, against its rollback anchor when

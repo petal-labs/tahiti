@@ -103,5 +103,93 @@ itself is intact, and such files are visible in listings.
 
 A guest that swaps the temporary name during the brief publish step can make
 the commit fail its identity check. This only affects that guest's own
-workspace. Writes and directory creation are not audited, matching reads;
-exec audit (ADR-014) covers command execution.
+workspace, and the write reports `unconfirmed`.
+
+The amendment below supersedes the original limits: a partial temporary file
+left by a killed helper, an error after publication that looks like "target
+unchanged", and unaudited writes (#77).
+
+## Amendment: crash-safe staging, `unconfirmed`, and file audit (#77)
+
+- Date: 2026-12-07
+
+### Anonymous staging
+
+On Linux a write streams into an anonymous file, opened with `O_TMPFILE` in
+the parent directory and without `O_EXCL`, which would forbid linking it. It
+has no name while content arrives, so a helper killed mid-write leaves
+nothing in the workspace, and the kernel frees the partial content.
+
+- **Create:** after the checksum and fsync, `linkat` links the file to the
+  target name through `/proc/self/fd/<n>` with `AT_SYMLINK_FOLLOW`. This
+  needs no privilege. Like the named link, it fails atomically with
+  `already_exists` if the name exists.
+- **Replace:** the file is linked to a fresh `.tahiti-write-<random>` name
+  and renamed over the target. It has a name only between those two calls.
+  A kill exactly then can leave one complete, fsynced temporary file beside
+  an intact target.
+- **Fallback:** where `O_TMPFILE` is unsupported (`EOPNOTSUPP`, `EISDIR`,
+  `EINVAL`) or `/proc/self/fd` is absent, the original named temporary file
+  is used, and on other platforms always. The choice is made per write,
+  because the workspace volume can change under a running helper.
+- A startup sweep for `.tahiti-write-*` files stays rejected: it would delete
+  agent files that use the prefix, and it walks the whole workspace.
+
+Confinement, the publication steps, and every refusal are unchanged.
+
+### `unconfirmed`
+
+Any failure at or after the step that makes the new content visible returns
+the stable code `unconfirmed`, never a code that implies the target is
+unchanged. This covers:
+
+- unlinking a named temporary file after its link;
+- the parent directory's fsync;
+- the identity check.
+
+On the manager side, once the final chunk has been handed to the connection,
+any failure other than an error the guest reports also returns
+`unconfirmed`: a failed flush, the deadline, and a lost or malformed reply.
+Buffered bytes can still reach the guest after the call gives up. Protocol 1.8 carries it as HTTP 500
+`unconfirmed`. A caller negotiated below 1.8 gets `internal`, because a 1.7
+client treats an unknown code as malformed. Callers treat the write as failed
+but possibly visible, and converge by reading the file or writing it again
+with `overwrite`. The uncertainty cannot be removed: retrying an fsync does
+not prove durability.
+
+### Audit
+
+Writes and directory creation are audited like exec (ADR-014), by the
+manager-side client:
+
+- **Before effect.** A `started` record is stored before the guest is
+  contacted. If it cannot be stored, nothing is sent.
+- **One outcome.** Exactly one terminal record follows: `written`, `created`,
+  `already_present`, `rejected`, `unconfirmed`, or `failed`, with the stable
+  error code when there is one. If it cannot be stored after a success, the
+  call fails with `audit`, as for exec. After a failure the call keeps its
+  own error, so the caller still learns that a write is `unconfirmed`.
+- **What a record carries:** the operation, the sandbox and lease, the
+  declared size and SHA-256 for a write, and `overwrite` or `parents`.
+- **No path.** A record never carries the path or the content. It carries
+  `path_ref`, a keyed reference (ADR-043) scoped by the caller's workspace
+  binding, which a holder of the deployment key can recompute for a suspected
+  path.
+
+The `tahiti` service appends these records to `audit.files`.
+
+### Evidence
+
+The Phase 2 exit gate (`scripts/verify-phase2-gate.sh`) runs the tests by
+exact name:
+
+- `killing_the_helper_mid_write_leaves_no_entry` kills the real helper
+  mid-stream on Linux.
+- `directory_fsync_failure_after_publish_is_unconfirmed` and
+  `identity_check_failure_after_publish_is_unconfirmed` inject failures that
+  exist only in test builds.
+- `lost_reply_after_full_upload_is_unconfirmed` drops the reply through a
+  proxy.
+- `file_audit_is_recorded_before_the_guest_is_contacted`,
+  `each_file_operation_records_started_then_one_terminal_outcome`, and
+  `file_audit_never_contains_the_path` cover the audit.

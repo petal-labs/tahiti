@@ -21,6 +21,8 @@ pub enum ErrorCode {
     StaleLease,
     /// The sandbox already has an active lease from another claim.
     LeaseConflict,
+    /// A write failed after its content may have become visible (1.8).
+    Unconfirmed,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
