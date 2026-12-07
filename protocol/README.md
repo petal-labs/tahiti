@@ -1,4 +1,4 @@
-# Tahiti protocol 1.7
+# Tahiti protocol 1.8
 
 The public schema is [`openapi.yaml`](openapi.yaml). JSON request bodies are
 limited to 65,536 bytes and use closed object schemas. Tenant identity is never
@@ -51,6 +51,16 @@ lease that is released, expired, superseded, or another workload's fails with
 HTTP 409 and `stale_lease`, and nothing changes. `getLease` reports the
 caller's own lease that is no longer active the same way. Both clients treat
 a renewal answer negotiated below 1.7 as `incompatible_version` (ADR-041).
+
+Version 1.8 adds the error code `unconfirmed`, with HTTP 500, for
+`writeFile`. It means the write failed after its new content may have become
+visible, so the content is not confirmed durable. A failure before
+publication keeps its own code and leaves the target unchanged. Treat an
+unconfirmed write as failed but possibly visible, and converge by reading
+the file or writing it again with `overwrite`. Retrying an fsync does not
+prove durability. A caller negotiated below 1.8 gets `internal` instead,
+because a 1.7 client treats an unknown code as a malformed response
+(ADR-016).
 
 Clients send `Tahiti-Protocol-Version: <major>.<minor>`. A server accepts the
 current major and selects the lower supported minor. A different major fails

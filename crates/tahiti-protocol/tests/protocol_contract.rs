@@ -63,7 +63,7 @@ fn golden_fixtures_round_trip_without_information_loss() {
 #[test]
 fn negotiates_compatible_minor_and_rejects_incompatible_major() {
     let negotiated =
-        negotiate(ProtocolVersion { major: 1, minor: 7 }).expect("same major should negotiate");
+        negotiate(ProtocolVersion { major: 1, minor: 8 }).expect("same major should negotiate");
     assert_eq!(
         negotiated,
         ProtocolVersion {
@@ -443,7 +443,6 @@ fn protocol_one_six_fences_data_plane_operations_by_lease() {
 
 #[test]
 fn protocol_one_seven_renews_a_lease_for_a_server_chosen_duration() {
-    assert_eq!((PROTOCOL_MAJOR, PROTOCOL_MINOR), (1, 7));
     let renew: LeaseRenewRequest = decode(RENEW_FIXTURE).expect("renew fixture should decode");
     assert_eq!(renew.sandbox_id, "sbx_01");
     for invalid in [
@@ -458,4 +457,18 @@ fn protocol_one_seven_renews_a_lease_for_a_server_chosen_duration() {
             decode::<LeaseRenewRequest>(invalid.as_bytes()).expect_err("an invalid renewal");
         assert_eq!(error.envelope().code, ErrorCode::InvalidRequest);
     }
+}
+
+#[test]
+fn protocol_one_eight_reports_unconfirmed_writes() {
+    assert_eq!((PROTOCOL_MAJOR, PROTOCOL_MINOR), (1, 8));
+    let unconfirmed: ErrorEnvelope = decode(
+        br#"{"version":{"major":1,"minor":8},"code":"unconfirmed","message":"written content may be visible but is not confirmed durable"}"#,
+    )
+    .expect("unconfirmed is a stable code");
+    assert_eq!(unconfirmed.code, ErrorCode::Unconfirmed);
+    assert_eq!(
+        serde_json::to_value(ErrorCode::Unconfirmed).expect("encode"),
+        serde_json::json!("unconfirmed")
+    );
 }

@@ -1304,9 +1304,8 @@ fn guest_error(error: &GuestChannelError) -> ServiceError {
         | GuestChannelErrorCode::UnsupportedFileType
         | GuestChannelErrorCode::AlreadyExists
         | GuestChannelErrorCode::QuotaExceeded => ServiceError::invalid_request(),
-        GuestChannelErrorCode::Audit
-        | GuestChannelErrorCode::Internal
-        | GuestChannelErrorCode::Unconfirmed => ServiceError::internal(),
+        GuestChannelErrorCode::Audit | GuestChannelErrorCode::Internal => ServiceError::internal(),
+        GuestChannelErrorCode::Unconfirmed => ServiceError::new(ServiceErrorKind::Unconfirmed),
         GuestChannelErrorCode::Expired
         | GuestChannelErrorCode::Unauthenticated
         | GuestChannelErrorCode::Unavailable

@@ -29,6 +29,7 @@ const (
 	ErrorCodeMessageTooLarge     ErrorCode = "message_too_large"
 	ErrorCodeMissingCredential   ErrorCode = "missing_credential"
 	ErrorCodeStaleLease          ErrorCode = "stale_lease"
+	ErrorCodeUnconfirmed         ErrorCode = "unconfirmed"
 	ErrorCodeUntrustedIdentity   ErrorCode = "untrusted_identity"
 )
 
@@ -56,6 +57,8 @@ func (e ErrorCode) Valid() bool {
 	case ErrorCodeMissingCredential:
 		return true
 	case ErrorCodeStaleLease:
+		return true
+	case ErrorCodeUnconfirmed:
 		return true
 	case ErrorCodeUntrustedIdentity:
 		return true
@@ -523,8 +526,12 @@ type ClientInterface interface {
 	// with any type of body and a specified content type.
 	//
 	// Atomically creates, or with `overwrite` replaces, one regular file of at
-	// most 16 MiB. The content must match the declared size and SHA-256; on any
-	// failure the target is left unchanged. Requires the `fs.write` scope.
+	// most 16 MiB. The content must match the declared size and SHA-256. A
+	// failure before publication leaves the target unchanged. From protocol
+	// 1.8, a failure after the new content may have become visible is 500
+	// `unconfirmed`: treat the write as failed but possibly visible, and
+	// converge by reading the file or writing it again with `overwrite`.
+	// Requires the `fs.write` scope.
 	WriteFileWithBody(ctx context.Context, params *WriteFileParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
 
 	// GetLease performs a GET /v1/leases/{lease_id} (the `GetLease` operationId) request.
@@ -683,8 +690,12 @@ func (c *Client) ReadFile(ctx context.Context, params *ReadFileParams, body Read
 // with any type of body and a specified content type.
 //
 // Atomically creates, or with `overwrite` replaces, one regular file of at
-// most 16 MiB. The content must match the declared size and SHA-256; on any
-// failure the target is left unchanged. Requires the `fs.write` scope.
+// most 16 MiB. The content must match the declared size and SHA-256. A
+// failure before publication leaves the target unchanged. From protocol
+// 1.8, a failure after the new content may have become visible is 500
+// `unconfirmed`: treat the write as failed but possibly visible, and
+// converge by reading the file or writing it again with `overwrite`.
+// Requires the `fs.write` scope.
 func (c *Client) WriteFileWithBody(ctx context.Context, params *WriteFileParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewWriteFileRequestWithBody(c.Server, params, contentType, body)
 	if err != nil {
@@ -1419,8 +1430,12 @@ type ClientWithResponsesInterface interface {
 	// with any type of body and a specified content type.
 	//
 	// Atomically creates, or with `overwrite` replaces, one regular file of at
-	// most 16 MiB. The content must match the declared size and SHA-256; on any
-	// failure the target is left unchanged. Requires the `fs.write` scope.
+	// most 16 MiB. The content must match the declared size and SHA-256. A
+	// failure before publication leaves the target unchanged. From protocol
+	// 1.8, a failure after the new content may have become visible is 500
+	// `unconfirmed`: treat the write as failed but possibly visible, and
+	// converge by reading the file or writing it again with `overwrite`.
+	// Requires the `fs.write` scope.
 	//
 	// Returns a wrapper object for the known response body format(s).
 	WriteFileWithBodyWithResponse(ctx context.Context, params *WriteFileParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*WriteFileResponse, error)
@@ -2347,8 +2362,12 @@ func (c *ClientWithResponses) ReadFileWithResponse(ctx context.Context, params *
 // with any type of body and a specified content type.
 //
 // Atomically creates, or with `overwrite` replaces, one regular file of at
-// most 16 MiB. The content must match the declared size and SHA-256; on any
-// failure the target is left unchanged. Requires the `fs.write` scope.
+// most 16 MiB. The content must match the declared size and SHA-256. A
+// failure before publication leaves the target unchanged. From protocol
+// 1.8, a failure after the new content may have become visible is 500
+// `unconfirmed`: treat the write as failed but possibly visible, and
+// converge by reading the file or writing it again with `overwrite`.
+// Requires the `fs.write` scope.
 //
 // Returns a wrapper object for the known response body format(s).
 func (c *ClientWithResponses) WriteFileWithBodyWithResponse(ctx context.Context, params *WriteFileParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*WriteFileResponse, error) {

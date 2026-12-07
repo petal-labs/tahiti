@@ -173,7 +173,7 @@ impl GuestChannelError {
     pub(crate) fn unconfirmed() -> Self {
         Self::new(
             GuestChannelErrorCode::Unconfirmed,
-            ErrorCode::Internal,
+            ErrorCode::Unconfirmed,
             "written content may be visible but is not confirmed durable",
         )
     }

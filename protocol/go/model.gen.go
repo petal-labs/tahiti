@@ -16,6 +16,7 @@ const (
 	ErrorCodeMessageTooLarge     ErrorCode = "message_too_large"
 	ErrorCodeMissingCredential   ErrorCode = "missing_credential"
 	ErrorCodeStaleLease          ErrorCode = "stale_lease"
+	ErrorCodeUnconfirmed         ErrorCode = "unconfirmed"
 	ErrorCodeUntrustedIdentity   ErrorCode = "untrusted_identity"
 )
 
@@ -43,6 +44,8 @@ func (e ErrorCode) Valid() bool {
 	case ErrorCodeMissingCredential:
 		return true
 	case ErrorCodeStaleLease:
+		return true
+	case ErrorCodeUnconfirmed:
 		return true
 	case ErrorCodeUntrustedIdentity:
 		return true

@@ -17,7 +17,7 @@ The live evidence is in `runtime/evidence/`.
 | Agent Sandbox | v1.0.11 | `scripts/install-agent-sandbox.sh` (manifest SHA-256, controller digest) | Every live run |
 | Metrics Server | v0.9.1 | `deploy/cluster/install-addons.sh` | Capacity run and fresh install |
 | Hardware | Hardware virtualization (`/dev/kvm`). Validated on Azure `Standard_D8s_v3` sandbox nodes with nested virtualization, and `Standard_D4s_v3` system nodes. | — | Capacity run and fresh install |
-| Sandbox protocol | 1.7.0 (`protocol/openapi.yaml`) | `crates/tahiti-protocol` | CI protocol interoperability |
+| Sandbox protocol | 1.8.0 (`protocol/openapi.yaml`) | `crates/tahiti-protocol` | CI protocol interoperability |
 | Rust toolchain | 1.100.0 | `rust-toolchain.toml` | CI |
 | Go, PetalFlow | Go 1.27.1; PetalFlow v1.1.0 | `integrations/petalflow/go.mod` | CI PetalFlow lifecycle and Phase 7 gate |
 | Browser runtime | Chromium from the pinned `chromedp/headless-shell` digest; the host Chromium the browser broker launches | `runtime/conformance.json`, `deploy/images/bench-browser` | Phase 6 gate; capacity run |

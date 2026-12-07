@@ -1,7 +1,10 @@
 use std::{error::Error, fmt};
 
 use http::StatusCode;
-use tahiti_protocol::{ErrorCode, ErrorEnvelope, ProtocolVersion};
+use tahiti_protocol::{ErrorCode, ErrorEnvelope, PROTOCOL_MINOR, ProtocolVersion};
+
+/// The first minor that knows the `unconfirmed` code.
+const UNCONFIRMED_MINOR: u16 = 8;
 
 /// Why the service refused a request. Each kind has one HTTP status, one
 /// stable protocol code, and one fixed message: nothing from the request,
@@ -43,6 +46,8 @@ pub enum ServiceErrorKind {
     UnknownOperation,
     MethodNotAllowed,
     GuestUnavailable,
+    /// A write failed after its content may have become visible (#77).
+    Unconfirmed,
     Internal,
 }
 
@@ -100,9 +105,9 @@ impl ServiceError {
             | ServiceErrorKind::ProfileNotDeleted => StatusCode::CONFLICT,
             ServiceErrorKind::UnknownOperation => StatusCode::NOT_FOUND,
             ServiceErrorKind::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
-            ServiceErrorKind::GuestUnavailable | ServiceErrorKind::Internal => {
-                StatusCode::INTERNAL_SERVER_ERROR
-            }
+            ServiceErrorKind::GuestUnavailable
+            | ServiceErrorKind::Unconfirmed
+            | ServiceErrorKind::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
 
@@ -131,6 +136,7 @@ impl ServiceError {
             | ServiceErrorKind::ProfileUnconfirmed
             | ServiceErrorKind::ProfileHeld
             | ServiceErrorKind::ProfileNotDeleted => ErrorCode::LeaseConflict,
+            ServiceErrorKind::Unconfirmed => ErrorCode::Unconfirmed,
             ServiceErrorKind::GuestUnavailable | ServiceErrorKind::Internal => ErrorCode::Internal,
         }
     }
@@ -169,16 +175,32 @@ impl ServiceError {
             ServiceErrorKind::UnknownOperation => "operation is not published",
             ServiceErrorKind::MethodNotAllowed => "method is not allowed for this operation",
             ServiceErrorKind::GuestUnavailable => "sandbox guest is unavailable",
+            ServiceErrorKind::Unconfirmed => {
+                "written content may be visible but is not confirmed durable"
+            }
             ServiceErrorKind::Internal => "service is unavailable",
         }
     }
 
     #[must_use]
     pub fn envelope(&self) -> ErrorEnvelope {
+        self.envelope_for(PROTOCOL_MINOR)
+    }
+
+    /// The envelope for a caller that negotiated `minor`. A code newer than
+    /// that minor is malformed to the caller, so it gets the closest code it
+    /// knows instead.
+    #[must_use]
+    pub fn envelope_for(&self, minor: u16) -> ErrorEnvelope {
+        let error = if self.kind == ServiceErrorKind::Unconfirmed && minor < UNCONFIRMED_MINOR {
+            Self::internal()
+        } else {
+            *self
+        };
         ErrorEnvelope {
             version: ProtocolVersion::current(),
-            code: self.code(),
-            message: self.message().to_owned(),
+            code: error.code(),
+            message: error.message().to_owned(),
         }
     }
 }
@@ -190,3 +212,20 @@ impl fmt::Display for ServiceError {
 }
 
 impl Error for ServiceError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unconfirmed_is_a_server_failure_reported_only_from_protocol_one_eight() {
+        let error = ServiceError::new(ServiceErrorKind::Unconfirmed);
+        assert_eq!(error.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(error.envelope_for(8).code, ErrorCode::Unconfirmed);
+        // A 1.7 client treats an unknown code as malformed, so it gets the
+        // closest stable code instead.
+        let below = error.envelope_for(7);
+        assert_eq!(below.code, ErrorCode::Internal);
+        assert_eq!(below.message, ServiceError::internal().message());
+    }
+}
