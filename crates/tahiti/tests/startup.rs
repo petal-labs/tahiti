@@ -62,6 +62,8 @@ fn with_egress(document: &Value, dir: &TempDir, pki: &Pki) -> Value {
 /// A complete configuration whose files live in `dir`.
 fn document(dir: &TempDir, pki: &Pki) -> Value {
     let tls = pki.write_server_files(dir);
+    let reference_key = dir.join("reference.key");
+    std::fs::write(&reference_key, [9_u8; 32]).expect("reference key");
     json!({
         "version": 1,
         "listen": "127.0.0.1:0",
@@ -81,7 +83,9 @@ fn document(dir: &TempDir, pki: &Pki) -> Value {
             "control": dir.join("control.jsonl"),
             "lifecycle": dir.join("lifecycle.jsonl"),
             "exec": dir.join("exec.jsonl"),
+            "files": dir.join("files.jsonl"),
             "runtime": dir.join("runtime.jsonl"),
+            "reference_key": reference_key,
         },
         "kubernetes": {"namespace": "tahiti-sandboxes"},
     })
@@ -269,6 +273,28 @@ async fn the_service_starts_only_once_every_security_dependency_is_proven() {
             StartupError::Audit,
         ),
         (
+            "unwritable file audit",
+            set(
+                &valid,
+                "/audit/files",
+                json!(dir.join("no-such-directory").join("files.jsonl")),
+            ),
+            healthy(),
+            StartupError::Audit,
+        ),
+        (
+            "missing reference key",
+            set(&valid, "/audit/reference_key", json!(missing)),
+            healthy(),
+            StartupError::Configuration,
+        ),
+        (
+            "short reference key",
+            set(&valid, "/audit/reference_key", json!(short_key(&dir))),
+            healthy(),
+            StartupError::Configuration,
+        ),
+        (
             "unverified runtime",
             valid.clone(),
             failing,
@@ -289,6 +315,36 @@ async fn the_service_starts_only_once_every_security_dependency_is_proven() {
         assert_eq!(error, expected, "{name}");
         assert_eq!(backend.creates(), 0, "{name}: nothing was created");
     }
+}
+
+#[test]
+fn the_file_audit_stream_and_reference_key_are_required() {
+    let dir = TempDir::new("file-audit-config");
+    let valid = document(&dir, &Pki::new());
+    for (name, document) in [
+        ("no file audit stream", remove(&valid, "/audit", "files")),
+        (
+            "no reference key",
+            remove(&valid, "/audit", "reference_key"),
+        ),
+        (
+            "file audit shared with control",
+            set(&valid, "/audit/files", valid["audit"]["control"].clone()),
+        ),
+        (
+            "relative reference key",
+            set(&valid, "/audit/reference_key", json!("reference.key")),
+        ),
+    ] {
+        assert!(parse(&document).is_err(), "{name} must be refused");
+    }
+}
+
+/// A reference key one byte shorter than ADR-043's minimum.
+fn short_key(dir: &TempDir) -> std::path::PathBuf {
+    let path = dir.join("short-reference.key");
+    std::fs::write(&path, [9_u8; 31]).expect("short key");
+    path
 }
 
 fn write_other_key(dir: &TempDir) -> std::path::PathBuf {

@@ -181,8 +181,8 @@ fn guest_binary_refuses_ambient_credentials_and_bad_arguments() {
 async fn killing_the_helper_mid_write_leaves_no_entry() {
     use std::os::unix::fs::PermissionsExt;
 
-    use tahiti_guest_channel::{FS_WRITE_SCOPE, FileSession};
-    use tahiti_protocol::FileWriteRequest;
+    use tahiti_guest_channel::{FileAudit, FileSession, MemoryFileAuditSink};
+    use tahiti_telemetry::Pseudonymizer;
 
     let manager = LeaseManager::open(MemoryStateStore::new(), SystemClock).expect("manager");
     let issuer = GuestCredentialIssuer::new(SystemClock).expect("issuer");
@@ -239,15 +239,7 @@ async fn killing_the_helper_mid_write_leaves_no_entry() {
     }
 
     let content = vec![b'x'; 16 * 1024 * 1024];
-    let request = FileWriteRequest {
-        version: ProtocolVersion::current(),
-        sandbox_id: "sandbox-1".to_owned(),
-        path: "large.bin".to_owned(),
-        size: content.len() as u64,
-        sha256: sha256_hex(&content),
-        overwrite: false,
-        scopes: vec![FS_WRITE_SCOPE.to_owned()],
-    };
+    let request = create_request("large.bin", &content);
     let session = FileSession {
         manager: &manager,
         authorization: &owner,
@@ -255,7 +247,14 @@ async fn killing_the_helper_mid_write_leaves_no_entry() {
         credential: &credential,
         address,
     };
-    let writing = client.write_file(&session, &request, &content);
+    let sink = MemoryFileAuditSink::new();
+    let references = Pseudonymizer::new(&[7; 32]).expect("reference key");
+    let audit = FileAudit {
+        sink: &sink,
+        references: &references,
+        workspace_binding: "workspace-binding-a",
+    };
+    let writing = client.write_file(&session, &audit, &request, &content);
     tokio::pin!(writing);
 
     // Kill the helper once it holds a file open in the workspace, which
@@ -280,6 +279,19 @@ async fn killing_the_helper_mid_write_leaves_no_entry() {
         std::fs::read(workspace.join("existing.txt")).expect("existing"),
         b"kept"
     );
+}
+
+#[cfg(target_os = "linux")]
+fn create_request(path: &str, content: &[u8]) -> tahiti_protocol::FileWriteRequest {
+    tahiti_protocol::FileWriteRequest {
+        version: ProtocolVersion::current(),
+        sandbox_id: "sandbox-1".to_owned(),
+        path: path.to_owned(),
+        size: content.len() as u64,
+        sha256: sha256_hex(content),
+        overwrite: false,
+        scopes: vec![tahiti_guest_channel::FS_WRITE_SCOPE.to_owned()],
+    }
 }
 
 #[cfg(target_os = "linux")]

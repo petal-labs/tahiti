@@ -14,15 +14,16 @@ use std::{
 };
 
 use ring::rand::{SecureRandom as _, SystemRandom};
+use tahiti_artifacts::ArtifactScope;
 use tahiti_auth::AuthorizationContext;
 use tahiti_driver::{
     CancellationToken, DriverError, LeasedSandboxDriver, ReconcileDriver, ReconcileFuture,
     ReconcileObservation, ReconcileTarget,
 };
 use tahiti_guest_channel::{
-    EGRESS_SCOPE, EXEC_SCOPE, EgressGrant, ExecAuditSink, ExecSession, FileSession,
-    GuestChannelClient, GuestChannelError, GuestChannelErrorCode, GuestCredentialIssuer,
-    ManagerCredential, ProxyIdentity,
+    EGRESS_SCOPE, EXEC_SCOPE, EgressGrant, ExecAuditSink, ExecSession, FileAudit, FileAuditSink,
+    FileSession, GuestChannelClient, GuestChannelError, GuestChannelErrorCode,
+    GuestCredentialIssuer, ManagerCredential, ProxyIdentity,
 };
 use tahiti_manager::{
     AuditSinkError, Clock, ExhaustedCleanup, IdempotentAcquireRequest, LeaseManager, LeaseTarget,
@@ -34,6 +35,7 @@ use tahiti_protocol::{
     FileReadRequest, FileReadResult, FileWriteRequest, FileWriteResult, Lease, LeaseRenewRequest,
     ProtocolVersion, SandboxClaim, SandboxSpec, SandboxState, SandboxStatus,
 };
+use tahiti_telemetry::Pseudonymizer;
 use tokio::sync::{Semaphore, watch};
 
 use crate::{
@@ -86,6 +88,10 @@ pub struct ServiceParts<S, C> {
     pub control_audit: Arc<dyn ControlAuditSink>,
     pub lifecycle_audit: Arc<dyn LifecycleAuditSink>,
     pub exec_audit: Arc<dyn ExecAuditSink>,
+    /// Where file writes and directory creation are audited (#77).
+    pub file_audit: Arc<dyn FileAuditSink>,
+    /// Keys the path references in file audit (ADR-043).
+    pub references: Arc<Pseudonymizer>,
     /// How long every granted or renewed lease lasts.
     pub lease_duration_ms: u64,
     /// Each workspace's persistent volume, mounted into its sandbox. Without
@@ -124,6 +130,8 @@ pub struct Service<S, C> {
     control_audit: Arc<dyn ControlAuditSink>,
     lifecycle_audit: Arc<dyn LifecycleAuditSink>,
     exec_audit: Arc<dyn ExecAuditSink>,
+    file_audit: Arc<dyn FileAuditSink>,
+    references: Arc<Pseudonymizer>,
     lease_duration_ms: u64,
     volumes: Option<Arc<dyn WorkspaceVolumes>>,
     /// The browser profile store the operator commands act on (#190).
@@ -167,6 +175,8 @@ impl<S: StateStore + 'static, C: Clock + Clone + 'static> Service<S, C> {
             control_audit: parts.control_audit,
             lifecycle_audit: parts.lifecycle_audit,
             exec_audit: parts.exec_audit,
+            file_audit: parts.file_audit,
+            references: parts.references,
             lease_duration_ms: parts.lease_duration_ms,
             volumes: parts.volumes,
             profiles: OnceLock::new(),
@@ -806,8 +816,14 @@ impl<S: StateStore + 'static, C: Clock + Clone + 'static> Service<S, C> {
             Some(lease_id),
         )?;
         let endpoint = self.endpoint(authorization, lease_id, &request.sandbox_id)?;
+        let binding = workspace_binding(authorization)?;
         self.guest_client
-            .write_file(&self.session(&endpoint), request, content)
+            .write_file(
+                &self.session(&endpoint),
+                &self.file_audit(&binding),
+                request,
+                content,
+            )
             .await
             .map_err(|error| guest_error(&error))
     }
@@ -830,8 +846,13 @@ impl<S: StateStore + 'static, C: Clock + Clone + 'static> Service<S, C> {
             Some(lease_id),
         )?;
         let endpoint = self.endpoint(authorization, lease_id, &request.sandbox_id)?;
+        let binding = workspace_binding(authorization)?;
         self.guest_client
-            .create_directory(&self.session(&endpoint), request)
+            .create_directory(
+                &self.session(&endpoint),
+                &self.file_audit(&binding),
+                request,
+            )
             .await
             .map_err(|error| guest_error(&error))
     }
@@ -1193,6 +1214,15 @@ impl<S: StateStore + 'static, C: Clock + Clone + 'static> Service<S, C> {
             .ok_or(ServiceError::new(ServiceErrorKind::GuestUnavailable))
     }
 
+    /// File operation audit for one workspace.
+    fn file_audit<'a>(&'a self, workspace_binding: &'a str) -> FileAudit<'a> {
+        FileAudit {
+            sink: self.file_audit.as_ref(),
+            references: &self.references,
+            workspace_binding,
+        }
+    }
+
     fn session<'a>(&'a self, located: &'a Located) -> FileSession<'a, S, C> {
         FileSession {
             manager: &self.manager,
@@ -1290,6 +1320,14 @@ fn lease_error(error: &ManagerError) -> ServiceError {
         }
         _ => ServiceError::internal(),
     }
+}
+
+/// The caller's workspace binding: the one artifact references use
+/// (ADR-043), so a path reference never correlates across workspaces.
+fn workspace_binding(authorization: &AuthorizationContext) -> Result<String, ServiceError> {
+    ArtifactScope::new(authorization.tenant(), authorization.workspace())
+        .map(|scope| scope.workspace_binding())
+        .map_err(|_error| ServiceError::internal())
 }
 
 fn guest_error(error: &GuestChannelError) -> ServiceError {

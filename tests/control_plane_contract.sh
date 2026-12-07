@@ -106,6 +106,13 @@ assert_contains "${MANIFEST}" 'resourceNames: ["kata-qemu"]'
 assert_contains "${MANIFEST}" 'azure.workload.identity/client-id: TAHITI_WORKLOAD_IDENTITY_CLIENT_ID'
 assert_contains deploy/service/install-service.sh 'TAHITI_WORKLOAD_IDENTITY_CLIENT_ID'
 assert_contains deploy/service/config.example.json '"workspace_volumes"'
+# File writes and directory creation are audited with keyed path
+# references (#77): the service mounts the deployment reference key.
+assert_contains deploy/service/config.example.json '"files": "/var/lib/tahiti/files.jsonl"'
+assert_contains deploy/service/config.example.json '"reference_key": "/etc/tahiti-reference-key/reference.key"'
+assert_contains "${MANIFEST}" 'secretName: tahiti-reference-key'
+assert_contains "${MANIFEST}" 'mountPath: /etc/tahiti-reference-key'
+assert_contains deploy/service/install-service.sh 'Secret tahiti-reference-key needs reference.key'
 # The installer's render leaves no placeholder in either manifest, and its
 # placeholder check does not mistake the manifest's TAHITI_ variables for one.
 placeholders="$(sed -n "s/^readonly PLACEHOLDERS='\(.*\)'$/\1/p" "${ROOT_DIR}/deploy/service/install-service.sh")"

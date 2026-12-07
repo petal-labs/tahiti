@@ -19,8 +19,9 @@ use tokio_rustls::{TlsConnector, client::TlsStream};
 
 use crate::{
     CONNECTION_TIMEOUT, CancelReason, ExecAuditEvent, ExecAuditOutcome, ExecAuditSink,
-    ExecTermination, GuestBinding, GuestChannelError, GuestChannelErrorCode, GuestHealth,
-    MAX_OUTPUT_BYTES, ManagerCredential, OutputStream, WRITE_TIMEOUT,
+    ExecTermination, FileAudit, FileAuditEvent, FileAuditOutcome, GuestBinding, GuestChannelError,
+    GuestChannelErrorCode, GuestHealth, MAX_OUTPUT_BYTES, ManagerCredential, OutputStream,
+    WRITE_TIMEOUT,
     clock::ClockTimeProvider,
     crypto_provider,
     exec::{has_exec_scope, validate_exec_request},
@@ -433,19 +434,25 @@ impl<C: Clock + 'static> GuestChannelClient<C> {
     /// Atomically creates, or with `overwrite` replaces, one workspace file on
     /// the guest bound to an active owner lease. `content` must match the
     /// request's declared size and SHA-256. Success means the content is
-    /// durable under the path; any error before that leaves the target as it
-    /// was.
+    /// durable under the path. `Unconfirmed` means it may be visible but is
+    /// not confirmed durable; any other error leaves the target as it was.
+    ///
+    /// The write is audited before the guest is contacted, then once more
+    /// with its outcome. The records carry a keyed reference to the path,
+    /// never the path or the content.
     ///
     /// # Errors
     ///
     /// `InvalidRequest` for an invalid request or mismatched content,
     /// `Forbidden` without the `fs.write` scope or for another sandbox,
-    /// `AlreadyExists`, `QuotaExceeded`, `ChecksumMismatch`, the path errors of
+    /// `Audit` when the audit sink fails, `AlreadyExists`, `QuotaExceeded`,
+    /// `ChecksumMismatch`, `Unconfirmed`, the path errors of
     /// [`GuestChannelClient::read_file`], and the channel errors of
     /// [`GuestChannelClient::health_check`].
     pub async fn write_file<S: StateStore, M: Clock>(
         &self,
         session: &FileSession<'_, S, M>,
+        audit: &FileAudit<'_>,
         request: &FileWriteRequest,
         content: &[u8],
     ) -> Result<FileWriteResult, GuestChannelError> {
@@ -464,14 +471,44 @@ impl<C: Clock + 'static> GuestChannelClient<C> {
             &GuestRequest::write(request.clone()),
             MAX_REQUEST_FRAME_BYTES,
         )?;
-        let mut stream = self.open_files(session, &frame).await?;
-        tokio::time::timeout(WRITE_TIMEOUT, async {
+        let started = FileAuditEvent::write_started(
+            (session.target.sandbox_id(), session.target.lease_id()),
+            audit.path_ref(&request.path),
+            request,
+            self.now()?,
+        );
+        audit
+            .sink
+            .record(&started)
+            .map_err(|_error| GuestChannelError::audit())?;
+        let result = self.run_write(session, &frame, request, content).await;
+        let outcome = match &result {
+            Ok(_written) => FileAuditOutcome::Written,
+            Err(error) => failure_outcome(error),
+        };
+        self.finish_file_audit(audit, &started, outcome, result.as_ref().err())?;
+        result
+    }
+
+    /// Streams one write. Once the whole content is sent, the guest may have
+    /// published it, so any failure other than one the guest reports is
+    /// `Unconfirmed`, never a code that implies the target is unchanged.
+    async fn run_write<S: StateStore, M: Clock>(
+        &self,
+        session: &FileSession<'_, S, M>,
+        frame: &[u8],
+        request: &FileWriteRequest,
+        content: &[u8],
+    ) -> Result<FileWriteResult, GuestChannelError> {
+        let deadline = tokio::time::Instant::now() + WRITE_TIMEOUT;
+        let mut stream = self.open_files(session, frame).await?;
+        let version = ProtocolVersion::current();
+        tokio::time::timeout_at(deadline, async {
             match next_file_event(&mut stream, true).await? {
                 FileEvent::Ready => {}
                 FileEvent::Error(error) => return Err(error.into_channel_error()),
                 _ => return Err(GuestChannelError::invalid_response()),
             }
-            let version = ProtocolVersion::current();
             for chunk in content.chunks(MAX_WRITE_CHUNK_BYTES) {
                 let frame =
                     encode_frame(&WriteChunk::new(version, chunk), MAX_REQUEST_FRAME_BYTES)?;
@@ -483,46 +520,56 @@ impl<C: Clock + 'static> GuestChannelClient<C> {
             stream
                 .flush()
                 .await
-                .map_err(|_error| GuestChannelError::unavailable())?;
-            match next_file_event(&mut stream, false).await? {
-                FileEvent::Written {
+                .map_err(|_error| GuestChannelError::unavailable())
+        })
+        .await
+        .map_err(|_elapsed| GuestChannelError::unavailable())??;
+
+        let reply = tokio::time::timeout_at(deadline, async {
+            match next_file_event(&mut stream, false).await {
+                Ok(FileEvent::Written {
                     size,
                     sha256,
                     modified_unix_ms,
-                } => {
-                    expect_end_of_stream(&mut stream).await?;
-                    if size != request.size || sha256 != request.sha256 {
-                        return Err(GuestChannelError::invalid_response());
-                    }
+                }) => {
+                    expect_end_of_stream(&mut stream).await.ok()?;
                     let result = FileWriteResult {
                         version,
                         size,
                         sha256,
                         modified_unix_ms,
                     };
-                    result
-                        .validate()
-                        .map_err(|_error| GuestChannelError::invalid_response())?;
-                    Ok(result)
+                    (size == request.size
+                        && result.sha256 == request.sha256
+                        && result.validate().is_ok())
+                    .then_some(Ok(result))
                 }
-                FileEvent::Error(error) => Err(error.into_channel_error()),
-                _ => Err(GuestChannelError::invalid_response()),
+                Ok(FileEvent::Error(error)) => Some(Err(error.into_channel_error())),
+                Ok(_) | Err(_) => None,
             }
         })
-        .await
-        .map_err(|_elapsed| GuestChannelError::unavailable())?
+        .await;
+        match reply {
+            Ok(Some(answer)) => answer,
+            Ok(None) | Err(_) => Err(GuestChannelError::unconfirmed()),
+        }
     }
 
     /// Creates one workspace directory, and with `parents` its missing
     /// parents, on the guest bound to an active owner lease.
     ///
+    /// The directory creation is audited before the guest is contacted, then
+    /// once more with its outcome.
+    ///
     /// # Errors
     ///
-    /// `AlreadyExists` when the path exists and `parents` is false, and the
-    /// scope and path errors of [`GuestChannelClient::write_file`].
+    /// `AlreadyExists` when the path exists and `parents` is false, `Audit`
+    /// when the audit sink fails, and the scope and path errors of
+    /// [`GuestChannelClient::write_file`].
     pub async fn create_directory<S: StateStore, M: Clock>(
         &self,
         session: &FileSession<'_, S, M>,
+        audit: &FileAudit<'_>,
         request: &DirectoryCreateRequest,
     ) -> Result<DirectoryCreateResult, GuestChannelError> {
         request
@@ -537,7 +584,32 @@ impl<C: Clock + 'static> GuestChannelClient<C> {
             &GuestRequest::mkdir(request.clone()),
             MAX_REQUEST_FRAME_BYTES,
         )?;
-        let mut stream = self.open_files(session, &frame).await?;
+        let started = FileAuditEvent::mkdir_started(
+            (session.target.sandbox_id(), session.target.lease_id()),
+            audit.path_ref(&request.path),
+            request,
+            self.now()?,
+        );
+        audit
+            .sink
+            .record(&started)
+            .map_err(|_error| GuestChannelError::audit())?;
+        let result = self.run_mkdir(session, &frame).await;
+        let outcome = match &result {
+            Ok(created) if created.created => FileAuditOutcome::Created,
+            Ok(_present) => FileAuditOutcome::AlreadyPresent,
+            Err(error) => failure_outcome(error),
+        };
+        self.finish_file_audit(audit, &started, outcome, result.as_ref().err())?;
+        result
+    }
+
+    async fn run_mkdir<S: StateStore, M: Clock>(
+        &self,
+        session: &FileSession<'_, S, M>,
+        frame: &[u8],
+    ) -> Result<DirectoryCreateResult, GuestChannelError> {
+        let mut stream = self.open_files(session, frame).await?;
         tokio::time::timeout(CONNECTION_TIMEOUT, async {
             match next_file_event(&mut stream, true).await? {
                 FileEvent::Created { created } => {
@@ -553,6 +625,23 @@ impl<C: Clock + 'static> GuestChannelClient<C> {
         })
         .await
         .map_err(|_elapsed| GuestChannelError::unavailable())?
+    }
+
+    /// Records the one terminal outcome after `started`. Like exec, a
+    /// terminal record that cannot be stored fails the call, even after a
+    /// successful operation.
+    fn finish_file_audit(
+        &self,
+        audit: &FileAudit<'_>,
+        started: &FileAuditEvent,
+        outcome: FileAuditOutcome,
+        error: Option<&GuestChannelError>,
+    ) -> Result<(), GuestChannelError> {
+        let finished = started.finished(outcome, error.map(GuestChannelError::code), self.now()?);
+        audit
+            .sink
+            .record(&finished)
+            .map_err(|_error| GuestChannelError::audit())
     }
 
     fn authorize_files<S: StateStore, M: Clock>(
@@ -749,5 +838,21 @@ async fn expect_end_of_stream(stream: &mut GuestStream) -> Result<(), GuestChann
         Ok(())
     } else {
         Err(GuestChannelError::invalid_response())
+    }
+}
+
+/// The terminal outcome of a failed file operation.
+fn failure_outcome(error: &GuestChannelError) -> FileAuditOutcome {
+    match error.code() {
+        GuestChannelErrorCode::Rejected
+        | GuestChannelErrorCode::NotFound
+        | GuestChannelErrorCode::NotADirectory
+        | GuestChannelErrorCode::IsADirectory
+        | GuestChannelErrorCode::UnsupportedFileType
+        | GuestChannelErrorCode::AlreadyExists
+        | GuestChannelErrorCode::QuotaExceeded
+        | GuestChannelErrorCode::ChecksumMismatch => FileAuditOutcome::Rejected,
+        GuestChannelErrorCode::Unconfirmed => FileAuditOutcome::Unconfirmed,
+        _ => FileAuditOutcome::Failed,
     }
 }

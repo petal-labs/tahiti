@@ -1,8 +1,10 @@
 use std::{error::Error, fmt};
 
+use serde::{Deserialize, Serialize};
 use tahiti_protocol::{ErrorCode, ErrorEnvelope, ProtocolVersion};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum GuestChannelErrorCode {
     Forbidden,
     Expired,
@@ -102,7 +104,7 @@ impl GuestChannelError {
         Self::new(
             GuestChannelErrorCode::Audit,
             ErrorCode::Internal,
-            "exec audit storage failed",
+            "audit storage failed",
         )
     }
 

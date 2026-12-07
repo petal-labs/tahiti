@@ -29,17 +29,32 @@ use tahiti_driver::{
     ReconcileDriver, ReconcileFuture, ReconcileObservation, ReconcileTarget, WorkspaceMount,
 };
 use tahiti_guest_channel::{
-    EgressGrant, ExecConfig, GuestBundle, GuestServer, MemoryExecAuditSink,
+    EgressGrant, ExecConfig, GuestBundle, GuestServer, MemoryExecAuditSink, MemoryFileAuditSink,
 };
 use tahiti_manager::{
     LeaseManager, LeaseTarget, MemoryLifecycleAuditSink, MemoryStateStore, SystemClock,
 };
 use tahiti_protocol::{ProtocolVersion, SandboxSpec, SandboxState, SandboxStatus};
+use tahiti_telemetry::{Pseudonymizer, ReferenceKind};
 use tahiti_workspace::{
     KeyReference, MemoryVolumeAuditSink, MemoryWorkspaceKeyProvider, MemoryWorkspaceVolumeBackend,
     VolumeAuditSink, WorkspaceVolumeBackend as _, WorkspaceVolumeManager,
 };
 use tokio::{net::TcpListener, sync::watch};
+
+/// The service's deployment reference key in tests.
+pub const REFERENCE_KEY: [u8; 32] = [9; 32];
+
+/// The path reference the service records for `path` in a workspace, as an
+/// investigator holding the key would recompute it.
+pub fn path_ref(tenant: &str, workspace: &str, path: &str) -> String {
+    let binding = tahiti_artifacts::ArtifactScope::new(tenant, workspace)
+        .expect("scope")
+        .workspace_binding();
+    Pseudonymizer::new(&REFERENCE_KEY)
+        .expect("reference key")
+        .reference(ReferenceKind::Path, &binding, path)
+}
 
 pub const WORKLOAD_A: &str = "spiffe://tahiti.test/workload/a";
 pub const WORKLOAD_B: &str = "spiffe://tahiti.test/workload/b";
@@ -595,6 +610,7 @@ pub struct TestService {
     pub control_audit: Arc<MemoryControlAuditSink>,
     pub lifecycle_audit: Arc<MemoryLifecycleAuditSink>,
     pub exec_audit: Arc<MemoryExecAuditSink>,
+    pub file_audit: Arc<MemoryFileAuditSink>,
     pub operator_audit: Arc<MemoryOperatorAuditSink>,
     stop: watch::Sender<bool>,
     _files: TempDir,
@@ -627,6 +643,7 @@ impl TestService {
         let control_audit = Arc::new(MemoryControlAuditSink::new());
         let lifecycle_audit = Arc::new(MemoryLifecycleAuditSink::new());
         let exec_audit = Arc::new(MemoryExecAuditSink::new());
+        let file_audit = Arc::new(MemoryFileAuditSink::new());
         let operator_audit = Arc::new(MemoryOperatorAuditSink::new());
         let in_process = Arc::new(InProcessGuests::default());
         let guests: Arc<dyn GuestDelivery> = match options.guests {
@@ -647,6 +664,8 @@ impl TestService {
                 control_audit: Arc::clone(&control_audit) as _,
                 lifecycle_audit: Arc::clone(&lifecycle_audit) as _,
                 exec_audit: Arc::clone(&exec_audit) as _,
+                file_audit: Arc::clone(&file_audit) as _,
+                references: Arc::new(Pseudonymizer::new(&REFERENCE_KEY).expect("reference key")),
                 lease_duration_ms: options.lease_duration_ms,
                 volumes: options.volumes,
             })
@@ -696,6 +715,7 @@ impl TestService {
             control_audit,
             lifecycle_audit,
             exec_audit,
+            file_audit,
             operator_audit,
             stop,
             _files: files,

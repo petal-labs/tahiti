@@ -29,7 +29,7 @@ use tahiti_azure_disk::{
 use tahiti_driver_k8s::{
     InMemoryRuntimeAuditSink, KubernetesDriverConfig, KubernetesSandboxDriver,
 };
-use tahiti_guest_channel::MemoryExecAuditSink;
+use tahiti_guest_channel::{MemoryExecAuditSink, MemoryFileAuditSink};
 use tahiti_manager::{LeaseManager, MemoryLifecycleAuditSink, MemoryStateStore, SystemClock};
 use tahiti_protocol::{ProtocolVersion, SandboxSpec};
 use tahiti_red_team::{
@@ -162,6 +162,11 @@ impl Mounted {
             control_audit: Arc::new(MemoryControlAuditSink::new()),
             lifecycle_audit: Arc::new(MemoryLifecycleAuditSink::new()),
             exec_audit: Arc::new(MemoryExecAuditSink::new()),
+            file_audit: Arc::new(MemoryFileAuditSink::new()),
+            // The fault suite never writes files; any valid key will do.
+            references: Arc::new(
+                tahiti_telemetry::Pseudonymizer::new(&[0x5a; 32]).map_err(invalid)?,
+            ),
             lease_duration_ms: 600_000,
             volumes: Some(volumes),
         })

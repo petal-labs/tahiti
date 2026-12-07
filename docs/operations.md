@@ -151,6 +151,32 @@ with its digest in `revoked_digests`. To revoke the key, list
 `tahiti-provenance generate-key`, commit its public half to
 `security/release/release-signing-key.json`, and re-release.
 
+### File operation audit and protocol 1.8
+
+Before upgrading to a service that audits file operations (#77):
+
+1. Create Secret `tahiti-reference-key` with `reference.key`, the
+   deployment's reference key ([`install.md`](install.md)).
+2. Add `audit.files` and `audit.reference_key` to the configuration
+   ([`configuration.md`](configuration.md#service)).
+
+Without them the new service refuses to start, and the old one keeps
+serving.
+
+Each file write and directory creation then appends to `audit.files`. The
+records carry no path, only `path_ref`, a keyed reference scoped by the
+caller's workspace. To check whether a record concerns a path you suspect,
+recompute the reference with the deployment key, using the same tenant and
+workspace, through `Pseudonymizer::reference(ReferenceKind::Path, <workspace
+binding>, <path>)`. The workspace binding is
+`ArtifactScope::new(tenant, workspace)?.workspace_binding()`. Rotating the
+key breaks this correlation for older records, as it does for telemetry
+(ADR-043).
+
+A write whose outcome is `unconfirmed` (HTTP 500 `unconfirmed` from protocol
+1.8) may be visible but is not confirmed durable. Treat it as failed, and
+converge by reading the file or writing it again with `overwrite`.
+
 ### Manager state version 3
 
 Manager state version 3 adds a commit `generation`, which the rollback

@@ -29,7 +29,9 @@
     "control": "/var/lib/tahiti/control.jsonl",
     "lifecycle": "/var/lib/tahiti/lifecycle.jsonl",
     "exec": "/var/lib/tahiti/exec.jsonl",
-    "runtime": "/var/lib/tahiti/runtime.jsonl"
+    "files": "/var/lib/tahiti/files.jsonl",
+    "runtime": "/var/lib/tahiti/runtime.jsonl",
+    "reference_key": "/etc/tahiti-reference-key/reference.key"
   },
   "kubernetes": { "namespace": "tahiti-sandboxes" },
   "workspace_volumes": {

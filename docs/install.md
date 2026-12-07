@@ -221,6 +221,17 @@ a sandbox namespace that does not enforce `baseline`.
    kubectl -n tahiti-system create secret generic tahiti-tls --from-file=tls.crt=<server chain> --from-file=tls.key=<server key> --from-file=client-ca.crt=<workload CA>
    ```
 
+   Then install the deployment reference key, which keys the path
+   references in file audit (ADR-043). Use the key the brokers already
+   use. If this deployment has none yet, generate one and give the same
+   file to the brokers:
+
+   ```sh
+   head -c 32 /dev/urandom > reference.key
+   kubectl -n tahiti-system create secret generic tahiti-reference-key --from-file=reference.key=reference.key
+   shred -u reference.key
+   ```
+
 4. **Write its configuration.** Start from
    `deploy/service/config.example.json`. Bind each workload's SPIFFE ID to
    its tenant, workspace, and run, and keep the file paths as they are. To
