@@ -9,12 +9,18 @@
 //! outside the workspace. The opened file is re-checked against the entry
 //! that was inspected before opening.
 //!
-//! Writes stream into a new temporary file created exclusively in the target's
-//! parent directory, verify size and SHA-256, fsync the file, and only then
-//! publish it with a single `renameat` (replace) or `linkat` (create, which
-//! fails if the name exists). The parent directory is fsynced before success
-//! is reported. Any failure before publication removes the temporary file and
-//! leaves the target untouched.
+//! Writes stream into a new temporary file in the target's parent directory,
+//! verify size and SHA-256, fsync the file, and only then publish it with a
+//! single `renameat` (replace) or `linkat` (create, which fails if the name
+//! exists). The parent directory is fsynced before success is reported. Any
+//! failure before publication leaves the target untouched.
+//!
+//! On Linux the temporary file is anonymous (`O_TMPFILE`): it has no name
+//! while content streams in, so a helper killed mid-write leaves nothing in
+//! the workspace. A create links it into place through `/proc/self/fd`; a
+//! replace links it to a temporary name only for the instant before the
+//! rename. Where anonymous files are unavailable, and on other platforms, the
+//! file is created exclusively under a temporary name instead.
 
 use std::{
     fmt::Write as _,
@@ -47,7 +53,10 @@ pub const FS_READ_SCOPE: &str = "fs.read";
 /// directories.
 pub const FS_WRITE_SCOPE: &str = "fs.write";
 
-/// Prefix of in-progress write files; they never outlive a live helper.
+#[cfg(target_os = "linux")]
+const PROC_SELF_FD: &str = "/proc/self/fd";
+/// Prefix of named temporary files. On Linux a write has one only for the
+/// instant before a replace's rename; elsewhere, while it streams.
 const TEMPORARY_PREFIX: &str = ".tahiti-write-";
 const TEMPORARY_ATTEMPTS: usize = 8;
 const TEMPORARY_FLAGS: OFlags = OFlags::WRONLY
@@ -270,6 +279,9 @@ pub(crate) struct PendingWrite {
     directory: OwnedFd,
     name: String,
     temporary: Option<String>,
+    /// The file has no name until it is published (Linux `O_TMPFILE`).
+    #[cfg(target_os = "linux")]
+    anonymous: bool,
     file: OwnedFd,
     overwrite: bool,
     size: u64,
@@ -295,11 +307,18 @@ pub(crate) fn begin_write(
     let (parents, name) = split_last(&request.path);
     let directory = walk(root.as_fd(), &parents)?;
     check_target(&directory, name, request.overwrite)?;
-    let (temporary, file) = create_temporary(&directory)?;
+    let (temporary, file) = if let Some(file) = create_anonymous(&directory)? {
+        (None, file)
+    } else {
+        let (temporary, file) = create_temporary(&directory)?;
+        (Some(temporary), file)
+    };
     Ok(PendingWrite {
         directory,
         name: name.to_owned(),
-        temporary: Some(temporary),
+        #[cfg(target_os = "linux")]
+        anonymous: temporary.is_none(),
+        temporary,
         file,
         overwrite: request.overwrite,
         size: request.size,
@@ -352,30 +371,14 @@ impl PendingWrite {
         }
         rustix::fs::fchmod(&self.file, FILE_MODE).map_err(|_error| FileError::Rejected)?;
         rustix::fs::fsync(&self.file).map_err(storage_error)?;
-        let temporary = self.temporary.clone().ok_or(FileError::Rejected)?;
-        if self.overwrite {
-            check_target(&self.directory, &self.name, true)?;
-            rustix::fs::renameat(&self.directory, &temporary, &self.directory, &self.name)
-                .map_err(|errno| match errno {
-                    Errno::ISDIR => FileError::IsADirectory,
-                    errno => storage_error(errno),
-                })?;
+        #[cfg(target_os = "linux")]
+        if self.anonymous {
+            self.publish_anonymous()?;
         } else {
-            // Unlike a rename, a link never replaces an existing name.
-            rustix::fs::linkat(
-                &self.directory,
-                &temporary,
-                &self.directory,
-                &self.name,
-                AtFlags::empty(),
-            )
-            .map_err(|errno| match errno {
-                Errno::EXIST => FileError::AlreadyExists,
-                errno => storage_error(errno),
-            })?;
-            rustix::fs::unlinkat(&self.directory, &temporary, AtFlags::empty())
-                .map_err(|_error| FileError::Rejected)?;
+            self.publish_named()?;
         }
+        #[cfg(not(target_os = "linux"))]
+        self.publish_named()?;
         self.temporary = None;
         rustix::fs::fsync(&self.directory).map_err(storage_error)?;
 
@@ -395,6 +398,71 @@ impl PendingWrite {
             sha256,
             modified_unix_ms: modified_unix_ms(&written),
         })
+    }
+
+    /// Publishes a file created under a temporary name.
+    fn publish_named(&self) -> Result<(), FileError> {
+        let temporary = self.temporary.clone().ok_or(FileError::Rejected)?;
+        if self.overwrite {
+            check_target(&self.directory, &self.name, true)?;
+            rename_over_target(&self.directory, &temporary, &self.name)
+        } else {
+            // Unlike a rename, a link never replaces an existing name.
+            rustix::fs::linkat(
+                &self.directory,
+                &temporary,
+                &self.directory,
+                &self.name,
+                AtFlags::empty(),
+            )
+            .map_err(|errno| match errno {
+                Errno::EXIST => FileError::AlreadyExists,
+                errno => storage_error(errno),
+            })?;
+            rustix::fs::unlinkat(&self.directory, &temporary, AtFlags::empty())
+                .map_err(|_error| FileError::Rejected)
+        }
+    }
+
+    /// Publishes an anonymous file. A create links it straight to the target
+    /// name, which fails if the name exists. A replace links it to a
+    /// temporary name and renames that over the target, so the file has a
+    /// temporary name only between those two calls.
+    #[cfg(target_os = "linux")]
+    fn publish_anonymous(&mut self) -> Result<(), FileError> {
+        if !self.overwrite {
+            return link_anonymous(&self.file, &self.directory, &self.name).map_err(|errno| {
+                match errno {
+                    Errno::EXIST => FileError::AlreadyExists,
+                    errno => storage_error(errno),
+                }
+            });
+        }
+        check_target(&self.directory, &self.name, true)?;
+        let temporary = self.stage_anonymous()?;
+        #[cfg(test)]
+        if tests::run_stage_probe() {
+            return Err(FileError::Rejected);
+        }
+        rename_over_target(&self.directory, &temporary, &self.name)
+    }
+
+    /// Links the anonymous file to a fresh temporary name and remembers it,
+    /// so a failure before the rename removes it.
+    #[cfg(target_os = "linux")]
+    fn stage_anonymous(&mut self) -> Result<String, FileError> {
+        for _attempt in 0..TEMPORARY_ATTEMPTS {
+            let name = temporary_name();
+            match link_anonymous(&self.file, &self.directory, &name) {
+                Ok(()) => {
+                    self.temporary = Some(name.clone());
+                    return Ok(name);
+                }
+                Err(Errno::EXIST) => {}
+                Err(errno) => return Err(storage_error(errno)),
+            }
+        }
+        Err(FileError::Rejected)
     }
 
     fn remove_temporary(&mut self) {
@@ -422,6 +490,67 @@ fn check_target(directory: &OwnedFd, name: &str, overwrite: bool) -> Result<(), 
             _ => Err(FileError::UnsupportedFileType),
         },
     }
+}
+
+/// Replaces the target with the temporary entry. A rename replaces the
+/// directory entry and never writes through it.
+fn rename_over_target(directory: &OwnedFd, temporary: &str, name: &str) -> Result<(), FileError> {
+    rustix::fs::renameat(directory, temporary, directory, name).map_err(|errno| match errno {
+        Errno::ISDIR => FileError::IsADirectory,
+        errno => storage_error(errno),
+    })
+}
+
+/// Opens a file with no name in `directory`, or returns `None` when the
+/// filesystem or the process cannot provide one, so the caller falls back to
+/// a named temporary file.
+///
+/// The choice is made on every write, not once at startup: the workspace
+/// volume can be replaced under a running helper, so a startup probe could
+/// go stale.
+#[cfg(target_os = "linux")]
+fn create_anonymous(directory: &OwnedFd) -> Result<Option<OwnedFd>, FileError> {
+    #[cfg(test)]
+    if tests::force_named() {
+        return Ok(None);
+    }
+    // Publishing links the file through its descriptor's /proc entry.
+    if !Path::new(PROC_SELF_FD).is_dir() {
+        return Ok(None);
+    }
+    // No O_EXCL: it would forbid ever linking the file.
+    match rustix::fs::openat(
+        directory,
+        ".",
+        OFlags::WRONLY | OFlags::TMPFILE | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    ) {
+        Ok(file) => Ok(Some(file)),
+        Err(Errno::OPNOTSUPP | Errno::ISDIR | Errno::INVAL) => Ok(None),
+        Err(errno) => Err(storage_error(errno)),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(clippy::unnecessary_wraps)]
+fn create_anonymous(_directory: &OwnedFd) -> Result<Option<OwnedFd>, FileError> {
+    Ok(None)
+}
+
+/// Gives an anonymous file a name. Linking through `/proc/self/fd` with
+/// `AT_SYMLINK_FOLLOW` needs no privilege, unlike `AT_EMPTY_PATH`.
+#[cfg(target_os = "linux")]
+fn link_anonymous(file: &OwnedFd, directory: &OwnedFd, name: &str) -> Result<(), Errno> {
+    use std::os::fd::AsRawFd;
+
+    let source = format!("{PROC_SELF_FD}/{}", file.as_raw_fd());
+    rustix::fs::linkat(
+        rustix::fs::CWD,
+        source.as_str(),
+        directory,
+        name,
+        AtFlags::SYMLINK_FOLLOW,
+    )
 }
 
 fn create_temporary(directory: &OwnedFd) -> Result<(String, OwnedFd), FileError> {
@@ -605,12 +734,5 @@ fn modified_unix_ms(stat: &Stat) -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::split_last;
-
-    #[test]
-    fn splits_parent_components_from_the_final_name() {
-        assert_eq!(split_last("a/b/c.txt"), (vec!["a", "b"], "c.txt"));
-        assert_eq!(split_last("c.txt"), (Vec::<&str>::new(), "c.txt"));
-    }
-}
+#[path = "files_tests.rs"]
+mod tests;

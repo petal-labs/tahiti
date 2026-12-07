@@ -174,6 +174,155 @@ fn guest_binary_refuses_ambient_credentials_and_bad_arguments() {
     assert_eq!(output.status.code(), Some(2));
 }
 
+/// Kills the helper while a write streams and proves the workspace gains no
+/// entry: the content streams into an anonymous inode that a crash frees.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn killing_the_helper_mid_write_leaves_no_entry() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use tahiti_guest_channel::{FS_WRITE_SCOPE, FileSession};
+    use tahiti_protocol::FileWriteRequest;
+
+    let manager = LeaseManager::open(MemoryStateStore::new(), SystemClock).expect("manager");
+    let issuer = GuestCredentialIssuer::new(SystemClock).expect("issuer");
+    let client = GuestChannelClient::new(SystemClock);
+    let owner = IdentityBinding::new(
+        "spiffe://tahiti.test/workload/manager",
+        "tenant-a",
+        "workspace-a",
+        "run-a",
+    )
+    .expect("binding")
+    .bind_verified_credential(u64::MAX)
+    .expect("authorization");
+    manager
+        .acquire(
+            &owner,
+            &LeaseRequest::new("lease-1", "sandbox-1", 600_000).expect("request"),
+        )
+        .expect("acquire");
+    let target = LeaseTarget::new("lease-1", "sandbox-1").expect("target");
+    let (bundle, credential) = issuer
+        .issue(&manager, &owner, &target)
+        .expect("issue")
+        .into_parts();
+
+    let root = TempRoot::new();
+    let bundle_path = root.path.join("bundle.json");
+    std::fs::write(&bundle_path, bundle.to_json().expect("encode")).expect("write bundle");
+    std::fs::set_permissions(&bundle_path, std::fs::Permissions::from_mode(0o600))
+        .expect("chmod bundle");
+    let address = free_address();
+    let workspace = root.path.join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace");
+    std::fs::write(workspace.join("existing.txt"), b"kept").expect("existing");
+    let before = listing(&workspace);
+
+    let mut guest = Guest(
+        guest_command(&bundle_path, &workspace, address)
+            .spawn()
+            .expect("spawn guest"),
+    );
+    let pid = guest.0.id();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while client
+        .health_check(&manager, &owner, &target, &credential, address)
+        .await
+        .is_err()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "guest binary never became healthy"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let content = vec![b'x'; 16 * 1024 * 1024];
+    let request = FileWriteRequest {
+        version: ProtocolVersion::current(),
+        sandbox_id: "sandbox-1".to_owned(),
+        path: "large.bin".to_owned(),
+        size: content.len() as u64,
+        sha256: sha256_hex(&content),
+        overwrite: false,
+        scopes: vec![FS_WRITE_SCOPE.to_owned()],
+    };
+    let session = FileSession {
+        manager: &manager,
+        authorization: &owner,
+        target: &target,
+        credential: &credential,
+        address,
+    };
+    let writing = client.write_file(&session, &request, &content);
+    tokio::pin!(writing);
+
+    // Kill the helper once it holds a file open in the workspace, which
+    // proves the write is mid-stream.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let killed = loop {
+        tokio::select! {
+            result = &mut writing => panic!("the write finished before the kill: {result:?}"),
+            () = tokio::time::sleep(Duration::from_millis(1)) => {}
+        }
+        if holds_workspace_file(pid, &workspace) {
+            guest.0.kill().expect("kill");
+            guest.0.wait().expect("reap");
+            break true;
+        }
+        assert!(Instant::now() < deadline, "the write never started");
+    };
+    assert!(killed);
+    let _failed = writing.await;
+    assert_eq!(listing(&workspace), before, "a crash leaves no new entry");
+    assert_eq!(
+        std::fs::read(workspace.join("existing.txt")).expect("existing"),
+        b"kept"
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn holds_workspace_file(pid: u32, workspace: &Path) -> bool {
+    let Ok(descriptors) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return false;
+    };
+    descriptors.flatten().any(|descriptor| {
+        std::fs::read_link(descriptor.path()).is_ok_and(|target| {
+            target.starts_with(workspace) && target != workspace && !target.is_dir()
+        })
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn listing(directory: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(directory)
+        .expect("list")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .into_string()
+                .expect("utf8")
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+#[cfg(target_os = "linux")]
+fn sha256_hex(content: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+
+    Sha256::digest(content)
+        .iter()
+        .fold(String::new(), |mut hex, byte| {
+            let _infallible = write!(hex, "{byte:02x}");
+            hex
+        })
+}
+
 /// Disambiguates temp dirs created in the same microsecond by parallel tests.
 static NEXT_TEMP_DIR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
