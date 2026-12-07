@@ -108,6 +108,8 @@ reference:
   content checksums, so identical files in two tenants would otherwise
   correlate. The browser mapping derives the same binding as artifact audit,
   so a published download joins its publication.
+- **Path:** scoped by the same workspace binding. Used only in file
+  operation audit (ADR-016, #77), never in a telemetry attribute.
 
 `protocol/fixtures/telemetry/references-v1.json` holds shared test vectors,
 under a public test key, that both implementations must reproduce.
@@ -221,3 +223,16 @@ cargo test -p tahiti-broker -p tahiti-memory -p tahiti-browser -p tahiti-artifac
 - **Adding events.** New events or attributes need a schema change on both
   sides, and a new vocabulary entry and test. Anything not in the schema is
   never emitted.
+
+## Amendment: path references for file operation audit
+
+`ReferenceKind::Path` (`ref:path:<32 hex>`) is a sixth kind, Rust only. The
+`tahiti` service records it in its file operation audit instead of the
+workspace path, scoped by the caller's workspace binding
+(`ArtifactScope::workspace_binding`), so the same path in two tenants never
+correlates. The service reads the deployment reference key from
+`audit.reference_key` and refuses to start without one of at least 32 bytes.
+Use the same key the brokers use. An investigator holding it can test a
+suspected path. Nobody else can recover a path from a reference. No
+telemetry attribute carries a path reference, so the cross-language vectors
+are unchanged.

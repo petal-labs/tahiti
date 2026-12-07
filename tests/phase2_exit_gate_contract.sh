@@ -47,7 +47,23 @@ for test_name in \
   assert_contains docs/phase2-exit-gate.md "${test_name}"
 done
 
-for issue in '#14' '#15' '#16' '#17' '#18'; do
+# The atomic write follow-ups (#77): crash-safe staging, unconfirmed
+# post-publication failures, and audited writes.
+for test_name in \
+  linux_write_leaves_no_named_entry_while_streaming \
+  linux_replace_window_leaves_only_a_complete_temporary \
+  killing_the_helper_mid_write_leaves_no_entry \
+  directory_fsync_failure_after_publish_is_unconfirmed \
+  identity_check_failure_after_publish_is_unconfirmed \
+  lost_reply_after_full_upload_is_unconfirmed \
+  file_audit_is_recorded_before_the_guest_is_contacted \
+  each_file_operation_records_started_then_one_terminal_outcome \
+  file_audit_never_contains_the_path; do
+  assert_contains scripts/verify-phase2-gate.sh "${test_name}"
+  assert_contains docs/phase2-exit-gate.md "${test_name}"
+done
+
+for issue in '#14' '#15' '#16' '#17' '#18' '#77'; do
   assert_contains docs/phase2-exit-gate.md "${issue}"
 done
 
