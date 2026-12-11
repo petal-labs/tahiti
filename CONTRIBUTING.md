@@ -64,7 +64,7 @@ Run the contract scripts and Go admission tests when you change configuration, d
 (cd tests/admission && go vet ./... && go test ./...)
 ```
 
-See [`README.md`](README.md) for the complete list of security gates and contract scripts.
+See [`docs/development.md`](docs/development.md) for the complete list of security gates and contract scripts.
 
 ## Protocol Changes
 

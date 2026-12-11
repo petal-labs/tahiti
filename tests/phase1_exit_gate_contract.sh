@@ -26,7 +26,7 @@ assert_file docs/security.md
 assert_contains .github/workflows/ci.yml 'name: Phase 1 exit gate'
 assert_contains .github/workflows/ci.yml './tests/phase1_exit_gate_contract.sh'
 assert_contains .github/workflows/ci.yml './scripts/verify-phase1-gate.sh'
-assert_contains README.md './scripts/verify-phase1-gate.sh'
+assert_contains docs/development.md './scripts/verify-phase1-gate.sh'
 assert_contains docs/security.md './scripts/verify-phase1-gate.sh'
 
 for test_name in \

@@ -26,7 +26,7 @@ assert_file docs/security.md
 assert_contains .github/workflows/ci.yml 'name: Phase 2 exit gate'
 assert_contains .github/workflows/ci.yml './tests/phase2_exit_gate_contract.sh'
 assert_contains .github/workflows/ci.yml './scripts/verify-phase2-gate.sh'
-assert_contains README.md './scripts/verify-phase2-gate.sh'
+assert_contains docs/development.md './scripts/verify-phase2-gate.sh'
 assert_contains docs/security.md './scripts/verify-phase2-gate.sh'
 
 # The gate must fail closed when a selected test does not run.

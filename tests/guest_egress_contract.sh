@@ -119,6 +119,6 @@ assert_contains deploy/node/render-sandbox-deny.sh "[[ \"\${address##*/}\" =~ ^0
 assert_contains tests/network_baseline_fixture.sh "--proxy 10.250.0.0/30:3128"
 assert_contains docs/deployment.md '--proxy <system-node-pod-cidr>:8444'
 assert_contains .github/workflows/ci.yml './tests/guest_egress_contract.sh'
-assert_contains README.md './tests/guest_egress_contract.sh'
+assert_contains docs/development.md './tests/guest_egress_contract.sh'
 
 printf 'guest egress contract passed\n'
