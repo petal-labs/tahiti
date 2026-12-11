@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Installs the tahiti control-plane service. See docs/install.md.
+# Installs the tahiti control-plane service. See docs/deployment.md.
 #
 #   install-service.sh <exact-kube-context> <image@sha256:...> <state-node>
 #

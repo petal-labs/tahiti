@@ -3,7 +3,6 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 readonly ROOT_DIR
-readonly ADR=docs/adr/058-guest-helper-delivery.md
 readonly GUEST=crates/tahiti-driver-k8s/src/guest.rs
 readonly MANIFEST=crates/tahiti-driver-k8s/src/manifest.rs
 readonly SERVICE=crates/tahiti/src/service.rs
@@ -19,7 +18,7 @@ assert_contains() {
   grep -Fq -- "$2" "${ROOT_DIR}/$1" || fail "$1 does not contain $2"
 }
 
-for file in "${ADR}" "${GUEST}" crates/tahiti/src/guest.rs crates/tahiti/tests/guest_delivery.rs \
+for file in docs/architecture.md docs/deployment.md "${GUEST}" crates/tahiti/src/guest.rs crates/tahiti/tests/guest_delivery.rs \
   deploy/images/guest/Containerfile; do
   [[ -f "${ROOT_DIR}/${file}" ]] || fail "missing ${file}"
 done
@@ -71,7 +70,7 @@ done
 # The node baseline admits only the manager ranges, to only the guest port.
 assert_contains deploy/node/render-sandbox-deny.sh '--manager)'
 assert_contains tests/network_baseline_fixture.sh "manager exception: only the manager range reaches only the guest port"
-assert_contains docs/install.md '--manager <system-node-pod-cidr>'
+assert_contains docs/deployment.md '--manager <system-node-pod-cidr>'
 
 # The base guest image, the conformance image, and the workspace probe image
 # are pinned and run the helper as its own user.
@@ -102,16 +101,7 @@ for test in live_guest.rs::the_guest_helper_passes_phase_two_conformance_in_kata
   jq -e --arg test "${test}" '[.live_tests[].test | endswith($test)] | any' \
     "${ROOT_DIR}/${evidence}" >/dev/null || fail "the live evidence did not run ${test}"
 done
-assert_contains "${ADR}" "${evidence}"
-assert_contains docs/phase2-exit-gate.md "${evidence}" 
-
-assert_contains "${ADR}" 'Status: Accepted'
-for adr in 012-guest-channel 017-sandbox-network-isolation-baseline 018-node-network-baseline \
-  047-control-plane-service; do
-  assert_contains "docs/adr/${adr}.md" 'ADR-058'
-done
-assert_contains docs/release-checklist.md 'adr/058-guest-helper-delivery.md'
-assert_contains docs/release-blockers.md '[#177](https://github.com/petal-labs/tahiti/issues/177)'
+assert_contains docs/security.md 'runtime/evidence/'
 assert_contains .github/workflows/ci.yml './tests/guest_delivery_contract.sh'
 assert_contains README.md './tests/guest_delivery_contract.sh'
 

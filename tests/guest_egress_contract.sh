@@ -3,7 +3,6 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 readonly ROOT_DIR
-readonly ADR=docs/adr/059-guest-egress-delivery.md
 readonly FORWARDER=crates/tahiti-guest-channel/src/forwarder.rs
 readonly ISSUER=crates/tahiti-guest-channel/src/issuer.rs
 readonly SERVICE=crates/tahiti/src/service.rs
@@ -18,7 +17,7 @@ assert_contains() {
   grep -Fq -- "$2" "${ROOT_DIR}/$1" || fail "$1 does not contain $2"
 }
 
-for file in "${ADR}" "${FORWARDER}" crates/tahiti/src/egress.rs crates/tahiti/tests/guest_egress.rs \
+for file in docs/architecture.md docs/deployment.md "${FORWARDER}" crates/tahiti/src/egress.rs crates/tahiti/tests/guest_egress.rs \
   crates/tahiti-egress/tests/guest_forwarder.rs; do
   [[ -f "${ROOT_DIR}/${file}" ]] || fail "missing ${file}"
 done
@@ -103,13 +102,7 @@ jq -e '.passed == true and ([.live_tests[] | select(.passed != true)] | length =
     and .live_tests[1].results.egress.attempts == .live_tests[1].results.egress.denied
     and (.teardown | .aks_deleted and .resource_group_deleted and .node_resource_group_deleted)' \
   "${ROOT_DIR}/${evidence}" >/dev/null || fail 'the live guest egress evidence does not show every check passing'
-for doc in docs/adr/059-guest-egress-delivery.md docs/release-blockers.md docs/release-checklist.md \
-  docs/phase3-exit-gate.md docs/security/threat-model.md docs/install.md; do
-  assert_contains "${doc}" "${evidence}"
-done
-if grep -Fq '| B3 |' "${ROOT_DIR}/docs/release-blockers.md"; then
-  fail 'B3 is still an open blocker'
-fi
+assert_contains docs/security.md 'runtime/evidence/'
 
 # The install runs the proxy in the service pod, reachable only from Tahiti
 # sandboxes, and the verifier allows nothing more.
@@ -124,15 +117,7 @@ assert_contains scripts/verify-default-install.sh '["bundle.json", "interception
 assert_contains scripts/verify-default-install.sh 'the tahiti service is reachable on another port or from other pods'
 assert_contains deploy/node/render-sandbox-deny.sh "[[ \"\${address##*/}\" =~ ^0+\$ ]] && fail 'invalid --proxy'"
 assert_contains tests/network_baseline_fixture.sh "--proxy 10.250.0.0/30:3128"
-assert_contains docs/install.md '--proxy <system-node-pod-cidr>:8444'
-
-assert_contains "${ADR}" 'Status: Accepted'
-for adr in 018-node-network-baseline 019-egress-proxy-identity 021-egress-redirects-and-protocols \
-  047-control-plane-service 058-guest-helper-delivery; do
-  assert_contains "docs/adr/${adr}.md" 'ADR-059'
-done
-assert_contains docs/release-checklist.md 'adr/059-guest-egress-delivery.md'
-assert_contains docs/release-blockers.md '[#177](https://github.com/petal-labs/tahiti/issues/177)'
+assert_contains docs/deployment.md '--proxy <system-node-pod-cidr>:8444'
 assert_contains .github/workflows/ci.yml './tests/guest_egress_contract.sh'
 assert_contains README.md './tests/guest_egress_contract.sh'
 

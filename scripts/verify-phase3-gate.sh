@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Phase 3 exit gate. Requires Linux, nftables, iproute2, python3, and root or
 # passwordless sudo for the two network-namespace fixtures (see
-# docs/phase3-exit-gate.md).
+# docs/security.md).
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

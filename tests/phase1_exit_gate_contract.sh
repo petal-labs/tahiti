@@ -21,12 +21,13 @@ assert_contains() {
 }
 
 assert_file scripts/verify-phase1-gate.sh
-assert_file docs/phase1-exit-gate.md
+assert_file docs/security.md
 
 assert_contains .github/workflows/ci.yml 'name: Phase 1 exit gate'
 assert_contains .github/workflows/ci.yml './tests/phase1_exit_gate_contract.sh'
 assert_contains .github/workflows/ci.yml './scripts/verify-phase1-gate.sh'
 assert_contains README.md './scripts/verify-phase1-gate.sh'
+assert_contains docs/security.md './scripts/verify-phase1-gate.sh'
 
 for test_name in \
   phase_one_gate_releases_and_reaps_after_manager_restart \
@@ -38,11 +39,6 @@ for test_name in \
   status_never_reports_ready_after_runtime_is_weakened \
   trait_exposes_only_lifecycle_operations; do
   assert_contains scripts/verify-phase1-gate.sh "${test_name}"
-  assert_contains docs/phase1-exit-gate.md "${test_name}"
-done
-
-for issue in '#8' '#9' '#10' '#11' '#12'; do
-  assert_contains docs/phase1-exit-gate.md "${issue}"
 done
 
 printf 'Phase 1 exit gate contract passed\n'

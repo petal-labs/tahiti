@@ -21,12 +21,13 @@ assert_contains() {
 }
 
 assert_file scripts/verify-phase2-gate.sh
-assert_file docs/phase2-exit-gate.md
+assert_file docs/security.md
 
 assert_contains .github/workflows/ci.yml 'name: Phase 2 exit gate'
 assert_contains .github/workflows/ci.yml './tests/phase2_exit_gate_contract.sh'
 assert_contains .github/workflows/ci.yml './scripts/verify-phase2-gate.sh'
 assert_contains README.md './scripts/verify-phase2-gate.sh'
+assert_contains docs/security.md './scripts/verify-phase2-gate.sh'
 
 # The gate must fail closed when a selected test does not run.
 assert_contains scripts/verify-phase2-gate.sh 'test result: ok. 1 passed'
@@ -44,7 +45,6 @@ for test_name in \
   guest_refuses_to_start_privileged_or_with_ambient_credentials \
   guest_bundle_contains_no_control_plane_credential; do
   assert_contains scripts/verify-phase2-gate.sh "${test_name}"
-  assert_contains docs/phase2-exit-gate.md "${test_name}"
 done
 
 # The atomic write follow-ups (#77): crash-safe staging, unconfirmed
@@ -62,11 +62,6 @@ for test_name in \
   each_file_operation_records_started_then_one_terminal_outcome \
   file_audit_never_contains_the_path; do
   assert_contains scripts/verify-phase2-gate.sh "${test_name}"
-  assert_contains docs/phase2-exit-gate.md "${test_name}"
-done
-
-for issue in '#14' '#15' '#16' '#17' '#18' '#77'; do
-  assert_contains docs/phase2-exit-gate.md "${issue}"
 done
 
 printf 'Phase 2 exit gate contract passed\n'

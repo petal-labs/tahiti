@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Verifies that a fresh Tahiti installation grants nothing by default. See
-# docs/install.md. It reads the cluster and changes nothing: it probes
+# docs/deployment.md. It reads the cluster and changes nothing: it probes
 # admission with server-side dry runs.
 #
 #   verify-default-install.sh <exact-kube-context> <namespace> <production|development>

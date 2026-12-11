@@ -4,6 +4,7 @@ description = "Hardened Kubernetes Agent Sandbox lifecycle driver"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 repository.workspace = true
 publish.workspace = true
 

@@ -11,9 +11,8 @@ fail() {
 
 for file in \
   protocol/openapi.yaml \
-  docs/adr/009-control-protocol.md \
-  docs/adr/038-protocol-clients.md \
-  docs/adr/041-lease-fenced-durable-resume.md; do
+  protocol/README.md \
+  docs/architecture.md; do
   [[ -f "${ROOT_DIR}/${file}" ]] || fail "missing ${file}"
 done
 

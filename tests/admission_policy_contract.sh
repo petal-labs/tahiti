@@ -3,7 +3,6 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 readonly ROOT_DIR
-readonly ADR=docs/adr/060-sandbox-namespace-admission.md
 readonly POLICY=deploy/service/admission.yaml
 readonly VERIFY=scripts/verify-default-install.sh
 
@@ -20,7 +19,7 @@ assert_count() {
   [[ "$(grep -Fc -- "$3" "${ROOT_DIR}/$2")" -eq "$1" ]] || fail "$2 does not contain $3 exactly $1 times"
 }
 
-for file in "${ADR}" "${POLICY}" deploy/service/sandbox-namespace.yaml tests/admission/go.mod \
+for file in docs/architecture.md docs/deployment.md "${POLICY}" deploy/service/sandbox-namespace.yaml tests/admission/go.mod \
   tests/admission/go.sum tests/admission/policy.go tests/admission/policy_test.go; do
   [[ -f "${ROOT_DIR}/${file}" ]] || fail "missing ${file}"
 done
@@ -108,16 +107,9 @@ jq -e '.passed == true
     and (.live_tests | map(.test) | any(endswith("live_aks.rs::a_workspace_disk_round_trips_on_aks")))
     and (.teardown | .aks_deleted and .resource_group_deleted and .node_resource_group_deleted)' \
   "${ROOT_DIR}/${evidence}" >/dev/null || fail 'the live admission evidence does not show every check passing'
-for doc in "${ADR}" docs/security/threat-model.md docs/release-checklist.md docs/release-blockers.md; do
-  assert_contains "${doc}" "${evidence}"
-done
-assert_contains "${ADR}" 'Status: Accepted'
-for doc in docs/install.md docs/compatibility.md docs/adr/056-azure-disk-workspace-volumes.md \
-  docs/adr/057-sandbox-workspace-mounts.md docs/security/threat-model.md docs/release-blockers.md \
-  docs/release-checklist.md; do
-  assert_contains "${doc}" 'ADR-060'
-done
-assert_contains docs/install.md 'kubectl apply -f deploy/service/sandbox-namespace.yaml'
+assert_contains docs/security.md 'ValidatingAdmissionPolicy'
+assert_contains docs/deployment.md 'kubectl apply -f deploy/service/sandbox-namespace.yaml'
+assert_contains docs/deployment.md 'kubectl apply -f deploy/service/admission.yaml'
 assert_contains .github/workflows/ci.yml './tests/admission_policy_contract.sh'
 assert_contains .github/workflows/ci.yml 'working-directory: tests/admission'
 assert_contains README.md './tests/admission_policy_contract.sh'

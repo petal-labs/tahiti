@@ -13,8 +13,8 @@ for file in \
   crates/tahiti-auth/Cargo.toml \
   crates/tahiti-auth/src/authenticator.rs \
   crates/tahiti-auth/src/middleware.rs \
-  docs/adr/002-workload-authentication.md \
-  docs/adr/003-authorization-context.md; do
+  docs/architecture.md \
+  docs/security.md; do
   [[ -f "${ROOT_DIR}/${file}" ]] || fail "missing ${file}"
 done
 
