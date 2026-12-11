@@ -112,7 +112,7 @@ assert_contains docs/deployment.md 'kubectl apply -f deploy/service/sandbox-name
 assert_contains docs/deployment.md 'kubectl apply -f deploy/service/admission.yaml'
 assert_contains .github/workflows/ci.yml './tests/admission_policy_contract.sh'
 assert_contains .github/workflows/ci.yml 'working-directory: tests/admission'
-assert_contains README.md './tests/admission_policy_contract.sh'
-assert_contains README.md '(cd tests/admission && go vet ./... && go test ./...)'
+assert_contains docs/development.md './tests/admission_policy_contract.sh'
+assert_contains docs/development.md '(cd tests/admission && go vet ./... && go test ./...)'
 
 printf 'admission policy contract passed\n'

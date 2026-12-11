@@ -103,6 +103,6 @@ for test in live_guest.rs::the_guest_helper_passes_phase_two_conformance_in_kata
 done
 assert_contains docs/security.md 'runtime/evidence/'
 assert_contains .github/workflows/ci.yml './tests/guest_delivery_contract.sh'
-assert_contains README.md './tests/guest_delivery_contract.sh'
+assert_contains docs/development.md './tests/guest_delivery_contract.sh'
 
 printf 'guest delivery contract passed\n'

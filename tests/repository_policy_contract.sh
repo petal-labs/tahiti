@@ -40,7 +40,7 @@ assert_contains .github/workflows/ci.yml "hashFiles\('rust-toolchain.toml', 'Car
 assert_contains .github/workflows/ci.yml 'cargo deny --offline --locked --all-features check advisories bans licenses sources'
 assert_contains .github/workflows/ci.yml './scripts/check-unsafe.sh'
 assert_contains .github/workflows/ci.yml './scripts/test-security-gates.sh'
-assert_contains README.md 'cargo deny --offline --locked --all-features check advisories bans licenses sources'
+assert_contains docs/development.md 'cargo deny --offline --locked --all-features check advisories bans licenses sources'
 
 if grep -Eq 'printenv|(^|[[:space:]])env([[:space:]]|$)|set[[:space:]]+-x|toJSON' "${WORKFLOW_FILE}"; then
   fail 'workflow can dump environments'

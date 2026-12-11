@@ -138,6 +138,6 @@ jq -e '.default_install.checks | index("control_plane_rbac") != null' "${ROOT_DI
 assert_contains docs/operations.md 'reconcile.interval_ms'
 assert_contains docs/configuration.md '## Service'
 assert_contains .github/workflows/ci.yml 'cargo test --workspace --all-targets --all-features'
-assert_contains README.md './tests/control_plane_contract.sh'
+assert_contains docs/development.md './tests/control_plane_contract.sh'
 
 printf 'control-plane contract passed\n'

@@ -25,7 +25,7 @@ assert_file crates/tahiti-egress/examples/phase3_gate.rs
 assert_contains .github/workflows/ci.yml 'name: Phase 3 exit gate'
 assert_contains .github/workflows/ci.yml './tests/phase3_exit_gate_contract.sh'
 assert_contains .github/workflows/ci.yml './scripts/verify-phase3-gate.sh'
-assert_contains README.md './scripts/verify-phase3-gate.sh'
+assert_contains docs/development.md './scripts/verify-phase3-gate.sh'
 assert_contains docs/security.md './scripts/verify-phase3-gate.sh'
 
 # The gate fails closed when a selected test does not run, and runs both
