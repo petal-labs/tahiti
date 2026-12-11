@@ -10,7 +10,7 @@
       "tahiti.dev/runtime-class": "kata-qemu",
       "tahiti.dev/runtime-profile": "production",
       "tahiti.dev/sandbox": "sandbox-1",
-      "tahiti.dev/spec": "de03802d2849130c45253e6c39d8b740",
+      "tahiti.dev/spec": "b44050ab574102dbec1fa9b64adc1bad",
       "tahiti.dev/tenant": "tenant-a",
       "tahiti.dev/workspace": "workspace-a"
     },
@@ -29,7 +29,7 @@
           "tahiti.dev/runtime-class": "kata-qemu",
           "tahiti.dev/runtime-profile": "production",
           "tahiti.dev/sandbox": "sandbox-1",
-          "tahiti.dev/spec": "de03802d2849130c45253e6c39d8b740",
+          "tahiti.dev/spec": "b44050ab574102dbec1fa9b64adc1bad",
           "tahiti.dev/tenant": "tenant-a",
           "tahiti.dev/workspace": "workspace-a"
         }
