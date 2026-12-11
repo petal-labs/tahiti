@@ -53,6 +53,8 @@ jobs:
         run: ./tests/guest_egress_contract.sh
       - name: Verify sandbox namespace admission contract
         run: ./tests/admission_policy_contract.sh
+      - name: Verify Helm chart and quickstart contract
+        run: ./tests/helm_chart_contract.sh
 
   format:
     name: Format

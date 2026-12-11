@@ -44,7 +44,7 @@ assert_contains "${ISSUER}" 'Some(_) => return Err(GuestChannelError::forbidden(
 # The service grants egress only to identities with rules, registers the
 # grant before delivering the bundle, and revokes it when the lease ends.
 assert_contains "${SERVICE}" 'if egress && !self.egress_allowed(authorization) {'
-assert_contains "${SERVICE}" 'self.egress.get().is_some() && self.identities.allows_egress(authorization)'
+assert_contains "${SERVICE}" 'self.egress.get().is_some() && self.identities().allows_egress(authorization)'
 assert_contains "${SERVICE}" '.register(grant.clone())'
 assert_contains "${SERVICE}" 'attachment.grants.revoke(grant.name());'
 assert_contains "${SERVICE}" 'attachment.grants.revoke(&name);'

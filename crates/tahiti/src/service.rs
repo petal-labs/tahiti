@@ -10,7 +10,7 @@ use std::{
     future::Future,
     net::SocketAddr,
     pin::Pin,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock, PoisonError, RwLock},
 };
 
 use ring::rand::{SecureRandom as _, SystemRandom};
@@ -115,12 +115,18 @@ struct Located {
     address: SocketAddr,
 }
 
+struct RuntimePolicy {
+    identities: Arc<IdentityPolicy>,
+    allowed_images: Option<Arc<HashSet<String>>>,
+}
+
 pub struct Service<S, C> {
     manager: Arc<LeaseManager<S, C>>,
     clock: C,
     backend: Arc<dyn SandboxBackend>,
     guests: Arc<dyn GuestDelivery>,
-    identities: IdentityPolicy,
+    /// Reloadable identity bindings and digest-pinned image allowlist (#202, #204).
+    policy: RwLock<RuntimePolicy>,
     /// The operators, and where their commands are audited. Without them,
     /// no operator command is served.
     operators: OperatorPolicy,
@@ -132,8 +138,6 @@ pub struct Service<S, C> {
     references: Arc<Pseudonymizer>,
     lease_duration_ms: u64,
     volumes: Option<Arc<dyn WorkspaceVolumes>>,
-    /// Optional digest-pinned sandbox image allowlist (#202).
-    allowed_images: Option<HashSet<String>>,
     /// The egress proxy, once attached. Until then no sandbox gets egress.
     egress: OnceLock<EgressAttachment>,
     issuer: GuestCredentialIssuer<C>,
@@ -167,7 +171,10 @@ impl<S: StateStore + 'static, C: Clock + Clone + 'static> Service<S, C> {
             clock: parts.clock,
             backend: parts.backend,
             guests: parts.guests,
-            identities: parts.identities,
+            policy: RwLock::new(RuntimePolicy {
+                identities: Arc::new(parts.identities),
+                allowed_images: None,
+            }),
             operators: OperatorPolicy::default(),
             operator_audit: None,
             control_audit: parts.control_audit,
@@ -177,7 +184,6 @@ impl<S: StateStore + 'static, C: Clock + Clone + 'static> Service<S, C> {
             references: parts.references,
             lease_duration_ms: parts.lease_duration_ms,
             volumes: parts.volumes,
-            allowed_images: None,
             egress: OnceLock::new(),
             issuer,
             endpoints: Mutex::new(HashMap::new()),
@@ -188,8 +194,24 @@ impl<S: StateStore + 'static, C: Clock + Clone + 'static> Service<S, C> {
     }
 
     #[must_use]
-    pub const fn identities(&self) -> &IdentityPolicy {
-        &self.identities
+    pub fn identities(&self) -> Arc<IdentityPolicy> {
+        Arc::clone(
+            &self
+                .policy
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .identities,
+        )
+    }
+
+    #[must_use]
+    pub fn allowed_images(&self) -> Option<Arc<HashSet<String>>> {
+        self.policy
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .allowed_images
+            .as_ref()
+            .map(Arc::clone)
     }
 
     /// Serves the operator commands to `operators`, auditing each in
@@ -204,9 +226,10 @@ impl<S: StateStore + 'static, C: Clock + Clone + 'static> Service<S, C> {
         operators: OperatorPolicy,
         audit: Arc<dyn OperatorAuditSink>,
     ) -> Result<Self, ServiceError> {
+        let identities = self.identities();
         if operators
             .principals()
-            .any(|principal| self.identities.binds(principal))
+            .any(|principal| identities.binds(principal))
         {
             return Err(ServiceError::internal());
         }
@@ -222,9 +245,40 @@ impl<S: StateStore + 'static, C: Clock + Clone + 'static> Service<S, C> {
 
     /// Restricts `createSandbox` to exact digest-pinned images in `images`.
     #[must_use]
-    pub fn with_allowed_images(mut self, images: HashSet<String>) -> Self {
-        self.allowed_images = Some(images);
+    pub fn with_allowed_images(self, images: HashSet<String>) -> Self {
+        self.policy
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .allowed_images = Some(Arc::new(images));
         self
+    }
+
+    /// Atomically replaces the active workload identity bindings and
+    /// digest-pinned image allowlist (#204).
+    ///
+    /// Refuses the reload without mutating the active policy if any operator
+    /// principal is also bound as a workload.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Internal` when the candidate policy violates operator/workload
+    /// separation.
+    pub fn reload_policy(
+        &self,
+        identities: IdentityPolicy,
+        allowed_images: Option<HashSet<String>>,
+    ) -> Result<(), ServiceError> {
+        if self
+            .operators
+            .principals()
+            .any(|principal| identities.binds(principal))
+        {
+            return Err(ServiceError::internal());
+        }
+        let mut policy = self.policy.write().unwrap_or_else(PoisonError::into_inner);
+        policy.identities = Arc::new(identities);
+        policy.allowed_images = allowed_images.map(Arc::new);
+        Ok(())
     }
 
     /// Attaches the egress proxy, which guests reach at `proxy` (ADR-059).
@@ -307,7 +361,7 @@ impl<S: StateStore + 'static, C: Clock + Clone + 'static> Service<S, C> {
             None,
         )?;
         // Disallowed images are refused before anything is claimed.
-        if let Some(allowed) = &self.allowed_images
+        if let Some(allowed) = self.allowed_images()
             && !allowed.contains(&spec.image)
         {
             tracing::warn!(
@@ -564,7 +618,7 @@ impl<S: StateStore + 'static, C: Clock + Clone + 'static> Service<S, C> {
     /// Whether a proxy is attached and the caller's identity has egress
     /// rules.
     fn egress_allowed(&self, authorization: &AuthorizationContext) -> bool {
-        self.egress.get().is_some() && self.identities.allows_egress(authorization)
+        self.egress.get().is_some() && self.identities().allows_egress(authorization)
     }
 
     /// Whether the lease's guest has egress: its current grant says so, or,

@@ -1,0 +1,3 @@
+{{- if .Values.admission.install }}
+{{- .Files.Get "files/admission.yaml" }}
+{{- end }}

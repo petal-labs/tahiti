@@ -1,0 +1,61 @@
+{{- include "tahiti.requireKata" . -}}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: tahiti
+  namespace: {{ .Values.namespaces.system }}
+  labels:
+    {{- include "tahiti.labels" . | nindent 4 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: tahiti-sandboxes
+  namespace: {{ .Values.namespaces.sandboxes }}
+rules:
+  - apiGroups: ["agents.x-k8s.io"]
+    resources: ["sandboxes"]
+    verbs: ["create", "get", "delete"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    verbs: ["create", "get"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create", "patch", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: tahiti-sandboxes
+  namespace: {{ .Values.namespaces.sandboxes }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: tahiti-sandboxes
+subjects:
+  - kind: ServiceAccount
+    name: tahiti
+    namespace: {{ .Values.namespaces.system }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: tahiti-runtime-class
+rules:
+  - apiGroups: ["node.k8s.io"]
+    resources: ["runtimeclasses"]
+    resourceNames: [{{ .Values.runtimeClassName | quote }}]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: tahiti-runtime-class
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: tahiti-runtime-class
+subjects:
+  - kind: ServiceAccount
+    name: tahiti
+    namespace: {{ .Values.namespaces.system }}

@@ -1,0 +1,62 @@
+{{- if eq .Values.state.mode "local" }}
+{{- if not .Values.state.localNode }}
+{{- fail "state.localNode is required when state.mode=local" }}
+{{- end }}
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: tahiti-local
+provisioner: kubernetes.io/no-provisioner
+volumeBindingMode: WaitForFirstConsumer
+reclaimPolicy: Retain
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: tahiti-state
+spec:
+  capacity:
+    storage: {{ .Values.state.size }}
+  accessModes: ["ReadWriteOnce"]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: tahiti-local
+  local:
+    path: {{ .Values.state.localPath }}
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values:
+                - {{ .Values.state.localNode | quote }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: tahiti-state
+  namespace: {{ .Values.namespaces.system }}
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: tahiti-local
+  volumeName: tahiti-state
+  resources:
+    requests:
+      storage: {{ .Values.state.size }}
+{{- else if eq .Values.state.mode "pvc" }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: tahiti-state
+  namespace: {{ .Values.namespaces.system }}
+spec:
+  accessModes: ["ReadWriteOnce"]
+  {{- if .Values.state.storageClassName }}
+  storageClassName: {{ .Values.state.storageClassName | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.state.size }}
+{{- else }}
+{{- fail (printf "state.mode must be 'pvc' or 'local'; got %q" .Values.state.mode) }}
+{{- end }}

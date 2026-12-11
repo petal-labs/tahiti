@@ -1,0 +1,16 @@
+Tahiti control-plane service installed in namespace {{ .Values.namespaces.system }}.
+
+Next steps:
+  1. Wait for the control-plane rollout:
+       kubectl -n {{ .Values.namespaces.system }} rollout status deployment/tahiti
+
+  2. Run preflight diagnostics inside the pod or against your config:
+       kubectl -n {{ .Values.namespaces.system }} exec deployment/tahiti -- \
+         /usr/local/bin/tahiti doctor --config /etc/tahiti/config.json
+
+  3. Verify default-deny admission, RBAC, and Kata isolation:
+       ./scripts/verify-default-install.sh <kube-context> {{ .Values.namespaces.sandboxes }} production
+
+  4. Live-reload identity bindings, allowed_images, or egress rules after updating
+     ConfigMap/tahiti-config without restarting the pod:
+       kubectl -n {{ .Values.namespaces.system }} exec deployment/tahiti -- kill -HUP 1

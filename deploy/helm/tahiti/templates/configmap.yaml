@@ -1,0 +1,51 @@
+{{- if eq (len .Values.config.identities) 0 }}
+{{- fail "config.identities must contain at least one SPIFFE workload identity binding" }}
+{{- end }}
+{{- range .Values.config.allowedImages }}
+{{- $_ := include "tahiti.requireDigest" . }}
+{{- end }}
+{{- $cfg := dict
+  "version" 1
+  "listen" (printf "0.0.0.0:%d" (int .Values.service.port))
+  "tls" (dict
+    "certificate_chain" "/etc/tahiti-tls/server.crt"
+    "private_key" "/etc/tahiti-tls/server.key"
+    "client_ca" "/etc/tahiti-tls/client-ca.crt"
+  )
+  "identities" .Values.config.identities
+  "leases" (dict "duration_ms" (int .Values.config.leases.durationMs))
+  "reconcile" (dict "interval_ms" (int .Values.config.reconcile.intervalMs))
+  "state" (dict "path" "/var/lib/tahiti/state.json")
+  "audit" (dict
+    "control" "/var/lib/tahiti/control.jsonl"
+    "lifecycle" "/var/lib/tahiti/lifecycle.jsonl"
+    "exec" "/var/lib/tahiti/exec.jsonl"
+    "files" "/var/lib/tahiti/files.jsonl"
+    "runtime" "/var/lib/tahiti/runtime.jsonl"
+    "reference_key" "/etc/tahiti-reference-key/reference.key"
+  )
+  "kubernetes" (dict "namespace" .Values.namespaces.sandboxes)
+-}}
+{{- if gt (len .Values.config.allowedImages) 0 }}
+{{- $_ := set $cfg "allowed_images" .Values.config.allowedImages }}
+{{- end }}
+{{- if gt (len .Values.config.operators) 0 }}
+{{- $_ := set $cfg "operators" (dict "audit" "/var/lib/tahiti/operator.jsonl" "identities" .Values.config.operators) }}
+{{- end }}
+{{- if .Values.egress.enabled }}
+{{- $_ := set $cfg "egress" (dict
+  "listen" (printf "0.0.0.0:%d" (int .Values.egress.port))
+  "roots" "/etc/tahiti-egress/roots.pem"
+  "audit" "/var/lib/tahiti/egress.jsonl"
+) }}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: tahiti-config
+  namespace: {{ .Values.namespaces.system }}
+  labels:
+    {{- include "tahiti.labels" . | nindent 4 }}
+data:
+  config.json: |
+{{ toPrettyJson $cfg | indent 4 }}
