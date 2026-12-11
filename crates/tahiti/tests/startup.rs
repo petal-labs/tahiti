@@ -6,41 +6,8 @@ mod support;
 use std::{path::Path, process::Command, sync::Arc};
 
 use serde_json::{Value, json};
-use support::{MARKER, OPERATOR, Pki, TempDir, TestBackend, TestVolumes, WORKLOAD_A, WORKLOAD_B};
-use tahiti::{NoGuestHelper, ServiceConfig, StartupError, WorkspaceVolumes, prepare};
-
-/// `document` with a workspace volumes section whose files live in `dir`.
-fn with_volumes(document: &Value, dir: &TempDir) -> Value {
-    let mut changed = document.clone();
-    changed["workspace_volumes"] = json!({
-        "disk_catalog": dir.join("disk-catalog.json"),
-        "key_catalog": dir.join("key-catalog.json"),
-        "record_key": dir.join("record.key"),
-        "roots": dir.join("roots.pem"),
-        "audit": dir.join("volume.jsonl"),
-    });
-    changed
-}
-
-/// `document` with a valid rollback anchor section, then `value` at
-/// `pointer` inside it.
-fn with_anchor(document: &Value, pointer: &str, value: Value) -> Value {
-    let mut changed = document.clone();
-    changed["state"]["anchor"] = json!({
-        "account_url": "https://account.blob.core.windows.net",
-        "container": "tahiti-state",
-        "blob": "manager/anchor.json",
-        "roots": "/etc/tahiti-volumes/roots.pem",
-    });
-    let anchor = &mut changed["state"]["anchor"];
-    match anchor.pointer_mut(pointer) {
-        Some(slot) => *slot = value,
-        None => {
-            anchor[pointer.trim_start_matches('/')] = value;
-        }
-    }
-    changed
-}
+use support::{MARKER, OPERATOR, Pki, TempDir, TestBackend, WORKLOAD_A, WORKLOAD_B};
+use tahiti::{NoGuestHelper, ServiceConfig, StartupError, prepare};
 
 /// `document` with an egress proxy section whose files live in `dir`, and
 /// egress rules for workload A.
@@ -408,101 +375,6 @@ fn the_shipped_example_configuration_is_valid() {
 }
 
 #[test]
-fn a_workspace_volumes_section_is_closed_and_complete() {
-    let dir = TempDir::new("volume-config");
-    let pki = Pki::new();
-    let valid = document(&dir, &pki);
-    parse(&with_volumes(&valid, &dir)).expect("a complete section");
-    let invalid = [
-        (
-            "relative volume catalog",
-            set(
-                &with_volumes(&valid, &dir),
-                "/workspace_volumes/disk_catalog",
-                json!("catalog.json"),
-            ),
-        ),
-        (
-            "volume audit shared with control",
-            set(
-                &with_volumes(&valid, &dir),
-                "/workspace_volumes/audit",
-                valid["audit"]["control"].clone(),
-            ),
-        ),
-        ("unknown volume field", {
-            let mut unknown = with_volumes(&valid, &dir);
-            unknown["workspace_volumes"]["extra"] = json!(true);
-            unknown
-        }),
-        (
-            "incomplete volumes",
-            remove(
-                &with_volumes(&valid, &dir),
-                "/workspace_volumes",
-                "record_key",
-            ),
-        ),
-    ];
-    for (name, document) in invalid {
-        assert!(parse(&document).is_err(), "{name} must be refused");
-    }
-}
-
-#[tokio::test]
-async fn workspace_volumes_start_only_when_configured_and_audited() {
-    let dir = TempDir::new("volume-startup");
-    let pki = Pki::new();
-    let valid = document(&dir, &pki);
-    let unwritable = dir.join("no-such-directory").join("volume.jsonl");
-    let healthy = || Arc::new(TestBackend::default());
-
-    // Workspace volumes are given exactly when the configuration names them,
-    // and their audit stream must be writable like the others.
-    let start_with = |document: Value, volumes: Option<Arc<dyn WorkspaceVolumes>>| async move {
-        prepare(
-            parse(&document).expect("config"),
-            healthy(),
-            Arc::new(NoGuestHelper),
-            volumes,
-            None,
-        )
-        .await
-    };
-    let volumes = || Some(TestVolumes::new().volumes);
-    let configured = with_volumes(&valid, &dir);
-    start_with(configured.clone(), volumes())
-        .await
-        .expect("a service with workspace volumes");
-    for (name, document, volumes, expected) in [
-        (
-            "volumes without configuration",
-            valid.clone(),
-            volumes(),
-            StartupError::Configuration,
-        ),
-        (
-            "configuration without volumes",
-            configured.clone(),
-            None,
-            StartupError::Configuration,
-        ),
-        (
-            "unwritable volume audit",
-            set(&configured, "/workspace_volumes/audit", json!(unwritable)),
-            volumes(),
-            StartupError::Audit,
-        ),
-    ] {
-        let error = start_with(document, volumes)
-            .await
-            .err()
-            .unwrap_or_else(|| panic!("{name} must not start"));
-        assert_eq!(error, expected, "{name}");
-    }
-}
-
-#[test]
 fn an_egress_section_and_identity_rules_are_closed_and_bounded() {
     let dir = TempDir::new("egress-config");
     let pki = Pki::new();
@@ -800,8 +672,7 @@ async fn lease_state_starts_only_when_unheld_and_no_older_than_its_anchor() {
 
     let dir = TempDir::new("anchor");
     let pki = Pki::new();
-    let valid = document(&dir, &pki);
-    let anchored = with_anchor(&valid, "/blob", json!("manager/anchor.json"));
+    let anchored = document(&dir, &pki);
     let start = |document: Value, anchor: Option<Arc<dyn StateAnchor>>| async move {
         prepare(
             parse(&document).expect("config"),
@@ -814,16 +685,6 @@ async fn lease_state_starts_only_when_unheld_and_no_older_than_its_anchor() {
     };
     let anchor = MemoryStateAnchor::new();
     let shared = || Some(Arc::new(anchor.clone()) as Arc<dyn StateAnchor>);
-
-    // The anchor is given exactly when the configuration names it.
-    assert_eq!(
-        start(valid.clone(), shared()).await.err(),
-        Some(StartupError::Configuration)
-    );
-    assert_eq!(
-        start(anchored.clone(), None).await.err(),
-        Some(StartupError::Configuration)
-    );
 
     // A release, committed after a backup was taken.
     let state = dir.join("state.json");
@@ -879,96 +740,109 @@ async fn lease_state_starts_only_when_unheld_and_no_older_than_its_anchor() {
 }
 
 #[test]
-fn the_rollback_anchor_configuration_is_closed_and_bounded() {
-    let dir = TempDir::new("anchor-config");
+fn allowed_images_accepts_only_unique_digest_pinned_references() {
+    let dir = TempDir::new("allowed-images");
     let pki = Pki::new();
     let valid = document(&dir, &pki);
-    let anchored =
-        parse(&with_anchor(&valid, "/blob", json!("manager/anchor.json"))).expect("a valid anchor");
-    let settings = anchored.state_anchor().expect("anchor");
-    assert_eq!(settings.container, "tahiti-state");
-    assert!(parse(&valid).expect("no anchor").state_anchor().is_none());
-    for (name, document) in [
+    let digest = "a".repeat(64);
+    let pinned = format!("ghcr.io/petal-labs/tahiti-guest@sha256:{digest}");
+    let with_images = |images: Value| {
+        let mut changed = valid.clone();
+        changed["allowed_images"] = images;
+        changed
+    };
+
+    let mut config = parse(&with_images(json!([pinned]))).expect("valid allowlist");
+    let set = config.take_allowed_images().expect("allowlist present");
+    assert!(set.contains(&pinned));
+    assert!(
+        parse(&valid)
+            .expect("no allowlist")
+            .take_allowed_images()
+            .is_none()
+    );
+
+    let invalid = [
         (
-            "plain-HTTP anchor account",
-            with_anchor(&valid, "/account_url", json!("http://account.example")),
+            "tag only",
+            with_images(json!(["ghcr.io/petal-labs/tahiti-guest:latest"])),
         ),
         (
-            "anchor account with a path",
-            with_anchor(&valid, "/account_url", json!("https://account.example/x")),
+            "tag plus digest",
+            with_images(json!([format!(
+                "ghcr.io/petal-labs/tahiti-guest:v1@sha256:{digest}"
+            )])),
         ),
         (
-            "malformed anchor container",
-            with_anchor(&valid, "/container", json!("Tahiti_State")),
+            "uppercase digest",
+            with_images(json!([format!(
+                "ghcr.io/petal-labs/tahiti-guest@sha256:{}",
+                "A".repeat(64)
+            )])),
         ),
         (
-            "traversing anchor blob",
-            with_anchor(&valid, "/blob", json!("manager/../anchor.json")),
+            "short digest",
+            with_images(json!(["ghcr.io/petal-labs/tahiti-guest@sha256:abcd"])),
         ),
-        (
-            "relative anchor roots",
-            with_anchor(&valid, "/roots", json!("roots.pem")),
-        ),
-        (
-            "unknown anchor field",
-            with_anchor(&valid, "/versioned", json!(true)),
-        ),
-    ] {
-        assert!(parse(&document).is_err(), "{name} must be refused");
+        ("duplicate digest", with_images(json!([pinned, pinned]))),
+    ];
+    for (name, doc) in invalid {
+        assert!(parse(&doc).is_err(), "{name} must be refused");
     }
 }
 
-#[test]
-fn a_browser_profiles_section_needs_operators_and_a_key_catalog() {
-    let dir = TempDir::new("profile-config");
+#[tokio::test]
+async fn create_sandbox_refuses_images_outside_the_pinned_allowlist() {
+    let dir = TempDir::new("allowed-images-enforce");
     let pki = Pki::new();
-    let valid = document(&dir, &pki);
-    let profiles = |document: &Value, root: Value| {
-        let mut changed = document.clone();
-        changed["browser_profiles"] = json!({ "root": root });
-        changed
+    let allowed = format!("registry.example/guest@sha256:{}", "1".repeat(64));
+    let unlisted = format!("registry.example/guest@sha256:{}", "2".repeat(64));
+    let mut doc = document(&dir, &pki);
+    doc["allowed_images"] = json!([allowed]);
+
+    let prepared = prepare(
+        parse(&doc).expect("config"),
+        Arc::new(TestBackend::default()),
+        Arc::new(NoGuestHelper),
+        None,
+        None,
+    )
+    .await
+    .expect("prepared service");
+
+    let auth = tahiti_auth::IdentityBinding::new(WORKLOAD_A, "tenant-a", "workspace-a", "run-a")
+        .expect("binding")
+        .bind_verified_credential(u64::MAX)
+        .expect("context");
+
+    let image_spec = |sandbox_id: &str, image: &str| {
+        let mut spec = support::spec(sandbox_id, &[]);
+        spec.image = image.to_owned();
+        spec
     };
-    let complete = with_operators(&with_volumes(&valid, &dir), &dir);
-    let config = parse(&profiles(
-        &complete,
-        json!("/var/lib/tahiti/browser-profiles"),
-    ))
-    .expect("a complete section");
-    assert_eq!(
-        config.browser_profiles().map(|paths| paths.root.clone()),
-        Some(std::path::PathBuf::from("/var/lib/tahiti/browser-profiles"))
-    );
-    assert!(
-        parse(&complete)
-            .expect("without")
-            .browser_profiles()
-            .is_none()
-    );
-    let invalid = [
-        ("relative root", profiles(&complete, json!("profiles"))),
-        (
-            "no key catalog",
-            profiles(&with_operators(&valid, &dir), json!("/profiles")),
-        ),
-        (
-            "no operators",
-            profiles(&with_volumes(&valid, &dir), json!("/profiles")),
-        ),
-        ("unknown field", {
-            let mut unknown = profiles(&complete, json!("/profiles"));
-            unknown["browser_profiles"]["extra"] = json!(true);
-            unknown
-        }),
-        (
-            "missing root",
-            remove(
-                &profiles(&complete, json!("/profiles")),
-                "/browser_profiles",
-                "root",
-            ),
-        ),
-    ];
-    for (name, document) in invalid {
-        assert!(parse(&document).is_err(), "{name} must be refused");
-    }
+
+    let refused = prepared
+        .service
+        .create_sandbox(&auth, "req-unlisted", image_spec("sbx-unlisted", &unlisted))
+        .await
+        .expect_err("unlisted image must be refused");
+    assert_eq!(refused.kind(), tahiti::ServiceErrorKind::Forbidden);
+
+    let refused_tag = prepared
+        .service
+        .create_sandbox(
+            &auth,
+            "req-tag",
+            image_spec("sbx-tag", "registry.example/guest:latest"),
+        )
+        .await
+        .expect_err("tag image must be refused");
+    assert_eq!(refused_tag.kind(), tahiti::ServiceErrorKind::Forbidden);
+
+    let admitted = prepared
+        .service
+        .create_sandbox(&auth, "req-allowed", image_spec("sbx-allowed", &allowed))
+        .await
+        .expect("allowlisted digest must succeed");
+    assert_eq!(admitted.sandbox_id, "sbx-allowed");
 }

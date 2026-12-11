@@ -1,6 +1,6 @@
 # The guest image with the egress probe and curl added, for the live guest
-# conformance suites (#79 and #177, crates/tahiti-client/tests/live_guest.rs
-# and live_egress.rs). It is the base guest image (deploy/images/guest) plus
+# conformance suites (#79 and #177, in petal-labs/tahiti-client-rust). It is
+# the base guest image (deploy/images/guest) plus
 # /usr/local/bin/tahiti-egress-probe, which proves every direct egress path
 # is denied, and curl, an ordinary tool that reaches allowed destinations
 # through the guest's forwarder. curl comes from a dated Debian snapshot, so
@@ -10,7 +10,7 @@ FROM docker.io/library/rust:1.100.0-bookworm@sha256:ade39a710ef85f3506cffcfec3e8
 WORKDIR /src
 COPY . .
 RUN cargo build --locked --release -p tahiti-guest-channel --bin tahiti-guest \
-  && cargo build --locked --release -p tahiti-egress-probe
+  && cargo build --locked --release -p tahiti-egress --bin tahiti-egress-probe
 
 FROM docker.io/library/debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc
 RUN rm -f /etc/apt/sources.list.d/debian.sources \

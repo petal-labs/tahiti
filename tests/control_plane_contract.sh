@@ -48,7 +48,7 @@ assert_contains "${SRC}/startup.rs" '.preflight()'
 assert_contains crates/tahiti-driver-k8s/src/driver.rs 'pub async fn preflight'
 # On Kubernetes the driver itself delivers each lease's guest bundle and
 # finds its guest (ADR-058); nothing stands in for it.
-assert_contains "${SRC}/main.rs" 'prepare(config, Arc::clone(&driver) as _, driver, volumes, anchor)'
+assert_contains "${SRC}/main.rs" 'prepare(config, Arc::clone(&driver) as _, driver, None, None)'
 if grep -q 'NoGuestHelper' "${ROOT_DIR}/${SRC}/main.rs"; then
   fail 'the deployed service runs without guest helpers'
 fi
@@ -89,23 +89,16 @@ granted_rules="$(awk '
   /^ +verbs: / && resources != "" { verbs = $0; sub(/^ +verbs: /, "", verbs); print resources " " verbs; resources = "" }
 ' "${ROOT_DIR}/${MANIFEST}" | sort)"
 expected_rules="$(sort <<'RULES'
-["jobs"] ["create", "delete"]
 ["networkpolicies"] ["create", "get"]
-["persistentvolumeclaims"] ["get", "create", "update"]
-["persistentvolumes"] ["get"]
-["pods"] ["list"]
 ["runtimeclasses"] ["get"]
 ["sandboxes"] ["create", "get", "delete"]
 ["secrets"] ["create", "patch", "delete"]
-["storageclasses"] ["get"]
 RULES
 )"
 [[ "${granted_rules}" == "${expected_rules}" ]] ||
   fail "the service account's rules are not exactly the expected ones: ${granted_rules}"
 assert_contains "${MANIFEST}" 'resourceNames: ["kata-qemu"]'
-assert_contains "${MANIFEST}" 'azure.workload.identity/client-id: TAHITI_WORKLOAD_IDENTITY_CLIENT_ID'
-assert_contains deploy/service/install-service.sh 'TAHITI_WORKLOAD_IDENTITY_CLIENT_ID'
-assert_contains deploy/service/config.example.json '"workspace_volumes"'
+assert_contains deploy/service/config.example.json '"allowed_images"'
 # File writes and directory creation are audited with keyed path
 # references (#77): the service mounts the deployment reference key.
 assert_contains deploy/service/config.example.json '"files": "/var/lib/tahiti/files.jsonl"'
@@ -117,20 +110,17 @@ assert_contains deploy/service/install-service.sh 'Secret tahiti-reference-key n
 # placeholder check does not mistake the manifest's TAHITI_ variables for one.
 placeholders="$(sed -n "s/^readonly PLACEHOLDERS='\(.*\)'$/\1/p" "${ROOT_DIR}/deploy/service/install-service.sh")"
 [[ -n "${placeholders}" ]] || fail 'install-service.sh names no placeholder pattern'
-for placeholder in TAHITI_STATE_NODE TAHITI_IMAGE_DIGEST_REFERENCE TAHITI_WORKLOAD_IDENTITY_CLIENT_ID; do
+for placeholder in TAHITI_STATE_NODE TAHITI_IMAGE_DIGEST_REFERENCE; do
   grep -Eq "${placeholders}" <<<"${placeholder}" || fail "the placeholder pattern misses ${placeholder}"
 done
 rendered="$(sed -e 's|TAHITI_STATE_NODE|system-node|' "${ROOT_DIR}/deploy/service/state-volume.yaml"
-  sed -e 's|TAHITI_IMAGE_DIGEST_REFERENCE|registry.test/tahiti@sha256:0|' \
-    -e 's|TAHITI_WORKLOAD_IDENTITY_CLIENT_ID|00000000-0000-0000-0000-000000000000|' "${ROOT_DIR}/${MANIFEST}")"
+  sed -e 's|TAHITI_IMAGE_DIGEST_REFERENCE|registry.test/tahiti@sha256:0|' "${ROOT_DIR}/${MANIFEST}")"
 if grep -Eq "${placeholders}" <<<"${rendered}"; then
   fail 'a rendered manifest still holds a placeholder'
 fi
 # shellcheck disable=SC2016 # the pattern is the script's own text
 assert_contains deploy/service/install-service.sh '@sha256:[0-9a-f]{64}$ ]]'
 assert_contains scripts/verify-default-install.sh 'pass control_plane_rbac'
-assert_contains crates/tahiti-client/tests/live_service.rs 'fn every_operation_against_the_deployed_service'
-assert_contains protocol/go/client/live_test.go 'func TestEveryOperationAgainstTheDeployedService'
 
 # A cluster built from the guide served both clients through the service.
 readonly EVIDENCE=runtime/evidence/azure-2026-11-20-control-plane-service.json
@@ -151,7 +141,7 @@ fi
 assert_contains docs/recovery.md 'reconcile.interval_ms'
 assert_contains docs/configuration.md '## Service'
 assert_contains docs/release-checklist.md 'adr/047-control-plane-service.md'
-assert_contains .github/workflows/ci.yml 'cargo test -p tahiti --all-targets'
+assert_contains .github/workflows/ci.yml 'cargo test --workspace --all-targets --all-features'
 assert_contains README.md './tests/control_plane_contract.sh'
 
 printf 'control-plane contract passed\n'

@@ -5,8 +5,8 @@
 
 mod support;
 
+use support::client::{ClientError, ClientErrorKind};
 use support::{Options, PROXY, TestService, WORKLOAD_A, WORKLOAD_B, key, spec};
-use tahiti_client::{ClientError, ClientErrorKind};
 use tahiti_guest_channel::{EGRESS_SCOPE, FS_READ_SCOPE};
 use tahiti_manager::MemoryStateStore;
 use tahiti_protocol::{ErrorCode, LeaseRenewRequest, ProtocolVersion, SandboxState};

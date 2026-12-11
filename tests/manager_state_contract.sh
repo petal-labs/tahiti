@@ -19,7 +19,6 @@ for file in \
   crates/tahiti-manager/tests/restart_persistence.rs \
   crates/tahiti-manager/src/anchor.rs \
   crates/tahiti-manager/tests/state_fencing.rs \
-  crates/tahiti-azure/tests/blob_state_anchor.rs \
   docs/adr/062-fenced-single-manager-state.md \
   docs/manager-state.md; do
   [[ -f "${ROOT_DIR}/${file}" ]] || fail "missing ${file}"

@@ -7,6 +7,10 @@ rust-version.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[[bin]]
+name = "tahiti-egress-probe"
+path = "src/bin/tahiti-egress-probe.rs"
+
 [dependencies]
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.145"
@@ -19,6 +23,7 @@ rustls = { version = "0.23.46", default-features = false, features = ["ring", "s
 rustls-native-certs = "0.8.5"
 rustls-pki-types = { version = "1.16.0", features = ["std"] }
 rustls-webpki = { version = "0.103.17", default-features = false, features = ["ring", "std"] }
+socket2 = { version = "0.6.5", features = ["all"] }
 tahiti-auth = { version = "0.1.0", path = "../tahiti-auth" }
 tahiti-guest-channel = { version = "0.1.0", path = "../tahiti-guest-channel" }
 tahiti-manager = { version = "0.1.0", path = "../tahiti-manager" }

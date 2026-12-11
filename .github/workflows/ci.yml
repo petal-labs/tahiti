@@ -14,8 +14,6 @@ env:
 # Supply-chain pins used below:
 # cargo-deny: 0.20.2
 # RustSec advisory-db: 02e2517f457a359fc6d3440ea4560c8ea188fee8
-# cargo-cyclonedx: 0.5.9, cyclonedx-gomod: v1.12.0, trivy: 0.76.2
-# (scripts/install-supply-chain-tools.sh pins versions and checksums)
 
 jobs:
   bootstrap-contract:
@@ -35,10 +33,6 @@ jobs:
         run: ./tests/protocol_schema_contract.sh
       - name: Verify authentication policy contract
         run: ./tests/auth_policy_contract.sh
-      - name: Verify threat harness contract
-        run: ./tests/threat_harness_contract.sh
-      - name: Verify runtime feasibility contract
-        run: ./tests/runtime_feasibility_contract.sh
       - name: Verify sandbox driver contract
         run: ./tests/sandbox_driver_contract.sh
       - name: Verify manager state contract
@@ -49,46 +43,10 @@ jobs:
         run: ./tests/phase1_exit_gate_contract.sh
       - name: Verify guest channel contract
         run: ./tests/guest_channel_contract.sh
-      - name: Verify Cortex namespace broker contract
-        run: ./tests/cortex_namespace_contract.sh
-      - name: Verify telemetry contract
-        run: ./tests/telemetry_contract.sh
-      - name: Verify supply-chain contract
-        run: ./tests/supply_chain_contract.sh
-      - name: Verify release images contract
-        run: ./tests/release_images_contract.sh
       - name: Verify egress proxy contract
         run: ./tests/egress_proxy_contract.sh
-      - name: Verify cross-tenant red-team contract
-        run: ./tests/red_team_contract.sh
-      - name: Verify failure and recovery contract
-        run: ./tests/recovery_contract.sh
-      - name: Verify capacity and performance contract
-        run: ./tests/capacity_contract.sh
-      - name: Verify release documentation contract
-        run: ./tests/release_docs_contract.sh
       - name: Verify control-plane service contract
         run: ./tests/control_plane_contract.sh
-      - name: Verify Azure state store contract
-        run: ./tests/azure_state_contract.sh
-      - name: Verify external audit contract
-        run: ./tests/external_audit_contract.sh
-      - name: Verify Key Vault contract
-        run: ./tests/key_vault_contract.sh
-      - name: Verify artifact store contract
-        run: ./tests/artifact_store_contract.sh
-      - name: Verify GitHub connector contract
-        run: ./tests/github_connector_contract.sh
-      - name: Verify Cortex transport contract
-        run: ./tests/cortex_transport_contract.sh
-      - name: Verify OTLP exporter contract
-        run: ./tests/otlp_exporter_contract.sh
-      - name: Verify OCI attestation source contract
-        run: ./tests/oci_source_contract.sh
-      - name: Verify Azure Disk volume backend contract
-        run: ./tests/azure_disk_backend_contract.sh
-      - name: Verify sandbox workspace mount contract
-        run: ./tests/workspace_mount_contract.sh
       - name: Verify guest helper delivery contract
         run: ./tests/guest_delivery_contract.sh
       - name: Verify guest egress contract
@@ -128,16 +86,8 @@ jobs:
   test:
     name: Unit tests
     runs-on: ubuntu-24.04
-    # Freeing runner disk takes one to two minutes of this budget.
-    timeout-minutes: 20
+    timeout-minutes: 15
     steps:
-      # The workspace test build and the suites' own feature builds below
-      # share one target directory, which outgrows the runner's free disk.
-      # These preinstalled toolchains are unused here.
-      - name: Free runner disk
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
-          df -h /
       - name: Check out repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: Restore locked Cargo cache
@@ -149,14 +99,8 @@ jobs:
             ~/.cargo/registry/src
             ~/.cargo/git/db
           key: ${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
-      - name: Run tests
+      - name: Run workspace tests
         run: cargo test --workspace --all-targets --all-features
-      - name: Run threat probes (container-vm)
-        run: cargo run --quiet -p tahiti-threat-harness --bin threat-harness -- security/probes.json
-      - name: Run cross-tenant red-team suite
-        run: cargo run --quiet -p tahiti-red-team --bin red-team -- security/red-team.json
-      - name: Run failure and recovery suite
-        run: cargo run --quiet -p tahiti-recovery --bin recovery -- security/recovery.json
 
   unsafe-policy:
     name: Unsafe code policy
@@ -213,49 +157,6 @@ jobs:
       - name: Verify vulnerable fixture is rejected
         run: ./scripts/test-security-gates.sh dependency
 
-  protocol:
-    name: Protocol interoperability
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - name: Set up pinned Go toolchain
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version-file: .go-version
-          cache: false
-      - name: Restore locked Cargo downloads
-        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/registry/src
-            ~/.cargo/git/db
-          key: ${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
-      - name: Run Rust protocol contract
-        run: cargo test -p tahiti-protocol --test protocol_contract
-      - name: Run Rust client conformance
-        run: cargo test -p tahiti-client --test conformance
-      - name: Run the control-plane service against the Rust client
-        run: cargo test -p tahiti --all-targets
-      - name: Download locked Go modules
-        working-directory: protocol/go
-        run: |
-          go mod download
-          go mod verify
-      - name: Regenerate Go protocol models and client
-        working-directory: protocol/go
-        run: go generate ./...
-      - name: Reject generated model and client drift
-        run: git diff --exit-code -- protocol/go/model.gen.go protocol/go/client/internal/api/api.gen.go
-      - name: Run Go fixture and client conformance tests
-        working-directory: protocol/go
-        run: go test ./...
-      - name: Build an outside module against the Go client release
-        run: ./tests/go_module_release_contract.sh
-
   admission-policy:
     name: Sandbox namespace admission
     runs-on: ubuntu-24.04
@@ -280,165 +181,6 @@ jobs:
       - name: Evaluate the admission policies against the rendered manifests
         working-directory: tests/admission
         run: go test -count=1 ./...
-
-  petalflow-lifecycle:
-    name: PetalFlow lifecycle
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - name: Set up pinned Go toolchain
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version-file: .go-version
-          cache: false
-      - name: Check PetalFlow lifecycle contract
-        run: ./tests/petalflow_lifecycle_contract.sh
-      - name: Check PetalFlow computer tool contract
-        run: ./tests/petalflow_computer_contract.sh
-      - name: Download locked Go modules
-        working-directory: integrations/petalflow
-        run: |
-          go mod download
-          go mod verify
-      - name: Vet lifecycle nodes
-        working-directory: integrations/petalflow
-        run: go vet ./...
-      - name: Test lifecycle nodes, guard, and computer tool
-        working-directory: integrations/petalflow
-        run: go test -race ./...
-
-  supply-chain-evidence:
-    name: Supply-chain evidence
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - name: Set up pinned Go toolchain
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version-file: .go-version
-          cache: false
-      - name: Restore locked Cargo downloads
-        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/registry/src
-            ~/.cargo/git/db
-          key: ${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
-      - name: Install pinned SBOM and scanning tools
-        run: |
-          ./scripts/install-supply-chain-tools.sh "${RUNNER_TEMP}/supply-chain-tools"
-          printf '%s\n' "${RUNNER_TEMP}/supply-chain-tools/bin" >>"${GITHUB_PATH}"
-      - name: Generate SBOMs, build and scan the probe image
-        run: ./scripts/supply-chain-evidence.sh "${RUNNER_TEMP}/supply-chain-evidence"
-      - name: Retain SBOM, scan, and image evidence
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: supply-chain-evidence
-          path: ${{ runner.temp }}/supply-chain-evidence
-          if-no-files-found: error
-          retention-days: 90
-
-  supply-chain-provenance:
-    name: Supply-chain signed provenance
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: supply-chain-evidence
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - name: Restore locked Cargo downloads
-        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/registry/src
-            ~/.cargo/git/db
-          key: ${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
-      - name: Fetch retained evidence
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: supply-chain-evidence
-          path: ${{ runner.temp }}/supply-chain-evidence
-      # Build without the secret, so no build script or dependency compile
-      # step ever runs with the signing key in its environment.
-      - name: Build the provenance tool
-        run: |
-          cargo build --quiet --locked --release -p tahiti-supply-chain --bin tahiti-provenance
-          install -m 0755 target/release/tahiti-provenance "${RUNNER_TEMP}/tahiti-provenance"
-      # The only secret in this workflow, given only to the prebuilt tool.
-      # The tool refuses a key that is not the committed public key's, and
-      # never prints it.
-      - name: Sign SLSA provenance for the evidence
-        env:
-          TAHITI_PROVENANCE_SIGNING_KEY: ${{ secrets.TAHITI_PROVENANCE_SIGNING_KEY }}
-        run: |
-          mkdir -p "${RUNNER_TEMP}/supply-chain-provenance"
-          "${RUNNER_TEMP}/tahiti-provenance" sign "${RUNNER_TEMP}/supply-chain-evidence" \
-            security/provenance/ci-signing-key.json "${RUNNER_TEMP}/supply-chain-provenance/provenance.dsse.json"
-      - name: Verify the provenance against the committed public key
-        run: |
-          "${RUNNER_TEMP}/tahiti-provenance" verify "${RUNNER_TEMP}/supply-chain-evidence" \
-            security/provenance/ci-signing-key.json "${RUNNER_TEMP}/supply-chain-provenance/provenance.dsse.json"
-      - name: Retain the signed provenance
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: supply-chain-provenance
-          path: ${{ runner.temp }}/supply-chain-provenance
-          if-no-files-found: error
-          retention-days: 90
-
-  isolated-browser-broker:
-    name: Isolated browser broker
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - name: Restore locked Cargo downloads
-        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/registry/src
-            ~/.cargo/git/db
-          key: ${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
-      - name: Test real pipe-only Chromium isolation
-        env:
-          TAHITI_CHROMIUM: /opt/google/chrome/chrome
-          TAHITI_REQUIRE_CHROMIUM: "1"
-        run: |
-          test -x "${TAHITI_CHROMIUM}"
-          "${TAHITI_CHROMIUM}" --version
-          cargo test -p tahiti-browser --features test-fixtures --test chromium_live -- --test-threads=1
-      - name: Test real Chromium navigation through the lease-bound egress proxy
-        env:
-          TAHITI_CHROMIUM: /opt/google/chrome/chrome
-          TAHITI_REQUIRE_CHROMIUM: "1"
-        run: cargo test -p tahiti-browser --test navigation_live -- --test-threads=1
-      - name: Test real Chromium sign-in with a broker-held secret
-        env:
-          TAHITI_CHROMIUM: /opt/google/chrome/chrome
-          TAHITI_REQUIRE_CHROMIUM: "1"
-        run: cargo test -p tahiti-browser --test autofill_live -- --test-threads=1
-      - name: Test real Chromium operator takeover and hand-back
-        env:
-          TAHITI_CHROMIUM: /opt/google/chrome/chrome
-          TAHITI_REQUIRE_CHROMIUM: "1"
-        run: cargo test -p tahiti-browser --test takeover_live -- --test-threads=1
-      - name: Test real Chromium download quarantine and publication
-        env:
-          TAHITI_CHROMIUM: /opt/google/chrome/chrome
-          TAHITI_REQUIRE_CHROMIUM: "1"
-        run: cargo test -p tahiti-browser --test downloads_live -- --test-threads=1
 
   guest-channel:
     name: Authenticated guest channel
@@ -465,6 +207,29 @@ jobs:
           TAHITI_QUOTA_DIR: /mnt/tahiti-quota
           TAHITI_REQUIRE_QUOTA_TEST: "1"
         run: cargo test -p tahiti-guest-channel --all-targets
+
+  protocol-interop:
+    name: Protocol interoperability
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Restore locked Cargo downloads
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+          key: ${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - name: Verify protocol schema and golden fixtures contract
+        run: ./tests/protocol_schema_contract.sh
+      - name: Run Rust protocol contract
+        run: cargo test -p tahiti-protocol --test protocol_contract
+      - name: Run control-plane wire conformance tests
+        run: cargo test -p tahiti --test service
 
   phase-1-exit-gate:
     name: Phase 1 exit gate
@@ -533,12 +298,12 @@ jobs:
       - name: Verify network baseline contract
         run: ./tests/network_baseline_contract.sh
       - name: Test the egress probe
-        run: cargo test -p tahiti-egress-probe --all-targets
+        run: cargo test -p tahiti-egress --test probe
       - name: Install nftables
         run: sudo apt-get install -y --no-install-recommends nftables
       - name: Prove deny-all against a guest fixture
         run: |
-          cargo build -p tahiti-egress-probe
+          cargo build -p tahiti-egress --bin tahiti-egress-probe
           sudo tests/network_baseline_fixture.sh target/debug/tahiti-egress-probe
 
   phase-3-exit-gate:
@@ -563,101 +328,3 @@ jobs:
         run: sudo apt-get install -y --no-install-recommends nftables
       - name: Run packet-layer, application-layer, and end-to-end gate
         run: ./scripts/verify-phase3-gate.sh
-
-  phase-4-exit-gate:
-    name: Phase 4 exit gate
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - name: Restore locked Cargo downloads
-        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/registry/src
-            ~/.cargo/git/db
-          key: ${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
-      - name: Verify gate artifact contract
-        run: ./tests/phase4_exit_gate_contract.sh
-      - name: Run end-to-end, security-negative, and fault gate
-        run: ./scripts/verify-phase4-gate.sh
-
-  phase-5-exit-gate:
-    name: Phase 5 exit gate
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - name: Restore locked Cargo downloads
-        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/registry/src
-            ~/.cargo/git/db
-          key: ${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
-      - name: Verify gate artifact contract
-        run: ./tests/phase5_exit_gate_contract.sh
-      - name: Run lifecycle, security-negative, and fault gate
-        run: ./scripts/verify-phase5-gate.sh
-
-  phase-6-exit-gate:
-    name: Phase 6 exit gate
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - name: Restore locked Cargo downloads
-        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/registry/src
-            ~/.cargo/git/db
-          key: ${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
-      - name: Verify gate artifact contract
-        run: ./tests/phase6_exit_gate_contract.sh
-      - name: Run authenticated browser, isolation, security-negative, and overhead gate
-        env:
-          TAHITI_CHROMIUM: /opt/google/chrome/chrome
-        run: |
-          /opt/google/chrome/chrome --version
-          ./scripts/verify-phase6-gate.sh
-
-  phase-7-exit-gate:
-    name: Phase 7 exit gate
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - name: Set up pinned Go toolchain
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version-file: .go-version
-          cache: false
-      - name: Restore locked Cargo downloads
-        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/registry/src
-            ~/.cargo/git/db
-          key: ${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
-      - name: Verify gate artifact contract
-        run: ./tests/phase7_exit_gate_contract.sh
-      - name: Download locked Go modules
-        run: |
-          (cd integrations/petalflow && go mod download && go mod verify)
-          (cd protocol/go && go mod download && go mod verify)
-      - name: Run end-to-end workflow, security-negative, and fault gate
-        run: ./scripts/verify-phase7-gate.sh
-

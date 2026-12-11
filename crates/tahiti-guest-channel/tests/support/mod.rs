@@ -9,6 +9,7 @@ use std::{
 };
 
 use tahiti_auth::{AuthorizationContext, IdentityBinding};
+use tahiti_guest_channel::Pseudonymizer;
 use tahiti_guest_channel::{
     EXEC_SCOPE, ExecAuditEvent, ExecAuditOutcome, ExecAuditSink, ExecConfig, ExecLimits,
     ExecSession, ExecTermination, FileAudit, GuestChannelClient, GuestChannelError,
@@ -17,7 +18,6 @@ use tahiti_guest_channel::{
 };
 use tahiti_manager::{LeaseManager, LeaseRequest, LeaseTarget, MemoryStateStore, SystemClock};
 use tahiti_protocol::{ExecRequest, ProtocolVersion};
-use tahiti_telemetry::Pseudonymizer;
 use tokio::net::TcpListener;
 
 pub const SANDBOX: &str = "sandbox-1";

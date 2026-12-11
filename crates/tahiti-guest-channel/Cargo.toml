@@ -13,6 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 base64 = "0.22.1"
+hmac = "0.12.1"
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem", "ring"] }
 rustix = { version = "1.1.4", default-features = false, features = ["fs", "std", "process"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
@@ -24,10 +25,10 @@ sha2 = "0.10.9"
 tahiti-auth = { version = "0.1.0", path = "../tahiti-auth" }
 tahiti-manager = { version = "0.1.0", path = "../tahiti-manager" }
 tahiti-protocol = { version = "0.1.0", path = "../tahiti-protocol" }
-tahiti-telemetry = { version = "0.1.0", path = "../tahiti-telemetry" }
 time = { version = "0.3.6", default-features = false }
 tokio = { version = "1.48.0", features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] }
+zeroize = "1.9.1"
 
 [dev-dependencies]
 tahiti-driver = { version = "0.1.0", path = "../tahiti-driver" }

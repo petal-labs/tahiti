@@ -24,7 +24,8 @@ mod tests;
 pub use audit::{
     CancelReason, ExecAuditError, ExecAuditEvent, ExecAuditOutcome, ExecAuditSink, FileAudit,
     FileAuditError, FileAuditEvent, FileAuditOperation, FileAuditOutcome, FileAuditSink,
-    FileExecAuditSink, JsonlFileAuditSink, MemoryExecAuditSink, MemoryFileAuditSink,
+    FileExecAuditSink, JsonlFileAuditSink, MIN_REFERENCE_KEY_BYTES, MemoryExecAuditSink,
+    MemoryFileAuditSink, Pseudonymizer, ReferenceKeyError, ReferenceKind,
 };
 pub use binding::GuestBinding;
 pub use bundle::{GuestBundle, MAX_BUNDLE_BYTES};

@@ -1,7 +1,0 @@
-package: protocolfixture
-output: model.gen.go
-generate:
-  models: true
-output-options:
-  skip-prune: true
-

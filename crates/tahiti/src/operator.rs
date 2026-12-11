@@ -9,7 +9,6 @@ use std::collections::{BTreeSet, HashMap};
 
 use rustls_pki_types::CertificateDer;
 use serde::{Deserialize, Serialize};
-use tahiti_browser::{ProfileKeyDestruction, ProfileRemoval};
 use tahiti_manager::ExhaustedCleanupStatus;
 use tahiti_protocol::{ProtocolError, ProtocolVersion, Validate, validate_identifier};
 use tahiti_workspace::KeyDestructionState;
@@ -305,87 +304,6 @@ impl From<KeyDestructionState> for KeyState {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct VolumeDestruction {
-    pub version: ProtocolVersion,
-    pub key: KeyState,
-}
-
-impl From<ProfileKeyDestruction> for KeyState {
-    fn from(state: ProfileKeyDestruction) -> Self {
-        match state {
-            ProfileKeyDestruction::Present => Self::Present,
-            ProfileKeyDestruction::SoftDeleted => Self::SoftDeleted,
-            ProfileKeyDestruction::Purged => Self::Purged,
-        }
-    }
-}
-
-/// `POST /v1/operator/browser-profiles/{delete,confirm-destroyed}` (#190):
-/// one workspace's browser profile, bound to its profile ID, as the browser
-/// audit stream names it.
-#[derive(Clone, Deserialize, Eq, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct BrowserProfileRequest {
-    pub version: ProtocolVersion,
-    pub tenant: String,
-    pub workspace: String,
-    pub profile_id: String,
-}
-
-impl Validate for BrowserProfileRequest {
-    fn validate(&self) -> Result<(), ProtocolError> {
-        // Whether the ID is the workspace's own is checked against the
-        // derived ID, after authorization and audit.
-        self.version.validate()?;
-        validate_identifier(&self.tenant)?;
-        validate_identifier(&self.workspace)?;
-        validate_identifier(&self.profile_id)?;
-        // A profile ID is `bprof_` and a digest; anything else is refused.
-        validate_identifier(self.profile_id.strip_prefix("bprof_").unwrap_or_default())
-    }
-}
-
-impl std::fmt::Debug for BrowserProfileRequest {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("BrowserProfileRequest { redacted: true }")
-    }
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProfileOutcome {
-    /// The profile's files were removed.
-    Deleted,
-    /// It was deleted before.
-    AlreadyDeleted,
-    /// It had no files; it is closed to its key all the same.
-    AlreadyAbsent,
-}
-
-impl From<ProfileRemoval> for ProfileOutcome {
-    fn from(removal: ProfileRemoval) -> Self {
-        match removal {
-            ProfileRemoval::Deleted => Self::Deleted,
-            ProfileRemoval::AlreadyDeleted => Self::AlreadyDeleted,
-            ProfileRemoval::AlreadyAbsent => Self::AlreadyAbsent,
-        }
-    }
-}
-
-/// What deleting did, and the key whose destruction finishes it. Never
-/// destroy a key that is not `key_exclusive`: another workspace's profile
-/// uses it.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct BrowserProfileDeleted {
-    pub version: ProtocolVersion,
-    pub outcome: ProfileOutcome,
-    pub key_name: String,
-    pub key_exclusive: bool,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct BrowserProfileDestruction {
     pub version: ProtocolVersion,
     pub key: KeyState,
 }

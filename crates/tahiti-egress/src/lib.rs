@@ -11,6 +11,7 @@ mod client;
 mod destination;
 mod error;
 mod policy;
+pub mod probe;
 mod proxy;
 mod quota;
 mod redirect;
