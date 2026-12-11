@@ -24,7 +24,7 @@ assert_contains() {
 assert_file crates/tahiti-driver/Cargo.toml
 assert_file crates/tahiti-driver/src/driver.rs
 assert_file crates/tahiti-driver/tests/lifecycle_contract.rs
-assert_file docs/sandbox-driver.md
+assert_file docs/architecture.md
 
 assert_contains crates/tahiti-driver/Cargo.toml 'tahiti-protocol = { version = "0.1.0", path = "../tahiti-protocol" }'
 assert_contains .github/workflows/ci.yml 'cargo test --workspace --all-targets --all-features'

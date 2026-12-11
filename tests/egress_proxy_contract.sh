@@ -15,8 +15,8 @@ assert_contains() {
 }
 
 for file in "${SRC}/proxy.rs" "${SRC}/request.rs" "${SRC}/client.rs" \
-  crates/tahiti-egress/tests/egress_proxy.rs docs/adr/019-egress-proxy-identity.md \
-  docs/egress-proxy.md crates/tahiti-guest-channel/src/egress.rs; do
+  crates/tahiti-egress/tests/egress_proxy.rs docs/architecture.md \
+  docs/security.md crates/tahiti-guest-channel/src/egress.rs; do
   [[ -f "${ROOT_DIR}/${file}" ]] || fail "missing ${file}"
 done
 
@@ -28,14 +28,12 @@ assert_contains crates/tahiti-guest-channel/src/egress.rs 'pub const EGRESS_NAME
 # The egress and guest credential tests run in the workspace-wide Unit tests job.
 assert_contains .github/workflows/ci.yml 'cargo test --workspace --all-targets --all-features'
 assert_contains .github/workflows/ci.yml './tests/egress_proxy_contract.sh'
-[[ -f "${ROOT_DIR}/docs/adr/020-egress-dns-and-ip-controls.md" ]] || fail 'missing ADR-020'
 [[ -f "${ROOT_DIR}/crates/tahiti-egress/tests/dns_policy.rs" ]] || fail 'missing DNS policy tests'
 # Literal addresses are never allowlisted, and one unsafe address denies the
 # whole answer.
 assert_contains "${SRC}/policy.rs" 'return PolicyVerdict::deny(DenyReason::IpLiteral, Vec::new());'
 assert_contains "${SRC}/policy.rs" 'if !resolved.iter().copied().all(is_public) {'
-# No opaque tunnels: every tunnel is intercepted HTTP/1.1 (ADR-021).
-[[ -f "${ROOT_DIR}/docs/adr/021-egress-redirects-and-protocols.md" ]] || fail 'missing ADR-021'
+# No opaque tunnels: every tunnel is intercepted HTTP/1.1.
 [[ -f "${ROOT_DIR}/crates/tahiti-egress/tests/egress_http.rs" ]] || fail 'missing HTTP relay tests'
 if grep -REq 'copy_bidirectional' "${ROOT_DIR}/${SRC}/proxy.rs" "${ROOT_DIR}/${SRC}/relay.rs"; then
   fail 'the proxy relays opaque bytes'
@@ -47,8 +45,7 @@ fi
   fail 'interception is not limited to HTTP/1.1'
 assert_contains "${SRC}/relay.rs" 'pub const MAX_REDIRECTS: usize = 10;'
 assert_contains "${SRC}/relay.rs" '&& !vet_redirect(relay, location.as_bytes()).await'
-# Budgets and request audit (ADR-022).
-[[ -f "${ROOT_DIR}/docs/adr/022-egress-accounting-and-quotas.md" ]] || fail 'missing ADR-022'
+# Budgets and request audit.
 [[ -f "${ROOT_DIR}/crates/tahiti-egress/tests/egress_quota.rs" ]] || fail 'missing quota tests'
 assert_contains "${SRC}/relay.rs" 'if let Err(kind) = relay.inner.ledger.begin_request(&relay.subject, now_ms) {'
 assert_contains "${SRC}/relay.rs" 'if !relay.record(started) {'

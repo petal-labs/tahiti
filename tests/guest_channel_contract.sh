@@ -20,16 +20,13 @@ for file in \
   crates/tahiti-guest-channel/src/audit.rs \
   crates/tahiti-guest-channel/src/files.rs \
   crates/tahiti-guest-channel/tests/guest_files.rs \
-  docs/adr/015-confined-workspace-reads.md \
-  docs/adr/014-process-tree-budgets.md \
   crates/tahiti-guest-channel/tests/guest_exec.rs \
-  docs/adr/013-guest-exec.md \
   crates/tahiti-guest-channel/src/startup.rs \
   crates/tahiti-guest-channel/src/main.rs \
   crates/tahiti-guest-channel/src/tests.rs \
   crates/tahiti-guest-channel/tests/guest_channel.rs \
-  docs/adr/012-guest-channel.md \
-  docs/guest-channel.md; do
+  docs/architecture.md \
+  docs/security.md; do
   [[ -f "${ROOT_DIR}/${file}" ]] || fail "missing ${file}"
 done
 

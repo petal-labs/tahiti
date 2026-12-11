@@ -17,7 +17,7 @@ assert_contains() {
 for file in "${SRC}/main.rs" "${SRC}/config.rs" "${SRC}/identity.rs" "${SRC}/http.rs" \
   "${SRC}/service.rs" "${SRC}/startup.rs" crates/tahiti/tests/service.rs \
   crates/tahiti/tests/startup.rs crates/tahiti/tests/guest_data_plane.rs \
-  docs/adr/047-control-plane-service.md; do
+  docs/architecture.md; do
   [[ -f "${ROOT_DIR}/${file}" ]] || fail "missing ${file}"
 done
 
@@ -134,13 +134,9 @@ for step in install_service default_install default_install_negative rust_client
 done
 jq -e '.default_install.checks | index("control_plane_rbac") != null' "${ROOT_DIR}/${EVIDENCE}" >/dev/null ||
   fail 'the deployed service RBAC was not checked'
-if grep -Fq '| B1 |' "${ROOT_DIR}/docs/release-blockers.md"; then
-  fail 'B1 is still open in the register'
-fi
 
-assert_contains docs/recovery.md 'reconcile.interval_ms'
+assert_contains docs/operations.md 'reconcile.interval_ms'
 assert_contains docs/configuration.md '## Service'
-assert_contains docs/release-checklist.md 'adr/047-control-plane-service.md'
 assert_contains .github/workflows/ci.yml 'cargo test --workspace --all-targets --all-features'
 assert_contains README.md './tests/control_plane_contract.sh'
 

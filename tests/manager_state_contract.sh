@@ -19,8 +19,8 @@ for file in \
   crates/tahiti-manager/tests/restart_persistence.rs \
   crates/tahiti-manager/src/anchor.rs \
   crates/tahiti-manager/tests/state_fencing.rs \
-  docs/adr/062-fenced-single-manager-state.md \
-  docs/manager-state.md; do
+  docs/architecture.md \
+  docs/operations.md; do
   [[ -f "${ROOT_DIR}/${file}" ]] || fail "missing ${file}"
 done
 
@@ -42,7 +42,7 @@ grep -Fq 'NonBlockingLockExclusive' "${ROOT_DIR}/crates/tahiti-manager/src/store
 grep -Fq 'anchoring.record(next.generation, &encoded)' \
   "${ROOT_DIR}/crates/tahiti-manager/src/manager.rs" ||
   fail 'commits do not move the rollback anchor'
-grep -Fq 'StateRolledBack' "${ROOT_DIR}/docs/manager-state.md" ||
+grep -Fq 'StateRolledBack' "${ROOT_DIR}/docs/operations.md" ||
   fail 'the rollback refusal is undocumented'
 grep -Fq 'open_anchored' "${ROOT_DIR}/crates/tahiti/src/startup.rs" ||
   fail 'the service does not open anchored state'

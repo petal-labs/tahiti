@@ -27,7 +27,11 @@ assert_file rust-toolchain.toml
 assert_file crates/tahiti/Cargo.toml
 assert_file crates/tahiti/src/main.rs
 assert_file .github/workflows/ci.yml
-assert_file docs/adr/001-bootstrap-conventions.md
+assert_file LICENSE
+assert_file CONTRIBUTING.md
+assert_file SECURITY.md
+assert_file CODE_OF_CONDUCT.md
+assert_file docs/architecture.md
 assert_file scripts/test-bootstrap-gates.sh
 
 assert_contains Cargo.toml '^resolver = "3"$'

@@ -18,7 +18,7 @@ assert_contains() {
 }
 
 assert_file scripts/verify-phase3-gate.sh
-assert_file docs/phase3-exit-gate.md
+assert_file docs/security.md
 assert_file tests/phase3_gate_fixture.sh
 assert_file crates/tahiti-egress/examples/phase3_gate.rs
 
@@ -26,6 +26,7 @@ assert_contains .github/workflows/ci.yml 'name: Phase 3 exit gate'
 assert_contains .github/workflows/ci.yml './tests/phase3_exit_gate_contract.sh'
 assert_contains .github/workflows/ci.yml './scripts/verify-phase3-gate.sh'
 assert_contains README.md './scripts/verify-phase3-gate.sh'
+assert_contains docs/security.md './scripts/verify-phase3-gate.sh'
 
 # The gate fails closed when a selected test does not run, and runs both
 # packet-layer fixtures.
@@ -40,7 +41,6 @@ assert_contains tests/phase3_gate_fixture.sh 'authorized HTTPS succeeded without
 for check in authorized authorized_ipv6 direct_ipv4 direct_ipv6 unauthorized_destination \
   ip_literal rebinding private_resolution redirect_public redirect_private upgrade quota; do
   assert_contains crates/tahiti-egress/examples/phase3_gate.rs "\"${check}\""
-  assert_contains docs/phase3-exit-gate.md "\`${check}\`"
 done
 
 for test_name in \
@@ -53,11 +53,6 @@ for test_name in \
   unrecorded_requests_are_never_forwarded \
   missing_unscoped_and_foreign_identities_are_rejected; do
   assert_contains scripts/verify-phase3-gate.sh "${test_name}"
-  assert_contains docs/phase3-exit-gate.md "${test_name}"
-done
-
-for issue in '#20' '#21' '#22' '#23' '#24'; do
-  assert_contains docs/phase3-exit-gate.md "${issue}"
 done
 
 printf 'Phase 3 exit gate contract passed\n'

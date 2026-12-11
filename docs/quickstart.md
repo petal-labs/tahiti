@@ -1,48 +1,49 @@
-# 5-Minute Local Quickstart & Cloud-Agnostic Deployment
+# Quickstart
 
-Tahiti runs with zero cloud-provider credentials. Use `scripts/dev-up.sh` for a
-5-minute local development setup and the Helm chart under `deploy/helm/tahiti/`
-for any Kubernetes cluster with Kata Containers.
+Tahiti runs without cloud-provider credentials. Use this guide to start Tahiti locally, check a cluster, deploy with Helm, and reload policy without downtime.
 
-## 1. Local Dev Quickstart (No Cloud Credentials)
+## 1. Start Locally (5 Minutes)
+
+Run the local setup script from the repository root:
 
 ```sh
 ./scripts/dev-up.sh
 ```
 
-This generates ephemeral Ed25519 mTLS certificates (with SPIFFE identity
-`spiffe://dev.tahiti.local/workload/dev-agent`), a 32-byte HMAC file-audit
-reference key, and a validated `.tahiti-dev/config.json`, builds `tahiti` and
-`tahiti-guest`, and verifies everything with `tahiti doctor --offline`.
+This script performs four steps:
 
-To test real mTLS command execution (`execSandbox` v1.9 bounded stdout/stderr
-and exit code) against an in-process guest helper without a cluster:
+1. Creates temporary Ed25519 mutual TLS certificates for SPIFFE ID `spiffe://dev.tahiti.local/workload/dev-agent`.
+2. Creates a 32-byte HMAC audit reference key and writes `.tahiti-dev/config.json`.
+3. Builds the `tahiti` and `tahiti-guest` binaries.
+4. Runs `tahiti doctor --offline` to check the local configuration and certificates.
+
+To test command execution (`execSandbox` v1.9.0) over real mutual TLS without a Kubernetes cluster, run:
 
 ```sh
 cargo test -p tahiti --test guest_data_plane
 ```
 
-## 2. Preflight Diagnostics (`tahiti doctor`)
+## 2. Check Cluster Readiness
 
-Before rolling out to any cluster, validate TLS material, SPIFFE bindings,
-`allowed_images`, audit paths, Kata `RuntimeClass/kata-qemu`, namespace Pod
-Security Standards, deny-all isolation policy, and node `nftables` attestation:
+Run `tahiti doctor` before you deploy or change a cluster.
+
+Check configuration files, TLS certificates, SPIFFE bindings, `allowed_images`, and audit paths offline:
 
 ```sh
-# Offline config/PKI check
 tahiti doctor --config /etc/tahiti/config.json --offline
+```
 
-# Live cluster check (also supports --json for CI/CD gates)
+Check a live Kubernetes cluster (Kata `RuntimeClass/kata-qemu`, namespace Pod Security Standards, deny-all network policy, and node `nftables` baseline):
+
+```sh
 tahiti doctor --config /etc/tahiti/config.json --json
 ```
 
-`tahiti doctor` exits `0` only when all required checks pass and `1` on any
-failure.
+`tahiti doctor` exits with code `0` when all required checks pass. It exits with code `1` if any check fails.
 
-## 3. Single-Command Kubernetes Deployment (Helm)
+## 3. Deploy to Kubernetes with Helm
 
-On any Kubernetes (`>= 1.30`) cluster with `RuntimeClass/kata-qemu` and the
-Agent Sandbox controller:
+Install Tahiti on any Kubernetes `>= 1.30` cluster that has `RuntimeClass/kata-qemu` and the Agent Sandbox controller:
 
 ```sh
 helm upgrade --install tahiti deploy/helm/tahiti \
@@ -50,24 +51,23 @@ helm upgrade --install tahiti deploy/helm/tahiti \
   -f my-values.yaml
 ```
 
-See [`deploy/helm/tahiti/README.md`](../deploy/helm/tahiti/README.md) for the
-full `values.yaml` reference. Both `image.reference` and every
-`config.allowedImages[]` entry are validated to be SHA-256 digest-pinned
-(`@sha256:<64 hex>`) at template render time.
+Read [`deploy/helm/tahiti/README.md`](../deploy/helm/tahiti/README.md) for all chart values. Helm rejects `image.reference` or any `config.allowedImages[]` entry that is not pinned by a SHA-256 digest (`@sha256:<64 hex>`).
 
-## 4. Dynamic Policy Reload (No Pod Restart)
+## 4. Reload Policy Without Restart
 
-After editing identity bindings, `allowed_images`, or per-identity egress rules
-in `config.json` (or updating `ConfigMap/tahiti-config`), send `SIGHUP` to the
-running `tahiti` process:
+You can update workload `identities`, `allowed_images`, and egress allow rules while `tahiti` runs.
+
+1. Edit `config.json` (or update `ConfigMap/tahiti-config`).
+2. Send `SIGHUP` to the `tahiti` process:
 
 ```sh
 kill -HUP <tahiti-pid>
-# or in Kubernetes:
+```
+
+In Kubernetes, run:
+
+```sh
 kubectl -n tahiti-system exec deployment/tahiti -- kill -HUP 1
 ```
 
-Valid updates take effect atomically without interrupting active leases. Invalid
-configurations (unknown fields, tag image references, malformed SPIFFE URIs, or
-operator/workload overlap) are rejected and leave the previous valid policy
-intact.
+Tahiti checks the new file before it applies the change. Active leases continue without interruption. If the new file is invalid, Tahiti rejects it and keeps the previous valid policy.

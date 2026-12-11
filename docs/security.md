@@ -1,0 +1,69 @@
+# Security and Threat Model
+
+Tahiti treats every sandbox guest as hostile. This document defines the assets Tahiti protects, the security invariants it enforces, how those invariants are tested, and the residual risks operators accept.
+
+To report a security vulnerability, follow [`SECURITY.md`](../SECURITY.md).
+
+## Assets and Trust Model
+
+**Protected assets:**
+
+- Tenant workspace files.
+- Control-plane identity and TLS private keys.
+- Audit log integrity.
+- The host Linux kernel and cluster nodes.
+- Other tenants' sandboxes and data.
+
+**Attacker capabilities:**
+
+- Full control over prompts, tool inputs, and agent outputs.
+- Full control over guest processes and any code or packages inside the sandbox.
+- Potential root access inside the Kata guest VM.
+
+**Trusted components:**
+
+- The Kubernetes API server and cluster administrators.
+- The host Linux kernel, KVM, and Kata Containers hypervisor (`kata-qemu`).
+- The authenticated caller (agent orchestrator holding a valid SPIFFE client certificate).
+- The `tahiti` control-plane service and append-only audit storage.
+
+## Enforced Security Invariants
+
+| Security Invariant | Enforcement Mechanism | Verification |
+| --- | --- | --- |
+| **VM isolation (no plain containers)** | `tahiti-driver-k8s` pins `RuntimeClass/kata-qemu` with no production fallback. Pods run non-root (`UID 65532`), read-only root, all capabilities dropped, no host namespaces, no service-account token. | Phase 1 gate (`./scripts/verify-phase1-gate.sh`), Kata qualification (`./scripts/qualify-kata-profile.sh`). |
+| **Strict namespace admission** | Kubernetes `ValidatingAdmissionPolicy` (`deploy/service/admission.yaml`) restricts the `tahiti` service account to hardened Kata `Sandbox` objects, the read-only checksum `Job`, and Tahiti's three exact `NetworkPolicy` objects. | Go admission suite (`cd tests/admission && go test ./...`), `./tests/admission_policy_contract.sh`, `./scripts/verify-default-install.sh`. |
+| **Immutable workload identity** | TLS 1.3 mTLS maps one SPIFFE URI SAN to an immutable `AuthorizationContext` (`tenant`, `workspace`, `run`). Request schemas forbid identity fields (`deny_unknown_fields`). | `./tests/auth_policy_contract.sh`, `./tests/protocol_schema_contract.sh`. |
+| **Exclusive lease fencing** | Every data-plane call requires an active `Tahiti-Lease-Id`. Expired, released, or foreign leases fail closed. Stranded sandboxes are reaped before an ID can be reused. | Phase 1 gate, `tahiti-manager` unit and concurrency tests, `./tests/manager_state_contract.sh`. |
+| **Confined guest execution and files** | Per-lease mTLS channel to unprivileged `tahiti-guest`. Direct `argv` execution (no shell), bounded output (16 KiB inline in v1.9), timeouts, process-tree budgets, no-follow workspace path confinement, and atomic SHA-256 file writes. | Phase 2 gate (`./scripts/verify-phase2-gate.sh`), `./tests/guest_channel_contract.sh`, `./tests/guest_delivery_contract.sh`. |
+| **Deny-all network and SSRF-safe egress** | Host-level `nftables` blocks all sandbox egress by default. Allowed traffic passes through `127.0.0.1:3128` to the lease-bound `tahiti-egress` proxy, which resolves DNS on the proxy side, blocks private/metadata/IP-literal targets, re-checks redirects, and enforces quotas. | Phase 3 gate (`./scripts/verify-phase3-gate.sh`), `./tests/network_baseline_contract.sh`, `./tests/egress_proxy_contract.sh`, `./tests/guest_egress_contract.sh`. |
+| **Digest-pinned images** | `allowed_images` and the Helm chart require SHA-256 digests (`@sha256:<64 hex>`) and reject mutable tags. | `./tests/helm_chart_contract.sh`, `tahiti` config tests. |
+| **Fail-closed audit and no `unsafe` Rust** | Workspace forbids `unsafe` Rust (`unsafe_code = "forbid"`). Dependency policy blocks known advisories, yanked crates, and wildcards. Audit writes precede mutations and redact payloads. | `./scripts/check-unsafe.sh`, `cargo deny`, `./scripts/test-security-gates.sh`. |
+
+## Deterministic Security Gates
+
+Run the three built-in security gates to prove each isolation layer locally:
+
+- **Phase 1 gate (lifecycle, auth, Kata driver, lease fencing):**
+  ```sh
+  ./scripts/verify-phase1-gate.sh
+  ```
+- **Phase 2 gate (mTLS guest channel, `argv` exec, budgets, confined reads, atomic writes, disk quota):**
+  ```sh
+  TAHITI_QUOTA_DIR=<small-tmpfs> ./scripts/verify-phase2-gate.sh
+  ```
+- **Phase 3 gate (host `nftables` deny-all, egress proxy SSRF/DNS/redirect/quota controls, end-to-end guest egress):**
+  ```sh
+  ./scripts/verify-phase3-gate.sh
+  ```
+
+Historical live-cluster evidence records from Kata qualification, control-plane service, guest conformance, guest egress, and sandbox admission live in [`runtime/evidence/`](../runtime/evidence/).
+
+## Accepted Residual Risks
+
+| Residual Risk | Reason and Mitigation |
+| --- | --- |
+| **Guest kernel or hypervisor escape** | VM isolation reduces risk compared to shared-kernel containers, but cannot remove it completely. Run sandboxes only on dedicated nodes with no host credentials. |
+| **Admission policy does not cross-check tenant names** | Kubernetes `ValidatingAdmissionPolicy` validates object shape, not cross-object tenant ownership. The `tahiti` service enforces tenant-to-lease and tenant-to-secret bindings in code. |
+| **Single active manager replica** | Exclusive file locking prevents split-brain writes (`replicas: 1`), so control-plane node loss causes brief API downtime until the pod reschedules on the state volume. |
+| **Trusted cluster administrators** | A cluster administrator who can modify `RuntimeClass`, node labels, or admission policies can weaken isolation. Restrict cluster-admin permissions and monitor drift with `tahiti doctor`. |

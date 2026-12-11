@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Phase 2 exit gate. Requires Linux and TAHITI_QUOTA_DIR naming a writable
-# directory on a filesystem of at most a few MiB (see docs/phase2-exit-gate.md).
+# directory on a filesystem of at most a few MiB (see docs/security.md).
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

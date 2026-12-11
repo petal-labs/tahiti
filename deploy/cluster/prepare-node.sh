@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Prepares one Ubuntu 24.04 node with the pinned containerd and Kubernetes
-# packages. See docs/install.md. Run it as a user with sudo on every node.
+# packages. See docs/deployment.md. Run it as a user with sudo on every node.
 #
 #   prepare-node.sh            system or production sandbox node
 #   prepare-node.sh --gvisor   also install gVisor, on development clusters only

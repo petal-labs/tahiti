@@ -68,12 +68,12 @@ fi
 # The Kata production profile is qualified live and documented (ADR-005).
 assert_file crates/tahiti-driver-k8s/tests/kata_qualification.rs
 assert_file scripts/qualify-kata-profile.sh
-assert_file docs/kata-production-profile.md
+assert_file docs/deployment.md
 assert_contains scripts/qualify-kata-profile.sh 'kubectl config view --raw --minify --context "${CONTEXT}"'
 assert_contains scripts/qualify-kata-profile.sh '[[ "${handler}" == kata-qemu ]]'
 assert_contains crates/tahiti-driver-k8s/tests/kata_qualification.rs 'observed.guest_kernel, observed.node_kernel,'
-assert_contains docs/adr/005-runtime-selection.md 'docs/kata-production-profile.md'
-assert_contains README.md 'docs/kata-production-profile.md'
+assert_contains docs/deployment.md 'kata-qemu'
+assert_contains README.md 'docs/deployment.md'
 # The production profile has a passing live qualification record.
 assert_file runtime/evidence/azure-2026-11-19-kata-production.json
 assert_contains runtime/evidence/azure-2026-11-19-kata-production.json '"passed": true'

@@ -1,43 +1,85 @@
 # Tahiti
 
-Tahiti is a cloud-agnostic, high-assurance Rust workspace for a secure AI agent
-sandbox built on Kubernetes and Kata Containers.
+Tahiti is a cloud-agnostic, high-assurance Rust sandbox service for AI agents. It runs untrusted code in isolated Kata Containers VMs on Kubernetes.
 
-## Core Workspace
+## Features
+
+- **VM isolation:** Runs every production sandbox in a Kata Containers VM (`kata-qemu`), never in a plain container.
+- **Mutual TLS and SPIFFE identity:** Authenticates every client over TLS 1.3 and maps its SPIFFE URI to an immutable `(tenant, workspace, run)` context.
+- **Exclusive leases:** Enforces single-writer ownership with idempotent create/release, lease renewal, and orphan reaping.
+- **Bounded execution and confined files:** Protocol `v1.9.0` runs direct `argv` commands (no shell) and returns bounded `stdout`, `stderr`, exit code, and termination reason. File operations confine paths to `/workspace` and verify SHA-256 digests on atomic writes.
+- **Deny-all network and egress proxy:** Blocks all sandbox outbound traffic at the node `nftables` layer. Routes allowlisted destinations through an SSRF-safe, lease-bound egress proxy.
+- **Zero-downtime policy reload:** Sends `SIGHUP` to reload workload identities, digest-pinned `allowed_images`, and egress rules without dropping active leases.
+- **Simple operations:** Includes a 5-minute local setup (`./scripts/dev-up.sh`), preflight checks (`tahiti doctor`), and a cloud-agnostic Helm chart (`deploy/helm/tahiti/`).
+
+## Quickstart
+
+Run Tahiti locally without cloud credentials:
+
+```sh
+./scripts/dev-up.sh
+cargo test -p tahiti --test guest_data_plane
+```
+
+Check a configuration or live cluster:
+
+```sh
+tahiti doctor --config /etc/tahiti/config.json --offline
+tahiti doctor --config /etc/tahiti/config.json --json
+```
+
+Deploy to Kubernetes with Helm:
+
+```sh
+helm upgrade --install tahiti deploy/helm/tahiti \
+  --namespace tahiti-system \
+  -f my-values.yaml
+```
+
+Read [`docs/quickstart.md`](docs/quickstart.md) for step-by-step instructions.
+
+## Workspace Crates
 
 | Crate | Responsibility |
 | --- | --- |
-| `tahiti` | Control-plane daemon (`tahiti --config <path>`): mTLS SPIFFE auth, digest-pinned `allowed_images`, structured JSON logging, lease lifecycle, guest delivery, and egress proxy |
-| `tahiti-protocol` | Versioned OpenAPI 3.0.3 models and strict closed validation (`protocol/openapi.yaml`, v1.8.0) |
-| `tahiti-auth` | Authenticated workload identity and immutable `AuthorizationContext` |
-| `tahiti-driver` | Runtime-neutral `SandboxDriver` trait and deterministic fake |
-| `tahiti-driver-k8s` | Hardened Kubernetes Agent Sandbox driver (Kata production default) |
-| `tahiti-manager` | Persistent exclusive lease ownership, idempotency, pause/resume, and orphan reaping |
-| `tahiti-guest-channel` | Per-lease mTLS guest channel and unprivileged `tahiti-guest` binary (`argv` exec, budgets, confined reads, atomic writes) |
+| `tahiti` | Control-plane daemon (`tahiti --config <path>`), `tahiti doctor`, digest-pinned `allowed_images`, structured JSON logs, and `SIGHUP` reload |
+| `tahiti-protocol` | Versioned OpenAPI 3.0.3 models and strict closed JSON validation (`protocol/openapi.yaml`, `v1.9.0`) |
+| `tahiti-auth` | Mutual TLS SPIFFE workload identity and immutable `AuthorizationContext` |
+| `tahiti-driver` | Runtime-neutral `SandboxDriver` trait and deterministic test fake |
+| `tahiti-driver-k8s` | Hardened Kubernetes Agent Sandbox driver (Kata Containers production default) |
+| `tahiti-manager` | Exclusive lease ownership, idempotency, file lock fencing, and orphan reaping |
+| `tahiti-guest-channel` | Per-lease mTLS channel and unprivileged `tahiti-guest` binary (`argv` exec, budgets, confined reads, atomic writes) |
 | `tahiti-egress` | Lease-authenticated, SSRF-safe outbound egress proxy and `tahiti-egress-probe` |
 | `tahiti-workspace` | Pluggable encrypted workspace volume ownership and attachment boundary |
 
-### Companion Repositories
+## Companion Repositories
 
-Protocol clients, browser isolation, and cloud-specific adapters live in
-dedicated repositories under `petal-labs`:
+Protocol clients and optional extensions live in separate repositories under `petal-labs`:
 
-- **Protocol clients** (validated against `protocol/openapi.yaml` and `protocol/fixtures/http/`):
+- **Protocol clients** (tested against `protocol/openapi.yaml` and `protocol/fixtures/http/`):
   - `petal-labs/tahiti-client-rust`
-  - `petal-labs/tahiti-client-go` (includes the PetalFlow integration)
+  - `petal-labs/tahiti-client-go` (includes PetalFlow integration)
   - `petal-labs/tahiti-client-ts`
   - `petal-labs/tahiti-client-python`
-- **Standalone / cloud-specific extensions:**
+- **Optional extensions:**
   - `petal-labs/tahiti-browser` — isolated Chromium broker
   - `petal-labs/tahiti-azure` — Azure Key Vault, Blob, and Disk CSI adapters
 
-## Prerequisites
+## Documentation
 
-Install [Rustup](https://rustup.rs/). Cargo automatically selects the pinned
-toolchain from `rust-toolchain.toml`. Admission policy tests also use the Go
-version pinned in `.go-version`.
+| Document | Contents |
+| --- | --- |
+| [`docs/quickstart.md`](docs/quickstart.md) | 5-minute local setup, `tahiti doctor`, Helm deploy, and `SIGHUP` reload |
+| [`docs/architecture.md`](docs/architecture.md) | System architecture, request flow, crates, and protocol `v1.9.0` summary |
+| [`docs/configuration.md`](docs/configuration.md) | Complete `config.json` schema, reload rules, and built-in limits |
+| [`docs/deployment.md`](docs/deployment.md) | Cloud-agnostic Kubernetes + Kata setup, node `nftables`, admission, and verification |
+| [`docs/operations.md`](docs/operations.md) | Health checks, logs, audit streams, certificate rotation, and fault recovery |
+| [`docs/security.md`](docs/security.md) | Threat model, enforced security invariants, deterministic gates, and residual risks |
+| [`protocol/README.md`](protocol/README.md) | OpenAPI contract and shared golden conformance fixtures |
 
-Install the pinned dependency-policy tool and advisory database:
+## Development Checks
+
+Install Rustup (reads `rust-toolchain.toml`), Go (reads `.go-version`), and `cargo-deny`:
 
 ```sh
 cargo install cargo-deny --version 0.20.2 --locked
@@ -47,7 +89,7 @@ cargo fetch --locked
 cargo fetch --manifest-path tests/fixtures/vulnerable/Cargo.toml --locked
 ```
 
-## Development checks
+Run the workspace checks and contract gates:
 
 ```sh
 cargo fmt --all --check
@@ -83,16 +125,12 @@ TAHITI_QUOTA_DIR=<small tmpfs> ./scripts/verify-phase2-gate.sh  # Linux only
 ./scripts/test-security-gates.sh dependency
 ```
 
-## Quickstart & Deployment
+## Contributing and Security
 
-- **5-minute local dev (no cloud credentials):** `./scripts/dev-up.sh` — see [`docs/quickstart.md`](docs/quickstart.md)
-- **Preflight diagnostics:** `tahiti doctor --config <path> [--offline] [--json]`
-- **Cloud-agnostic Kubernetes deployment:** `helm upgrade --install tahiti deploy/helm/tahiti -n tahiti-system -f values.yaml` — see [`deploy/helm/tahiti/README.md`](deploy/helm/tahiti/README.md)
-- **Live policy reload (no restart):** send `SIGHUP` after updating identities, `allowed_images`, or egress rules in `config.json`
+- Read [`CONTRIBUTING.md`](CONTRIBUTING.md) before opening a pull request.
+- Follow [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) in all community spaces.
+- Report security issues privately as described in [`SECURITY.md`](SECURITY.md).
 
-## Architecture & Documentation
+## License
 
-- Protocol contract: [`protocol/README.md`](protocol/README.md), [`protocol/openapi.yaml`](protocol/openapi.yaml), [`docs/adr/009-control-protocol.md`](docs/adr/009-control-protocol.md)
-- Control-plane service: [`docs/adr/047-control-plane-service.md`](docs/adr/047-control-plane-service.md), [`docs/quickstart.md`](docs/quickstart.md), [`docs/install.md`](docs/install.md), [`docs/configuration.md`](docs/configuration.md)
-- Isolation & network security: [`docs/adr/005-runtime-selection.md`](docs/adr/005-runtime-selection.md), [`docs/kata-production-profile.md`](docs/kata-production-profile.md), [`docs/adr/018-node-network-baseline.md`](docs/adr/018-node-network-baseline.md), [`docs/adr/058-guest-helper-delivery.md`](docs/adr/058-guest-helper-delivery.md), [`docs/adr/059-guest-egress-delivery.md`](docs/adr/059-guest-egress-delivery.md), [`docs/adr/060-sandbox-namespace-admission.md`](docs/adr/060-sandbox-namespace-admission.md)
-- Operations & recovery: [`docs/operations.md`](docs/operations.md), [`docs/recovery.md`](docs/recovery.md), [`docs/security/threat-model.md`](docs/security/threat-model.md)
+Tahiti is licensed under the MIT License. See [`LICENSE`](LICENSE).

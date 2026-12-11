@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Installs the pinned cluster add-ons Tahiti requires. See docs/install.md.
+# Installs the pinned cluster add-ons Tahiti requires. See docs/deployment.md.
 # Every manifest and chart is checked against a pinned SHA-256, and every
 # image is rewritten to a pinned digest before it is applied.
 #

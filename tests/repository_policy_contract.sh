@@ -23,7 +23,8 @@ assert_contains() {
 }
 
 assert_file deny.toml
-assert_file docs/adr/010-supply-chain-policy.md
+assert_file SECURITY.md
+assert_file docs/security.md
 assert_file scripts/check-unsafe.sh
 assert_file scripts/test-security-gates.sh
 assert_file tests/fixtures/vulnerable/Cargo.toml

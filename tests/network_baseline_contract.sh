@@ -23,7 +23,7 @@ for file in \
   deploy/node/tahiti-sandbox-deny-check.service deploy/node/tahiti-sandbox-deny-check.timer \
   deploy/node/10-tahiti-sandbox-deny.conf deploy/images/egress-probe/Containerfile \
   tests/network_baseline_fixture.sh crates/tahiti-driver-k8s/tests/live_egress.rs \
-  docs/adr/018-node-network-baseline.md docs/network-baseline.md; do
+  docs/deployment.md docs/security.md; do
   assert_file "${file}"
 done
 
@@ -70,7 +70,7 @@ assert_contains deploy/node/verify-sandbox-deny.sh 'unshare --net'
 assert_contains crates/tahiti-driver-k8s/src/manifest.rs '"nodeSelector": {NETWORK_BASELINE_LABEL: NETWORK_BASELINE_VERSION}'
 assert_contains .github/workflows/ci.yml 'name: Network deny-all baseline'
 assert_contains .github/workflows/ci.yml 'sudo tests/network_baseline_fixture.sh'
-assert_contains docs/adr/018-node-network-baseline.md 'DG-04'
+assert_contains docs/deployment.md 'install-sandbox-deny.sh'
 
 if grep -Eq '@sha256:[0-9a-f]{64}' "${ROOT_DIR}/deploy/images/egress-probe/Containerfile"; then
   if grep -E '^FROM' "${ROOT_DIR}/deploy/images/egress-probe/Containerfile" | grep -vq '@sha256:'; then
