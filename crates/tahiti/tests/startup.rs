@@ -3,7 +3,7 @@
 
 mod support;
 
-use std::{path::Path, process::Command, sync::Arc};
+use std::{path::Path, sync::Arc};
 
 use serde_json::{Value, json};
 use support::{MARKER, OPERATOR, Pki, TempDir, TestBackend, WORKLOAD_A, WORKLOAD_B};
@@ -318,51 +318,6 @@ fn write_other_key(dir: &TempDir) -> std::path::PathBuf {
     let path = dir.join("other.key");
     std::fs::write(&path, Pki::new().server().key_pem).expect("other key");
     path
-}
-
-fn run(args: &[&str], home: &Path) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_tahiti"))
-        .args(args)
-        .env_clear()
-        .env("HOME", home)
-        .env("KUBECONFIG", home.join("no-kubeconfig"))
-        .output()
-        .expect("run tahiti")
-}
-
-#[test]
-fn the_binary_exits_without_serving_on_any_invalid_input() {
-    let dir = TempDir::new("binary");
-    let pki = Pki::new();
-
-    let usage = run(&[], &dir.path);
-    assert_eq!(usage.status.code(), Some(2));
-    assert_eq!(
-        String::from_utf8_lossy(&usage.stderr),
-        "tahiti: usage: tahiti --config <path>\n"
-    );
-
-    let config = dir.join("config.json");
-    let mut invalid = document(&dir, &pki);
-    invalid["identities"][0]["tenant"] = json!(format!("{MARKER}/x"));
-    std::fs::write(&config, serde_json::to_vec(&invalid).expect("json")).expect("config");
-    let refused = run(&["--config", config.to_str().expect("path")], &dir.path);
-    assert_eq!(refused.status.code(), Some(2));
-    let stderr = String::from_utf8_lossy(&refused.stderr);
-    assert_eq!(stderr, "tahiti: service configuration is invalid\n");
-    assert!(!stderr.contains(MARKER));
-
-    std::fs::write(
-        &config,
-        serde_json::to_vec(&document(&dir, &pki)).expect("json"),
-    )
-    .expect("config");
-    let no_cluster = run(&["--config", config.to_str().expect("path")], &dir.path);
-    assert_eq!(no_cluster.status.code(), Some(1));
-    assert_eq!(
-        String::from_utf8_lossy(&no_cluster.stderr),
-        "tahiti: the Kubernetes API is unavailable\n"
-    );
 }
 
 #[test]

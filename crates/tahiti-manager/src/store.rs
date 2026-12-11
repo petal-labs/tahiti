@@ -56,6 +56,14 @@ impl StateStore for MemoryStateStore {
     }
 }
 
+struct StateLock(File);
+
+impl Drop for StateLock {
+    fn drop(&mut self) {
+        let _ignored = rustix::fs::flock(&self.0, rustix::fs::FlockOperation::Unlock);
+    }
+}
+
 /// The manager's state in one file, held exclusively (#146).
 ///
 /// Opening takes an exclusive advisory lock on a sibling `.lock` file and
@@ -66,7 +74,7 @@ impl StateStore for MemoryStateStore {
 #[derive(Clone)]
 pub struct FileStateStore {
     path: PathBuf,
-    _lock: Arc<File>,
+    _lock: Arc<StateLock>,
 }
 
 impl FileStateStore {
@@ -95,7 +103,7 @@ impl FileStateStore {
         }
         Ok(Self {
             path,
-            _lock: Arc::new(lock),
+            _lock: Arc::new(StateLock(lock)),
         })
     }
 
