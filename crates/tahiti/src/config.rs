@@ -406,6 +406,12 @@ impl ServiceConfig {
         self.egress.as_ref()
     }
 
+    /// The optional digest-pinned image allowlist, if configured.
+    #[must_use]
+    pub const fn allowed_images(&self) -> Option<&HashSet<String>> {
+        self.allowed_images.as_ref()
+    }
+
     /// Moves the optional digest-pinned image allowlist out for the service.
     #[must_use]
     pub fn take_allowed_images(&mut self) -> Option<HashSet<String>> {

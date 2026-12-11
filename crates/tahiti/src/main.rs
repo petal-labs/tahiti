@@ -1,8 +1,11 @@
-//! `tahiti --config <path>`: the cloud-agnostic sandbox control-plane service.
+//! `tahiti --config <path>` and `tahiti doctor --config <path>`: the
+//! cloud-agnostic sandbox control-plane service and preflight CLI.
 
 use std::{ffi::OsString, io::Write as _, path::PathBuf, process::ExitCode, sync::Arc};
 
-use tahiti::{FileRuntimeAuditSink, ServiceConfig, StartupError, prepare};
+use tahiti::{
+    FileRuntimeAuditSink, PolicyReloader, ServiceConfig, StartupError, diagnose, prepare,
+};
 use tahiti_driver_k8s::{KubernetesDriverConfig, KubernetesSandboxDriver};
 use tokio::{net::TcpListener, sync::watch};
 use tracing_subscriber::EnvFilter;
@@ -10,8 +13,20 @@ use tracing_subscriber::EnvFilter;
 /// The service pod's own address, from the downward API.
 const POD_ADDRESS_VARIABLE: &str = "TAHITI_POD_IP";
 
+enum Command {
+    Serve {
+        config: PathBuf,
+    },
+    Doctor {
+        config: PathBuf,
+        offline: bool,
+        json: bool,
+    },
+}
+
 enum Failure {
     Usage,
+    DoctorUsage,
     Configuration,
     AsyncRuntime,
     Runtime,
@@ -23,6 +38,9 @@ impl std::fmt::Display for Failure {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Usage => formatter.write_str("usage: tahiti --config <path>"),
+            Self::DoctorUsage => {
+                formatter.write_str("usage: tahiti doctor --config <path> [--offline] [--json]")
+            }
             Self::Configuration => formatter.write_str("service configuration is invalid"),
             Self::AsyncRuntime => formatter.write_str("the async runtime is unavailable"),
             Self::Runtime => formatter.write_str("the Kubernetes API is unavailable"),
@@ -35,23 +53,58 @@ impl std::fmt::Display for Failure {
 fn main() -> ExitCode {
     init_logging();
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    let result = match config_path(&args) {
-        Some(path) => tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .map_err(|_error| Failure::AsyncRuntime)
-            .and_then(|runtime| runtime.block_on(run(path))),
-        None => Err(Failure::Usage),
-    };
+    match parse_command(&args) {
+        Ok(Command::Serve { config }) => run_serve(config),
+        Ok(Command::Doctor {
+            config,
+            offline,
+            json,
+        }) => run_doctor(&config, offline, json),
+        Err(failure) => {
+            let _ignored = writeln!(std::io::stderr(), "tahiti: {failure}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn run_serve(config: PathBuf) -> ExitCode {
+    let result = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|_error| Failure::AsyncRuntime)
+        .and_then(|runtime| runtime.block_on(serve(config)));
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(failure) => {
             let _ignored = writeln!(std::io::stderr(), "tahiti: {failure}");
             match failure {
-                Failure::Usage | Failure::Configuration => ExitCode::from(2),
+                Failure::Usage | Failure::DoctorUsage | Failure::Configuration => ExitCode::from(2),
                 _ => ExitCode::FAILURE,
             }
         }
+    }
+}
+
+fn run_doctor(config: &std::path::Path, offline: bool, json: bool) -> ExitCode {
+    let Ok(runtime) = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    else {
+        let _ignored = writeln!(std::io::stderr(), "tahiti: {}", Failure::AsyncRuntime);
+        return ExitCode::FAILURE;
+    };
+    let report = runtime.block_on(diagnose(config, offline));
+    if json {
+        if let Ok(encoded) = serde_json::to_string_pretty(&report) {
+            let _ignored = writeln!(std::io::stdout(), "{encoded}");
+        }
+    } else {
+        let _ignored = write!(std::io::stdout(), "{report}");
+    }
+    if report.passed {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
     }
 }
 
@@ -64,14 +117,49 @@ fn init_logging() {
         .try_init();
 }
 
-fn config_path(args: &[OsString]) -> Option<PathBuf> {
+fn parse_command(args: &[OsString]) -> Result<Command, Failure> {
+    if args.first().is_some_and(|arg| arg == "doctor") {
+        return parse_doctor(&args[1..]);
+    }
     match args {
-        [flag, path] if flag == "--config" => Some(PathBuf::from(path)),
-        _ => None,
+        [flag, path] if flag == "--config" => Ok(Command::Serve {
+            config: PathBuf::from(path),
+        }),
+        _ => Err(Failure::Usage),
     }
 }
 
-async fn run(path: PathBuf) -> Result<(), Failure> {
+fn parse_doctor(args: &[OsString]) -> Result<Command, Failure> {
+    let mut config = None;
+    let mut offline = false;
+    let mut json = false;
+    let mut index = 0;
+    while index < args.len() {
+        if args[index] == "--config" {
+            let path = args.get(index + 1).ok_or(Failure::DoctorUsage)?;
+            if config.replace(PathBuf::from(path)).is_some() {
+                return Err(Failure::DoctorUsage);
+            }
+            index += 2;
+        } else if args[index] == "--offline" {
+            offline = true;
+            index += 1;
+        } else if args[index] == "--json" {
+            json = true;
+            index += 1;
+        } else {
+            return Err(Failure::DoctorUsage);
+        }
+    }
+    let config = config.ok_or(Failure::DoctorUsage)?;
+    Ok(Command::Doctor {
+        config,
+        offline,
+        json,
+    })
+}
+
+async fn serve(path: PathBuf) -> Result<(), Failure> {
     let mut config = ServiceConfig::load(&path).map_err(|_error| Failure::Configuration)?;
     // Guests reach the egress proxy at the pod's own address, which the
     // downward API gives (ADR-059). Without it, the proxy does not start.
@@ -114,12 +202,51 @@ async fn run(path: PathBuf) -> Result<(), Failure> {
         "tahiti control-plane service listening"
     );
     let (stop, shutdown) = watch::channel(false);
+    let reloader = prepared.reloader();
+    let reload_task = tokio::spawn(reload_on_sighup(path, reloader, shutdown.clone()));
     tokio::spawn(async move {
         terminated().await;
         stop.send_replace(true);
     });
     prepared.run(listener, egress, shutdown).await;
+    reload_task.abort();
     Ok(())
+}
+
+/// Reloads identity bindings, `allowed_images`, and egress rules on `SIGHUP`
+/// without disrupting active leases (#204). Invalid configs are rejected and
+/// leave the previous policy intact.
+async fn reload_on_sighup(
+    path: PathBuf,
+    reloader: PolicyReloader,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let Ok(mut hangup) = signal(SignalKind::hangup()) else {
+            return;
+        };
+        loop {
+            tokio::select! {
+                Some(()) = hangup.recv() => {
+                    match reloader.reload_from_file(&path) {
+                        Ok(()) => tracing::info!("reloaded runtime policy from configuration"),
+                        Err(error) => tracing::warn!(
+                            error = %error,
+                            "rejected runtime policy reload; previous valid policy remains active"
+                        ),
+                    }
+                }
+                _stopped = shutdown.wait_for(|stopped| *stopped) => return,
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _unused = (path, reloader);
+        let _stopped = shutdown.wait_for(|stopped| *stopped).await;
+    }
 }
 
 /// Resolves on SIGTERM or SIGINT.

@@ -1,13 +1,19 @@
 //! Fail-closed startup: the service serves nothing until every security
 //! dependency is proven.
 
-use std::{fmt, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    fmt,
+    net::SocketAddr,
+    path::Path,
+    sync::{Arc, PoisonError, RwLock},
+    time::Duration,
+};
 
 use rustls::{RootCertStore, ServerConfig};
 use rustls_pki_types::{CertificateDer, pem::PemObject as _};
 use tahiti_egress::{
-    DirectConnector, EgressProxy, FileEgressAuditSink, ProxyOptions, ResolvingPolicy,
-    SystemResolver,
+    Destination, DestinationPolicy, DirectConnector, EgressProxy, EgressSubject,
+    FileEgressAuditSink, PolicyFuture, ProxyOptions, ResolvingPolicy, SystemResolver,
 };
 use tahiti_guest_channel::{FileExecAuditSink, JsonlFileAuditSink, Pseudonymizer};
 use tahiti_manager::{
@@ -80,6 +86,7 @@ pub struct Prepared {
     pub reconcile_interval: Duration,
     /// The egress proxy, attached to the service, when it is configured.
     pub egress: Option<PreparedEgress>,
+    egress_policy: Option<Arc<ReloadableDestinationPolicy>>,
 }
 
 /// The in-process egress proxy (ADR-059), ready to serve.
@@ -89,6 +96,97 @@ pub struct PreparedEgress {
     pub listen: SocketAddr,
     /// Where guests reach it: the service pod's address and the listen port.
     pub advertised: SocketAddr,
+}
+
+/// Live-reloadable handle for identity bindings, digest-pinned `allowed_images`,
+/// and per-identity egress rules (#204).
+#[derive(Clone)]
+pub struct PolicyReloader {
+    service: Arc<Service<FileStateStore, SystemClock>>,
+    egress_policy: Option<Arc<ReloadableDestinationPolicy>>,
+}
+
+impl fmt::Debug for PolicyReloader {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("PolicyReloader { redacted: true }")
+    }
+}
+
+impl PolicyReloader {
+    /// Reloads identity bindings, `allowed_images`, and egress allowlist rules
+    /// from `path`. Any read, parse, or validation error leaves the previous
+    /// valid policy intact.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StartupError::Configuration`] when the file cannot be read or
+    /// fails closed-schema validation, or [`StartupError::Internal`] when the
+    /// candidate identities violate operator/workload separation.
+    pub fn reload_from_file(&self, path: &Path) -> Result<(), StartupError> {
+        let config = ServiceConfig::load(path).map_err(|_error| StartupError::Configuration)?;
+        self.reload_from_config(config)
+    }
+
+    /// Atomically applies validated reloadable fields from `config`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StartupError::Configuration`] on invalid policy rules or
+    /// [`StartupError::Internal`] on operator/workload overlap.
+    pub fn reload_from_config(&self, mut config: ServiceConfig) -> Result<(), StartupError> {
+        let egress_principals: Vec<String> = config
+            .egress()
+            .map_or_else(Vec::new, |settings| settings.principals().to_vec());
+        let identities = IdentityPolicy::new(config.take_identities())
+            .map_err(|_error| StartupError::Configuration)?
+            .with_egress(egress_principals.iter().map(String::as_str))
+            .map_err(|_error| StartupError::Configuration)?;
+        let next_egress = match &self.egress_policy {
+            Some(_) => {
+                let rules = config
+                    .egress()
+                    .map_or_else(Vec::new, |settings| settings.rules().to_vec());
+                Some(
+                    ResolvingPolicy::new(rules, Arc::new(SystemResolver))
+                        .map_err(|_error| StartupError::Configuration)?,
+                )
+            }
+            None => None,
+        };
+        // Swap service policy first so operator/workload separation failures
+        // leave both the service and egress proxy on their prior policies.
+        self.service
+            .reload_policy(identities, config.take_allowed_images())
+            .map_err(|_error| StartupError::Internal)?;
+        if let (Some(target), Some(next)) = (&self.egress_policy, next_egress) {
+            target.replace(next);
+        }
+        Ok(())
+    }
+}
+
+struct ReloadableDestinationPolicy(RwLock<Arc<ResolvingPolicy>>);
+
+impl ReloadableDestinationPolicy {
+    fn new(policy: ResolvingPolicy) -> Self {
+        Self(RwLock::new(Arc::new(policy)))
+    }
+
+    fn replace(&self, policy: ResolvingPolicy) {
+        let mut guard = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        *guard = Arc::new(policy);
+    }
+}
+
+impl DestinationPolicy for ReloadableDestinationPolicy {
+    fn decide<'a>(
+        &'a self,
+        subject: &'a EgressSubject,
+        destination: &'a Destination,
+    ) -> PolicyFuture<'a> {
+        let current = Arc::clone(&self.0.read().unwrap_or_else(PoisonError::into_inner));
+        Box::pin(async move { current.decide(subject, destination).await })
+    }
 }
 
 impl fmt::Debug for Prepared {
@@ -164,7 +262,7 @@ pub async fn prepare(
         None => service,
     };
     let service = with_operators(service, operators)?;
-    let egress = match egress {
+    let (egress, egress_policy) = match egress {
         Some((listen, advertised, roots, policy)) => {
             let identity = service
                 .proxy_identity()
@@ -173,10 +271,11 @@ pub async fn prepare(
                 .egress()
                 .map(|settings| settings.audit().to_owned())
                 .ok_or(StartupError::Configuration)?;
+            let reloadable = Arc::new(ReloadableDestinationPolicy::new(policy));
             let proxy = EgressProxy::with_options(
                 &identity,
                 service.leases(),
-                Arc::new(policy),
+                Arc::clone(&reloadable) as Arc<dyn DestinationPolicy>,
                 Arc::new(FileEgressAuditSink::new(audit)),
                 ProxyOptions::new(Arc::new(DirectConnector), roots),
                 SystemClock,
@@ -185,13 +284,16 @@ pub async fn prepare(
             service
                 .attach_egress(Arc::new(proxy.clone()) as Arc<dyn EgressGrants>, advertised)
                 .map_err(|_error| StartupError::Internal)?;
-            Some(PreparedEgress {
-                proxy,
-                listen,
-                advertised,
-            })
+            (
+                Some(PreparedEgress {
+                    proxy,
+                    listen,
+                    advertised,
+                }),
+                Some(reloadable),
+            )
         }
-        None => None,
+        None => (None, None),
     };
     Ok(Prepared {
         service: Arc::new(service),
@@ -199,6 +301,7 @@ pub async fn prepare(
         listen: config.listen(),
         reconcile_interval: config.reconcile_interval(),
         egress,
+        egress_policy,
     })
 }
 
@@ -314,6 +417,16 @@ fn roots(path: &std::path::Path) -> Option<RootCertStore> {
 }
 
 impl Prepared {
+    /// Returns a cloneable handle that atomically reloads workload identities,
+    /// `allowed_images`, and egress rules without restarting the service.
+    #[must_use]
+    pub fn reloader(&self) -> PolicyReloader {
+        PolicyReloader {
+            service: Arc::clone(&self.service),
+            egress_policy: self.egress_policy.as_ref().map(Arc::clone),
+        }
+    }
+
     /// Serves on `listener`, the egress proxy on `egress` when it is
     /// configured, and reconciles continuously until `shutdown` turns true,
     /// then stops every running exec.

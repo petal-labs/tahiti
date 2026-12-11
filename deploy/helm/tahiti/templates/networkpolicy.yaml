@@ -1,0 +1,24 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: tahiti-ingress
+  namespace: {{ .Values.namespaces.system }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: tahiti
+  policyTypes: ["Ingress"]
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: {{ .Values.service.port }}
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.namespaces.sandboxes }}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/managed-by: tahiti
+      ports:
+        - protocol: TCP
+          port: {{ .Values.egress.port }}

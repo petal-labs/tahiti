@@ -1,0 +1,107 @@
+{{- include "tahiti.requireKata" . -}}
+{{- $image := include "tahiti.requireDigest" .Values.image.reference -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tahiti
+  namespace: {{ .Values.namespaces.system }}
+  labels:
+    {{- include "tahiti.labels" . | nindent 4 }}
+spec:
+  # One replica: lease state has one manager with no standby (ADR-062).
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: tahiti
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: tahiti
+    spec:
+      serviceAccountName: tahiti
+      automountServiceAccountToken: true
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: tahiti.dev/network-baseline
+                    operator: DoesNotExist
+                  - key: katacontainers.io/kata-runtime-host
+                    operator: DoesNotExist
+      containers:
+        - name: tahiti
+          image: {{ $image | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - "--config"
+            - "/etc/tahiti/config.json"
+          ports:
+            - name: protocol
+              containerPort: {{ .Values.service.port }}
+            - name: egress
+              containerPort: {{ .Values.egress.port }}
+          env:
+            - name: TAHITI_POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          readinessProbe:
+            tcpSocket:
+              port: protocol
+            periodSeconds: 5
+          volumeMounts:
+            - name: config
+              mountPath: /etc/tahiti
+              readOnly: true
+            - name: tls
+              mountPath: /etc/tahiti-tls
+              readOnly: true
+            - name: state
+              mountPath: /var/lib/tahiti
+            - name: reference-key
+              mountPath: /etc/tahiti-reference-key
+              readOnly: true
+            {{- if .Values.egress.enabled }}
+            - name: egress-roots
+              mountPath: /etc/tahiti-egress
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: config
+          configMap:
+            name: tahiti-config
+        - name: tls
+          secret:
+            secretName: {{ .Values.secrets.tlsSecretName }}
+            defaultMode: 0440
+        - name: state
+          persistentVolumeClaim:
+            claimName: tahiti-state
+        - name: reference-key
+          secret:
+            secretName: {{ .Values.secrets.referenceKeySecretName }}
+            defaultMode: 0440
+        {{- if .Values.egress.enabled }}
+        - name: egress-roots
+          secret:
+            secretName: {{ .Values.egress.rootsSecretName }}
+            defaultMode: 0440
+        {{- end }}

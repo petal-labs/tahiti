@@ -1,0 +1,70 @@
+# Cloud-agnostic values for deploying Tahiti on any Kubernetes cluster with Kata.
+#
+# All image references MUST be pinned by SHA-256 digest (@sha256:<64 hex>).
+# Tag references are rejected at template render time.
+
+image:
+  # Required: digest-pinned tahiti control-plane image reference.
+  # Example: ghcr.io/petal-labs/tahiti@sha256:0123...
+  reference: ""
+  pullPolicy: IfNotPresent
+
+namespaces:
+  create: true
+  system: tahiti-system
+  sandboxes: tahiti-sandboxes
+  podSecurityVersion: v1.34
+
+# Production runtime class is strictly locked to Kata (ADR-005).
+runtimeClassName: kata-qemu
+
+admission:
+  # Installs the ADR-060 ValidatingAdmissionPolicy and bindings before rollout.
+  install: true
+
+secrets:
+  # Pre-created TLS secret in namespaces.system containing:
+  #   server.crt, server.key, client-ca.crt
+  tlsSecretName: tahiti-tls
+  # Pre-created secret in namespaces.system containing:
+  #   reference.key (>= 32 random bytes for HMAC file-audit pseudonymization)
+  referenceKeySecretName: tahiti-reference-key
+
+state:
+  # "pvc" uses a dynamic StorageClass PVC (cloud-agnostic default).
+  # "local" creates a pinned local StorageClass + PV on state.localNode.
+  mode: pvc
+  size: 1Gi
+  storageClassName: ""
+  localNode: ""
+  localPath: /var/lib/tahiti
+
+service:
+  type: ClusterIP
+  port: 8443
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: "1"
+    memory: 512Mi
+
+egress:
+  enabled: false
+  port: 8444
+  # Pre-created ConfigMap or Secret in namespaces.system holding roots.pem.
+  rootsSecretName: tahiti-egress-roots
+
+config:
+  leases:
+    durationMs: 900000
+  reconcile:
+    intervalMs: 5000
+  # Every entry must be pinned by digest (@sha256:<64 lowercase hex>).
+  allowedImages: []
+  # At least one SPIFFE workload identity binding is required.
+  identities: []
+  # Optional operator bindings (must be disjoint from workload identities).
+  operators: []
