@@ -53,7 +53,8 @@ for fixture in incompatible-major-426 response-too-large response-unknown-field 
   request-tenant-field request-sandbox-tenant-field error-stale-lease error-lease-conflict \
   request-missing-lease-id request-invalid-lease-id exec-negotiated-below-lease-fencing \
   response-claim-without-lease renew-lease renew-lease-negotiated-below-renewal \
-  error-renew-stale-lease request-renew-lease-id-traversal; do
+  error-renew-stale-lease request-renew-lease-id-traversal \
+  exec-accepted exec-completed exec-nonzero-exit exec-truncated exec-timed-out exec-cancelled; do
   [[ -f "${ROOT_DIR}/protocol/fixtures/http/${fixture}.json" ]] ||
     fail "missing golden exchange ${fixture}"
 done

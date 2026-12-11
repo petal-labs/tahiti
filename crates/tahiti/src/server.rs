@@ -22,7 +22,9 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a client has to send the request head.
 pub const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long one request may take, from its head to the last response byte.
-pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+/// Exceeds the 300 s maximum `ExecRequest::timeout_ms` so synchronous 1.9
+/// `execSandbox` calls complete cleanly.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(330);
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 
 /// The TLS material could not be loaded or does not form a usable config.

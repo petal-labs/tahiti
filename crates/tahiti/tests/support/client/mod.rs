@@ -21,10 +21,10 @@ use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use tahiti_protocol::{
-    DirectoryCreateRequest, DirectoryCreateResult, ExecRequest, FileListRequest, FileListing,
-    FileReadRequest, FileReadResult, FileWriteRequest, FileWriteResult, Lease, LeaseRenewRequest,
-    PROTOCOL_MAJOR, PROTOCOL_MINOR, SandboxClaim, SandboxSpec, SandboxStatus, Validate, decode,
-    encode, validate_identifier,
+    DirectoryCreateRequest, DirectoryCreateResult, ExecRequest, ExecResult, FileListRequest,
+    FileListing, FileReadRequest, FileReadResult, FileWriteRequest, FileWriteResult, Lease,
+    LeaseRenewRequest, PROTOCOL_MAJOR, PROTOCOL_MINOR, SandboxClaim, SandboxSpec, SandboxStatus,
+    Validate, decode, encode, validate_identifier,
 };
 
 pub use error::{ClientError, ClientErrorKind};
@@ -206,15 +206,36 @@ impl Client {
         self.call(request, 0).await
     }
 
-    /// `execSandbox`: starts a command under `lease_id`. Execution is
-    /// unary: the server accepts it with no body and no output stream
-    /// (ADR-009).
+    /// `execSandbox` (protocol 1.9): executes a command under `lease_id` and
+    /// returns its bounded [`ExecResult`].
     ///
     /// # Errors
     ///
     /// Any [`ClientErrorKind`]; `InvalidRequest` means nothing was sent.
-    pub async fn exec(&self, lease_id: &str, request: &ExecRequest) -> Result<(), ClientError> {
+    pub async fn exec(
+        &self,
+        lease_id: &str,
+        request: &ExecRequest,
+    ) -> Result<ExecResult, ClientError> {
         let request = leased(lease_id, self.json_request("/v1/exec", request)?)?;
+        self.call(request, 9).await
+    }
+
+    /// `execSandbox` negotiated at protocol 1.8: expects HTTP 202 Accepted with
+    /// an empty body.
+    ///
+    /// # Errors
+    ///
+    /// Any [`ClientErrorKind`]; `InvalidRequest` means nothing was sent.
+    pub async fn exec_v1_8(
+        &self,
+        lease_id: &str,
+        request: &ExecRequest,
+    ) -> Result<(), ClientError> {
+        let mut request = leased(lease_id, self.json_request("/v1/exec", request)?)?;
+        request
+            .headers_mut()
+            .insert(VERSION_HEADER, HeaderValue::from_static("1.8"));
         self.send(
             request,
             Expect::Empty(StatusCode::ACCEPTED, LEASE_FENCED_MINOR),

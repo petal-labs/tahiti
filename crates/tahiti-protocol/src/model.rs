@@ -139,6 +139,109 @@ impl Validate for ExecRequest {
     }
 }
 
+/// Largest raw byte count returned inline per output stream (`stdout` or
+/// `stderr`) in an [`ExecResult`]. Both streams encoded in base64 stay well
+/// inside [`crate::MAX_MESSAGE_BYTES`].
+pub const MAX_EXEC_STREAM_BYTES: usize = 16_384;
+
+/// How one command execution ended (protocol 1.9).
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecTerminationKind {
+    Exited,
+    Signaled,
+    TimedOut,
+    OutputLimitExceeded,
+    Cancelled,
+}
+
+/// Bounded command execution result returned by `execSandbox` from protocol 1.9.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecResult {
+    pub version: ProtocolVersion,
+    pub termination: ExecTerminationKind,
+    /// Process exit code; present iff `termination` is `exited`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// Terminating POSIX signal; present iff `termination` is `signaled`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<i32>,
+    /// Base64-encoded stdout bytes, capped at [`MAX_EXEC_STREAM_BYTES`].
+    pub stdout: String,
+    /// Base64-encoded stderr bytes, capped at [`MAX_EXEC_STREAM_BYTES`].
+    pub stderr: String,
+    /// True when stdout exceeded [`MAX_EXEC_STREAM_BYTES`] or the guest output budget.
+    pub stdout_truncated: bool,
+    /// True when stderr exceeded [`MAX_EXEC_STREAM_BYTES`] or the guest output budget.
+    pub stderr_truncated: bool,
+    /// Observed wall-clock duration in milliseconds.
+    pub duration_ms: u64,
+}
+
+impl ExecResult {
+    /// Encodes one bounded output stream into standard base64.
+    ///
+    /// # Errors
+    ///
+    /// Returns an invalid-request error when `bytes` exceeds [`MAX_EXEC_STREAM_BYTES`].
+    pub fn encode_stream(bytes: &[u8]) -> Result<String, ProtocolError> {
+        if bytes.len() > MAX_EXEC_STREAM_BYTES {
+            return Err(ProtocolError::invalid_request());
+        }
+        Ok(STANDARD.encode(bytes))
+    }
+
+    /// Decodes the returned stdout bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an invalid-request error for malformed or oversized data.
+    pub fn decoded_stdout(&self) -> Result<Vec<u8>, ProtocolError> {
+        decode_exec_stream(&self.stdout)
+    }
+
+    /// Decodes the returned stderr bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an invalid-request error for malformed or oversized data.
+    pub fn decoded_stderr(&self) -> Result<Vec<u8>, ProtocolError> {
+        decode_exec_stream(&self.stderr)
+    }
+}
+
+fn decode_exec_stream(encoded: &str) -> Result<Vec<u8>, ProtocolError> {
+    let data = STANDARD
+        .decode(encoded)
+        .map_err(|_error| ProtocolError::invalid_request())?;
+    if data.len() > MAX_EXEC_STREAM_BYTES {
+        return Err(ProtocolError::invalid_request());
+    }
+    Ok(data)
+}
+
+impl Validate for ExecResult {
+    fn validate(&self) -> Result<(), ProtocolError> {
+        self.version.validate()?;
+        let _stdout = self.decoded_stdout()?;
+        let _stderr = self.decoded_stderr()?;
+        let consistent = match self.termination {
+            ExecTerminationKind::Exited => self.exit_code.is_some() && self.signal.is_none(),
+            ExecTerminationKind::Signaled => {
+                self.exit_code.is_none() && self.signal.is_some_and(|signal| signal > 0)
+            }
+            ExecTerminationKind::TimedOut
+            | ExecTerminationKind::OutputLimitExceeded
+            | ExecTerminationKind::Cancelled => self.exit_code.is_none() && self.signal.is_none(),
+        };
+        if !consistent {
+            return Err(ProtocolError::invalid_request());
+        }
+        Ok(())
+    }
+}
+
 /// Largest byte range one read returns; larger files are paged with `offset`.
 pub const MAX_READ_BYTES: u32 = 32_768;
 /// Most entries one listing returns; the rest are counted in `omitted`.

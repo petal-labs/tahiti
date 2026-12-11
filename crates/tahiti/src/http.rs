@@ -1,4 +1,4 @@
-//! Protocol 1.8 over HTTP/1.1: routing, bounded input, version negotiation,
+//! Protocol 1.9 over HTTP/1.1: routing, bounded input, version negotiation,
 //! and redacted error envelopes.
 //!
 //! Checks run in a fixed order, and each refuses before anything later runs:
@@ -35,6 +35,8 @@ const FILE_WRITE_HEADER: &str = "tahiti-file-write";
 const LEASE_FENCED_MINOR: u16 = 6;
 /// The first minor that serves `renewLease`.
 const RENEWAL_MINOR: u16 = 7;
+/// The first minor that returns a bounded `ExecResult` from `execSandbox`.
+const EXEC_RESULT_MINOR: u16 = 9;
 
 /// The verified client certificate chain of one connection.
 pub(crate) type PeerChain = Option<Arc<Vec<CertificateDer<'static>>>>;
@@ -179,8 +181,15 @@ where
         Operation::Exec => {
             let lease_id = lease(headers)?;
             let request: ExecRequest = json_body(headers, body).await?;
-            service.exec(&authorization, lease_id, request)?;
-            Ok(Reply::Accepted)
+            if *negotiated >= EXEC_RESULT_MINOR {
+                let result = service
+                    .exec_and_wait(&authorization, lease_id, &request)
+                    .await?;
+                reply(&result)
+            } else {
+                service.exec(&authorization, lease_id, request)?;
+                Ok(Reply::Accepted)
+            }
         }
         Operation::ReadFile => {
             let lease_id = lease(headers)?;
