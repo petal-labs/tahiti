@@ -22,7 +22,7 @@ fi
 
 # The guest-channel unit tests start the tahiti-guest binary as their shim.
 cargo build --quiet -p tahiti-guest-channel --bins
-cargo build --quiet -p tahiti-egress-probe
+cargo build --quiet -p tahiti-egress --bin tahiti-egress-probe
 cargo build --quiet -p tahiti-egress --example phase3_gate
 target_dir="$(cargo metadata --format-version 1 --no-deps |
   python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"

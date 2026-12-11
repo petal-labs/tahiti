@@ -181,8 +181,8 @@ fn guest_binary_refuses_ambient_credentials_and_bad_arguments() {
 async fn killing_the_helper_mid_write_leaves_no_entry() {
     use std::os::unix::fs::PermissionsExt;
 
+    use tahiti_guest_channel::Pseudonymizer;
     use tahiti_guest_channel::{FileAudit, FileSession, MemoryFileAuditSink};
-    use tahiti_telemetry::Pseudonymizer;
 
     let manager = LeaseManager::open(MemoryStateStore::new(), SystemClock).expect("manager");
     let issuer = GuestCredentialIssuer::new(SystemClock).expect("issuer");

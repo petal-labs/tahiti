@@ -162,12 +162,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
-name = "cfg_aliases"
-version = "0.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
-
-[[package]]
 name = "combine"
 version = "4.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -175,16 +169,6 @@ checksum = "4356eba6976435498d05a311ee9fc486da3bc81c200d3f0d7dd9703b41913f92"
 dependencies = [
  "bytes",
  "memchr",
-]
-
-[[package]]
-name = "command-fds"
-version = "0.3.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1b60b5124979fccd9addd89d8b97a1d6eebb4950694520c75ddd722535ea443f"
-dependencies = [
- "nix",
- "thiserror",
 ]
 
 [[package]]
@@ -868,6 +852,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
+name = "matchers"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d1525a2a28c7f4fa0fc98bb91ae755d1e2d1505079e05539e35bc876b5d65ae9"
+dependencies = [
+ "regex-automata",
+]
+
+[[package]]
 name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -901,18 +894,6 @@ name = "multiversion_no_op"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
-
-[[package]]
-name = "nix"
-version = "0.31.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2bc81ce8148d3b4f3274da811f11cdd824ae661ee4ef732cdb229825cf5be7f7"
-dependencies = [
- "bitflags",
- "cfg-if",
- "cfg_aliases",
- "libc",
-]
 
 [[package]]
 name = "nohash-hasher"
@@ -1450,6 +1431,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "sharded-slab"
+version = "0.1.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f40ca3c46823713e0d4209592e8d6e826aa57e928f09752619fc696c499637f6"
+dependencies = [
+ "lazy_static",
+]
+
+[[package]]
 name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1584,38 +1574,21 @@ dependencies = [
  "rustls-pki-types",
  "serde",
  "serde_json",
- "tahiti-artifacts",
+ "sha2 0.10.9",
  "tahiti-auth",
- "tahiti-azure",
- "tahiti-azure-disk",
- "tahiti-browser",
- "tahiti-client",
  "tahiti-driver",
  "tahiti-driver-k8s",
  "tahiti-egress",
  "tahiti-guest-channel",
  "tahiti-manager",
  "tahiti-protocol",
- "tahiti-telemetry",
  "tahiti-workspace",
  "tokio",
  "tokio-rustls",
+ "tracing",
+ "tracing-subscriber",
  "x509-parser",
  "zeroize",
-]
-
-[[package]]
-name = "tahiti-artifacts"
-version = "0.1.0"
-dependencies = [
- "rustix",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tahiti-auth",
- "tahiti-driver",
- "tahiti-manager",
- "tahiti-telemetry",
 ]
 
 [[package]]
@@ -1627,174 +1600,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tahiti-protocol",
-]
-
-[[package]]
-name = "tahiti-azure"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "bytes",
- "http",
- "http-body-util",
- "httpdate",
- "hyper",
- "hyper-util",
- "k8s-openapi",
- "rcgen",
- "rustls",
- "rustls-pki-types",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tahiti-artifacts",
- "tahiti-auth",
- "tahiti-broker",
- "tahiti-browser",
- "tahiti-credentials",
- "tahiti-driver",
- "tahiti-driver-k8s",
- "tahiti-egress",
- "tahiti-manager",
- "tahiti-memory",
- "tahiti-workspace",
- "tokio",
- "tokio-rustls",
- "zeroize",
-]
-
-[[package]]
-name = "tahiti-azure-disk"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "hmac",
- "http",
- "http-body-util",
- "k8s-openapi",
- "kube",
- "rustls-pki-types",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tahiti-auth",
- "tahiti-azure",
- "tahiti-driver",
- "tahiti-manager",
- "tahiti-workspace",
- "tokio",
- "tower",
- "zeroize",
-]
-
-[[package]]
-name = "tahiti-bench"
-version = "0.1.0"
-dependencies = [
- "k8s-openapi",
- "serde",
- "serde_json",
- "tahiti-auth",
- "tahiti-driver",
- "tahiti-driver-k8s",
- "tahiti-protocol",
- "tahiti-red-team",
- "tokio",
-]
-
-[[package]]
-name = "tahiti-broker"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tahiti-auth",
- "tahiti-credentials",
- "tahiti-manager",
- "tahiti-telemetry",
- "zeroize",
-]
-
-[[package]]
-name = "tahiti-browser"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "bytes",
- "command-fds",
- "getrandom",
- "http-body-util",
- "hyper",
- "hyper-util",
- "rcgen",
- "rustix",
- "rustls",
- "rustls-pki-types",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tahiti-artifacts",
- "tahiti-auth",
- "tahiti-broker",
- "tahiti-credentials",
- "tahiti-driver",
- "tahiti-egress",
- "tahiti-guest-channel",
- "tahiti-manager",
- "tahiti-protocol",
- "tahiti-telemetry",
- "tokio",
- "tokio-rustls",
- "zeroize",
-]
-
-[[package]]
-name = "tahiti-client"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "http",
- "http-body-util",
- "hyper",
- "hyper-util",
- "rcgen",
- "rustls",
- "rustls-pki-types",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tahiti-protocol",
- "tokio",
- "tokio-rustls",
-]
-
-[[package]]
-name = "tahiti-cortex"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "http",
- "http-body-util",
- "hyper",
- "rustls-pki-types",
- "serde_json",
- "tahiti-auth",
- "tahiti-azure",
- "tahiti-broker",
- "tahiti-manager",
- "tahiti-memory",
- "tokio",
- "zeroize",
-]
-
-[[package]]
-name = "tahiti-credentials"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "tahiti-auth",
 ]
 
 [[package]]
@@ -1823,14 +1628,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tahiti-driver-k8s-spike"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "tahiti-egress"
 version = "0.1.0"
 dependencies = [
@@ -1846,6 +1643,7 @@ dependencies = [
  "rustls-webpki",
  "serde",
  "serde_json",
+ "socket2",
  "tahiti-auth",
  "tahiti-guest-channel",
  "tahiti-manager",
@@ -1855,40 +1653,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "tahiti-egress-probe"
-version = "0.1.0"
-dependencies = [
- "socket2",
-]
-
-[[package]]
-name = "tahiti-github"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "bytes",
- "http",
- "http-body-util",
- "hyper",
- "rustls",
- "rustls-pki-types",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tahiti-auth",
- "tahiti-azure",
- "tahiti-broker",
- "tahiti-credentials",
- "tahiti-manager",
- "tokio",
- "zeroize",
-]
-
-[[package]]
 name = "tahiti-guest-channel"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "hmac",
  "rcgen",
  "rustix",
  "rustls",
@@ -1901,10 +1670,10 @@ dependencies = [
  "tahiti-driver",
  "tahiti-manager",
  "tahiti-protocol",
- "tahiti-telemetry",
  "time",
  "tokio",
  "tokio-rustls",
+ "zeroize",
 ]
 
 [[package]]
@@ -1921,156 +1690,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "tahiti-memory"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "tahiti-auth",
- "tahiti-broker",
- "tahiti-manager",
- "tahiti-telemetry",
-]
-
-[[package]]
-name = "tahiti-oci"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "bytes",
- "ed25519-dalek",
- "http",
- "http-body-util",
- "hyper",
- "rustls-pki-types",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tahiti-auth",
- "tahiti-azure",
- "tahiti-driver",
- "tahiti-manager",
- "tahiti-protocol",
- "tahiti-supply-chain",
- "tokio",
- "zeroize",
-]
-
-[[package]]
-name = "tahiti-otlp"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "http",
- "http-body-util",
- "hyper",
- "rustls-pki-types",
- "serde_json",
- "tahiti-azure",
- "tahiti-telemetry",
- "tokio",
-]
-
-[[package]]
 name = "tahiti-protocol"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "tahiti-recovery"
-version = "0.1.0"
-dependencies = [
- "k8s-openapi",
- "serde_json",
- "sha2 0.10.9",
- "tahiti",
- "tahiti-artifacts",
- "tahiti-auth",
- "tahiti-azure",
- "tahiti-azure-disk",
- "tahiti-broker",
- "tahiti-cortex",
- "tahiti-credentials",
- "tahiti-driver",
- "tahiti-driver-k8s",
- "tahiti-github",
- "tahiti-guest-channel",
- "tahiti-manager",
- "tahiti-memory",
- "tahiti-oci",
- "tahiti-otlp",
- "tahiti-protocol",
- "tahiti-red-team",
- "tahiti-supply-chain",
- "tahiti-telemetry",
- "tahiti-threat-harness",
- "tahiti-workspace",
- "tokio",
-]
-
-[[package]]
-name = "tahiti-red-team"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "http",
- "http-body-util",
- "k8s-openapi",
- "kube",
- "serde",
- "serde_json",
- "tahiti-auth",
- "tahiti-broker",
- "tahiti-browser",
- "tahiti-credentials",
- "tahiti-driver",
- "tahiti-driver-k8s",
- "tahiti-egress",
- "tahiti-manager",
- "tahiti-memory",
- "tahiti-protocol",
- "tahiti-threat-harness",
- "tahiti-workspace",
- "tokio",
- "tower",
-]
-
-[[package]]
-name = "tahiti-supply-chain"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "ed25519-dalek",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tahiti-auth",
- "tahiti-driver",
- "tahiti-manager",
- "tahiti-protocol",
- "zeroize",
-]
-
-[[package]]
-name = "tahiti-telemetry"
-version = "0.1.0"
-dependencies = [
- "getrandom",
- "hmac",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "zeroize",
-]
-
-[[package]]
-name = "tahiti-threat-harness"
-version = "0.1.0"
-dependencies = [
  "serde",
  "serde_json",
 ]
@@ -2106,6 +1729,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "thread_local"
+version = "1.1.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1ad99c4c6d32803332c548b1af0540b357b3f5fc0be8f6c6bfe8b2e6ae784070"
+dependencies = [
+ "cfg-if",
 ]
 
 [[package]]
@@ -2268,6 +1900,35 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "db97caf9d906fbde555dd62fa95ddba9eecfd14cb388e4f491a66d74cd5fb79a"
 dependencies = [
  "once_cell",
+ "valuable",
+]
+
+[[package]]
+name = "tracing-serde"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "704b1aeb7be0d0a84fc9828cae51dab5970fee5088f83d1dd7ee6f6246fc6ff1"
+dependencies = [
+ "serde",
+ "tracing-core",
+]
+
+[[package]]
+name = "tracing-subscriber"
+version = "0.3.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cb7f578e5945fb242538965c2d0b04418d38ec25c79d160cd279bf0731c8d319"
+dependencies = [
+ "matchers",
+ "once_cell",
+ "regex-automata",
+ "serde",
+ "serde_json",
+ "sharded-slab",
+ "thread_local",
+ "tracing",
+ "tracing-core",
+ "tracing-serde",
 ]
 
 [[package]]
@@ -2305,6 +1966,12 @@ name = "untrusted"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
+
+[[package]]
+name = "valuable"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
 name = "version_check"
@@ -2476,9 +2143,6 @@ name = "zeroize"
 version = "1.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e13084392c5e4bc371903e2935a5eaeed24905a7511356b883835e18a78f6879"
-dependencies = [
- "serde",
-]
 
 [[package]]
 name = "zmij"

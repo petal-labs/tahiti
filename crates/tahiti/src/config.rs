@@ -31,6 +31,9 @@ pub const MAX_RECONCILE_INTERVAL_MS: u64 = 60_000;
 const MAX_PATH_BYTES: usize = 1_024;
 /// The most egress rules one identity binding carries (ADR-059).
 pub const MAX_EGRESS_RULES_PER_IDENTITY: usize = 32;
+/// The most digest-pinned images one service allowlists (#202).
+pub const MAX_ALLOWED_IMAGES: usize = 256;
+const MAX_IMAGE_BYTES: usize = 512;
 
 /// A refused configuration. It never names the field or value that failed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -57,21 +60,13 @@ struct Document {
     audit: AuditDocument,
     kubernetes: KubernetesDocument,
     #[serde(default)]
-    workspace_volumes: Option<WorkspaceVolumesDocument>,
-    #[serde(default)]
     egress: Option<EgressDocument>,
     #[serde(default)]
     operators: Option<OperatorsDocument>,
+    /// Optional digest-pinned sandbox image allowlist (`repo@sha256:<64 hex>`).
+    /// When present, only listed digests may be launched by `createSandbox`.
     #[serde(default)]
-    browser_profiles: Option<BrowserProfilesDocument>,
-}
-
-/// The browser profile store (#190): a dedicated, broker-only, encrypted
-/// mount. Its keys come from the workspace volumes' key catalog.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct BrowserProfilesDocument {
-    root: PathBuf,
+    allowed_images: Option<Vec<String>>,
 }
 
 /// The operators (#145): their own audit stream, and each operator's
@@ -103,16 +98,6 @@ struct EgressDocument {
 struct EgressRuleDocument {
     host: String,
     ports: Vec<u16>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WorkspaceVolumesDocument {
-    disk_catalog: PathBuf,
-    key_catalog: PathBuf,
-    record_key: PathBuf,
-    roots: PathBuf,
-    audit: PathBuf,
 }
 
 #[derive(Deserialize)]
@@ -152,17 +137,6 @@ struct ReconcileDocument {
 #[serde(deny_unknown_fields)]
 struct StateDocument {
     path: PathBuf,
-    #[serde(default)]
-    anchor: Option<StateAnchorDocument>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct StateAnchorDocument {
-    account_url: String,
-    container: String,
-    blob: String,
-    roots: PathBuf,
 }
 
 #[derive(Deserialize)]
@@ -180,37 +154,6 @@ struct AuditDocument {
 #[serde(deny_unknown_fields)]
 struct KubernetesDocument {
     namespace: String,
-}
-
-/// Where the persistent workspace volumes' configuration is (ADR-057): the
-/// Azure Disk catalog, the Key Vault key catalog, the record key, the roots
-/// trusted for Key Vault and Entra, and the volume audit stream.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct WorkspaceVolumePaths {
-    pub disk_catalog: PathBuf,
-    pub key_catalog: PathBuf,
-    pub record_key: PathBuf,
-    pub roots: PathBuf,
-    pub audit: PathBuf,
-}
-
-/// Where the browser profile store is (#190).
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct BrowserProfilePaths {
-    /// The store's root: a dedicated, broker-only, encrypted mount.
-    pub root: PathBuf,
-}
-
-/// Where the lease state's rollback anchor is (#146): one blob in an Azure
-/// Storage container, outside the state's volume, and the roots trusted for
-/// Azure Storage and Entra. The service reaches it with its workload
-/// identity.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct StateAnchorSettings {
-    pub account_url: String,
-    pub container: String,
-    pub blob: String,
-    pub roots: PathBuf,
 }
 
 /// The in-process egress proxy (ADR-059): where it listens, the roots it
@@ -311,7 +254,7 @@ pub struct AuditPaths {
     pub files: PathBuf,
     pub runtime: PathBuf,
     /// The deployment reference key that keys path references in file
-    /// audit (ADR-043): a mounted secret, read once at startup.
+    /// audit: a mounted secret, read once at startup.
     pub reference_key: PathBuf,
 }
 
@@ -323,13 +266,11 @@ pub struct ServiceConfig {
     lease_duration_ms: u64,
     reconcile_interval: Duration,
     state_path: PathBuf,
-    state_anchor: Option<StateAnchorSettings>,
     audit: AuditPaths,
     namespace: String,
-    workspace_volumes: Option<WorkspaceVolumePaths>,
     egress: Option<EgressSettings>,
     operators: Option<OperatorSettings>,
-    browser_profiles: Option<BrowserProfilePaths>,
+    allowed_images: Option<HashSet<String>>,
 }
 
 impl fmt::Debug for ServiceConfig {
@@ -376,19 +317,6 @@ impl ServiceConfig {
         };
         let audit = audit_paths(document.audit)?;
         let state_path = absolute(document.state.path)?;
-        let state_anchor = document.state.anchor.map(state_anchor).transpose()?;
-        let workspace_volumes = document.workspace_volumes.map(volume_paths).transpose()?;
-        // Profiles take their keys from the volumes' key catalog, and only
-        // operators act on them.
-        let browser_profiles = match document.browser_profiles.take() {
-            Some(profiles) if workspace_volumes.is_some() && document.operators.is_some() => {
-                Some(BrowserProfilePaths {
-                    root: absolute(profiles.root)?,
-                })
-            }
-            Some(_unusable) => return Err(ConfigError),
-            None => None,
-        };
         let mut files: Vec<&PathBuf> = vec![
             &state_path,
             &audit.control,
@@ -398,9 +326,6 @@ impl ServiceConfig {
             &audit.runtime,
             &audit.reference_key,
         ];
-        if let Some(volumes) = &workspace_volumes {
-            files.push(&volumes.audit);
-        }
         let egress_paths = document
             .egress
             .as_ref()
@@ -448,6 +373,11 @@ impl ServiceConfig {
             (None, None) if rules.is_empty() => None,
             _ => return Err(ConfigError),
         };
+        let allowed_images = document
+            .allowed_images
+            .take()
+            .map(validate_allowed_images)
+            .transpose()?;
         Ok(Self {
             listen: document.listen,
             tls,
@@ -455,20 +385,12 @@ impl ServiceConfig {
             lease_duration_ms: duration,
             reconcile_interval: Duration::from_millis(interval),
             state_path,
-            state_anchor,
             audit,
             namespace: namespace(document.kubernetes.namespace)?,
-            workspace_volumes,
             egress,
             operators,
-            browser_profiles,
+            allowed_images,
         })
-    }
-
-    /// The browser profile store's configuration, when it is set (#190).
-    #[must_use]
-    pub const fn browser_profiles(&self) -> Option<&BrowserProfilePaths> {
-        self.browser_profiles.as_ref()
     }
 
     /// The operators, when they are configured, for moving their bindings
@@ -482,6 +404,12 @@ impl ServiceConfig {
     #[must_use]
     pub const fn egress(&self) -> Option<&EgressSettings> {
         self.egress.as_ref()
+    }
+
+    /// Moves the optional digest-pinned image allowlist out for the service.
+    #[must_use]
+    pub fn take_allowed_images(&mut self) -> Option<HashSet<String>> {
+        self.allowed_images.take()
     }
 
     /// Sets the address guests reach the egress proxy at: the service pod's
@@ -529,12 +457,6 @@ impl ServiceConfig {
         &self.state_path
     }
 
-    /// The lease state's rollback anchor, when one is configured (#146).
-    #[must_use]
-    pub const fn state_anchor(&self) -> Option<&StateAnchorSettings> {
-        self.state_anchor.as_ref()
-    }
-
     #[must_use]
     pub const fn audit(&self) -> &AuditPaths {
         &self.audit
@@ -545,12 +467,44 @@ impl ServiceConfig {
     pub fn namespace(&self) -> &str {
         &self.namespace
     }
+}
 
-    /// The persistent workspace volumes' configuration, when it is set.
-    #[must_use]
-    pub const fn workspace_volumes(&self) -> Option<&WorkspaceVolumePaths> {
-        self.workspace_volumes.as_ref()
+/// Validates a bounded set of digest-pinned image references
+/// (`<repository>@sha256:<64 lowercase hex>`). Tag-only references,
+/// duplicates, malformed digests, and oversized entries are rejected.
+fn validate_allowed_images(images: Vec<String>) -> Result<HashSet<String>, ConfigError> {
+    if images.len() > MAX_ALLOWED_IMAGES {
+        return Err(ConfigError);
     }
+    let mut set = HashSet::with_capacity(images.len());
+    for image in images {
+        if !is_digest_pinned_image(&image) || !set.insert(image) {
+            return Err(ConfigError);
+        }
+    }
+    Ok(set)
+}
+
+fn is_digest_pinned_image(image: &str) -> bool {
+    if image.is_empty() || image.len() > MAX_IMAGE_BYTES {
+        return false;
+    }
+    let Some((repo, digest)) = image.split_once("@sha256:") else {
+        return false;
+    };
+    if repo.is_empty() || repo.contains('@') || repo.bytes().any(|b| b.is_ascii_whitespace()) {
+        return false;
+    }
+    // Reject mutable tags even when combined with a digest; require
+    // repository@sha256:<hex> (port colons in the registry host are allowed).
+    let last_segment = repo.rsplit('/').next().unwrap_or("");
+    if last_segment.is_empty() || last_segment.contains(':') {
+        return false;
+    }
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 /// Refuses two streams sharing one file, which would interleave or
@@ -564,40 +518,6 @@ fn distinct(mut files: Vec<&PathBuf>) -> Result<(), ConfigError> {
     } else {
         Err(ConfigError)
     }
-}
-
-fn volume_paths(volumes: WorkspaceVolumesDocument) -> Result<WorkspaceVolumePaths, ConfigError> {
-    Ok(WorkspaceVolumePaths {
-        disk_catalog: absolute(volumes.disk_catalog)?,
-        key_catalog: absolute(volumes.key_catalog)?,
-        record_key: absolute(volumes.record_key)?,
-        roots: absolute(volumes.roots)?,
-        audit: absolute(volumes.audit)?,
-    })
-}
-
-/// An anchor names an HTTPS account, a container, and a blob name the
-/// Azure client accepts. The client checks the origin and container again.
-fn state_anchor(document: StateAnchorDocument) -> Result<StateAnchorSettings, ConfigError> {
-    let account = document
-        .account_url
-        .strip_prefix("https://")
-        .is_some_and(|host| !host.is_empty() && !host.contains(['/', '?', '#', '@']));
-    let container = !document.container.is_empty()
-        && document.container.len() <= 63
-        && document
-            .container
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-');
-    if !account || !container || tahiti_azure::BlobName::new(&document.blob).is_err() {
-        return Err(ConfigError);
-    }
-    Ok(StateAnchorSettings {
-        account_url: document.account_url,
-        container: document.container,
-        blob: document.blob,
-        roots: absolute(document.roots)?,
-    })
 }
 
 fn audit_paths(audit: AuditDocument) -> Result<AuditPaths, ConfigError> {

@@ -4,8 +4,8 @@
 
 mod support;
 
+use support::client::{ClientError, ClientErrorKind};
 use support::{Options, TestService, TestVolumes, WORKLOAD_A, WORKLOAD_B, key, spec, test_claim};
-use tahiti_client::{ClientError, ClientErrorKind};
 use tahiti_protocol::{ErrorCode, SandboxState};
 use tahiti_workspace::VolumeAuditDecision;
 

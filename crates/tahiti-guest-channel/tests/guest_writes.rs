@@ -11,6 +11,7 @@ use std::{
 
 use sha2::{Digest, Sha256};
 use support::{Fixture, SANDBOX, WORKSPACE_BINDING, Workspace};
+use tahiti_guest_channel::ReferenceKind;
 use tahiti_guest_channel::{
     FS_READ_SCOPE, FS_WRITE_SCOPE, FileAuditError, FileAuditEvent, FileAuditOperation,
     FileAuditOutcome, FileAuditSink, FileSession, GuestChannelError, GuestChannelErrorCode,
@@ -21,7 +22,6 @@ use tahiti_protocol::{
     DirectoryCreateRequest, DirectoryCreateResult, FileReadRequest, FileWriteRequest,
     FileWriteResult, MAX_READ_BYTES, MAX_WRITE_BYTES, ProtocolVersion,
 };
-use tahiti_telemetry::ReferenceKind;
 
 const OUTSIDE_SECRET: &[u8] = b"OUTSIDE-SECRET";
 /// The fewest write attempts that race the symlink swapper.

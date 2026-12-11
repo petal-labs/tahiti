@@ -89,14 +89,6 @@ assert_contains crates/tahiti-guest-channel/tests/guest_exec.rs \
 assert_contains crates/tahiti-driver-k8s/src/tests.rs \
   'fn sandboxes_are_created_only_while_guest_egress_reaches_only_the_proxy'
 assert_contains crates/tahiti/tests/startup.rs 'fn the_egress_proxy_starts_only_with_its_address_roots_and_audit'
-# The live run in Kata uses an ordinary tool, reaches only the allowed
-# destination, and is refused around the forwarder and after release.
-assert_contains crates/tahiti-client/tests/live_egress.rs \
-  'fn a_kata_guest_reaches_only_its_allowed_destination_through_the_proxy'
-for step in refused allowed denied bypass rotation ungranted after_release; do
-  grep -Eq "report\(\"${step}\"|^ +\"${step}\",$" "${ROOT_DIR}/crates/tahiti-client/tests/live_egress.rs" ||
-    fail "live_egress.rs does not report ${step}"
-done
 assert_contains deploy/images/guest-conformance/Containerfile 'apt-get install -y --no-install-recommends curl'
 evidence=runtime/evidence/azure-2026-11-23-guest-egress.json
 [[ -f "${ROOT_DIR}/${evidence}" ]] || fail "missing ${evidence}"

@@ -37,12 +37,6 @@ pub enum ServiceErrorKind {
     VolumeUnrecoverable,
     /// The volume's record does not verify.
     VolumeUnverifiable,
-    /// The profile ID is not the workspace's (#190).
-    ProfileUnconfirmed,
-    /// A browser session holds the profile.
-    ProfileHeld,
-    /// The browser profile is not deleted.
-    ProfileNotDeleted,
     UnknownOperation,
     MethodNotAllowed,
     GuestUnavailable,
@@ -99,10 +93,7 @@ impl ServiceError {
             | ServiceErrorKind::VolumeAttached
             | ServiceErrorKind::VolumeNotRetired
             | ServiceErrorKind::VolumeUnrecoverable
-            | ServiceErrorKind::VolumeUnverifiable
-            | ServiceErrorKind::ProfileUnconfirmed
-            | ServiceErrorKind::ProfileHeld
-            | ServiceErrorKind::ProfileNotDeleted => StatusCode::CONFLICT,
+            | ServiceErrorKind::VolumeUnverifiable => StatusCode::CONFLICT,
             ServiceErrorKind::UnknownOperation => StatusCode::NOT_FOUND,
             ServiceErrorKind::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
             ServiceErrorKind::GuestUnavailable
@@ -132,10 +123,7 @@ impl ServiceError {
             | ServiceErrorKind::VolumeAttached
             | ServiceErrorKind::VolumeNotRetired
             | ServiceErrorKind::VolumeUnrecoverable
-            | ServiceErrorKind::VolumeUnverifiable
-            | ServiceErrorKind::ProfileUnconfirmed
-            | ServiceErrorKind::ProfileHeld
-            | ServiceErrorKind::ProfileNotDeleted => ErrorCode::LeaseConflict,
+            | ServiceErrorKind::VolumeUnverifiable => ErrorCode::LeaseConflict,
             ServiceErrorKind::Unconfirmed => ErrorCode::Unconfirmed,
             ServiceErrorKind::GuestUnavailable | ServiceErrorKind::Internal => ErrorCode::Internal,
         }
@@ -167,11 +155,6 @@ impl ServiceError {
             ServiceErrorKind::VolumeNotRetired => "workspace volume is not retired",
             ServiceErrorKind::VolumeUnrecoverable => "workspace volume cannot be recovered",
             ServiceErrorKind::VolumeUnverifiable => "workspace volume record cannot be verified",
-            ServiceErrorKind::ProfileUnconfirmed => {
-                "browser profile does not match the confirmed ID"
-            }
-            ServiceErrorKind::ProfileHeld => "browser profile is in use",
-            ServiceErrorKind::ProfileNotDeleted => "browser profile is not deleted",
             ServiceErrorKind::UnknownOperation => "operation is not published",
             ServiceErrorKind::MethodNotAllowed => "method is not allowed for this operation",
             ServiceErrorKind::GuestUnavailable => "sandbox guest is unavailable",

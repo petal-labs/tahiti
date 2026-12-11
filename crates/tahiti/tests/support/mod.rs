@@ -2,6 +2,8 @@
 //! in-memory audit, and in-process guest helpers.
 #![allow(dead_code)]
 
+pub mod client;
+
 use std::{
     collections::HashMap,
     net::SocketAddr,
@@ -14,6 +16,7 @@ use std::{
 };
 
 use bytes::Bytes;
+use client::{Client, ClientIdentity};
 use http_body_util::{BodyExt as _, Full};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tahiti::{
@@ -23,7 +26,6 @@ use tahiti::{
     TlsPaths, WorkspaceVolumes,
 };
 use tahiti_auth::{AuthorizationContext, IdentityBinding};
-use tahiti_client::{Client, ClientIdentity};
 use tahiti_driver::{
     CancellationToken, DriverError, DriverFuture, DriverResult, LeasedSandboxDriver,
     ReconcileDriver, ReconcileFuture, ReconcileObservation, ReconcileTarget, WorkspaceMount,
@@ -31,11 +33,11 @@ use tahiti_driver::{
 use tahiti_guest_channel::{
     EgressGrant, ExecConfig, GuestBundle, GuestServer, MemoryExecAuditSink, MemoryFileAuditSink,
 };
+use tahiti_guest_channel::{Pseudonymizer, ReferenceKind};
 use tahiti_manager::{
     LeaseManager, LeaseTarget, MemoryLifecycleAuditSink, MemoryStateStore, SystemClock,
 };
 use tahiti_protocol::{ProtocolVersion, SandboxSpec, SandboxState, SandboxStatus};
-use tahiti_telemetry::{Pseudonymizer, ReferenceKind};
 use tahiti_workspace::{
     KeyReference, MemoryVolumeAuditSink, MemoryWorkspaceKeyProvider, MemoryWorkspaceVolumeBackend,
     VolumeAuditSink, WorkspaceVolumeBackend as _, WorkspaceVolumeManager,
@@ -48,9 +50,26 @@ pub const REFERENCE_KEY: [u8; 32] = [9; 32];
 /// The path reference the service records for `path` in a workspace, as an
 /// investigator holding the key would recompute it.
 pub fn path_ref(tenant: &str, workspace: &str, path: &str) -> String {
-    let binding = tahiti_artifacts::ArtifactScope::new(tenant, workspace)
-        .expect("scope")
-        .workspace_binding();
+    let binding = {
+        use sha2::{Digest as _, Sha256};
+        const DIGITS: &[u8; 16] = b"0123456789abcdef";
+        let mut hasher = Sha256::new();
+        for part in ["tahiti-artifact-workspace-v1", tenant, workspace] {
+            hasher.update((part.len() as u64).to_be_bytes());
+            hasher.update(part.as_bytes());
+        }
+        let digest = hasher.finalize();
+        digest
+            .iter()
+            .flat_map(|byte| {
+                [
+                    DIGITS[usize::from(byte >> 4)],
+                    DIGITS[usize::from(byte & 0x0f)],
+                ]
+            })
+            .map(char::from)
+            .collect::<String>()
+    };
     Pseudonymizer::new(&REFERENCE_KEY)
         .expect("reference key")
         .reference(ReferenceKind::Path, &binding, path)
@@ -865,8 +884,8 @@ pub fn spec(sandbox_id: &str, scopes: &[&str]) -> SandboxSpec {
     }
 }
 
-pub fn key(value: &str) -> tahiti_client::IdempotencyKey {
-    tahiti_client::IdempotencyKey::new(value).expect("key")
+pub fn key(value: &str) -> client::IdempotencyKey {
+    client::IdempotencyKey::new(value).expect("key")
 }
 
 /// Polls `condition` every 20 ms for up to `limit`.

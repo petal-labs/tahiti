@@ -52,20 +52,12 @@ if grep -Eq 'paramKind|auditAnnotations|messageExpression' "${ROOT_DIR}/${POLICY
   fail 'the policies take no parameters and need nothing tests/admission does not compile'
 fi
 
-# The policy and the templates agree: the reader's image, capability, and
-# script, and the fixtures the Rust tests render and the Go tests evaluate.
-image="$(sed -n 's/^pub const DEFAULT_READER_IMAGE: &str = "\(.*\)";$/\1/p' \
-  "${ROOT_DIR}/crates/tahiti-azure-disk/src/config.rs")"
-[[ -n "${image}" ]] || fail 'DEFAULT_READER_IMAGE not found'
-assert_contains "${POLICY}" "variables.container.?image.orValue('') == '${image}'"
-assert_contains crates/tahiti-azure-disk/src/reader.rs '"capabilities": {"drop": ["ALL"], "add": ["DAC_OVERRIDE"]},'
 assert_contains "${POLICY}" "'add': ['DAC_OVERRIDE']"
 if grep -rFq 'DAC_READ_SEARCH' "${ROOT_DIR}/crates" "${ROOT_DIR}/deploy"; then
   fail 'DAC_READ_SEARCH remains in a template or policy'
 fi
 assert_contains "${POLICY}" "variables.container.?command.orValue([]) == ['/bin/sh', '-c', r\"\"\"set -euo pipefail"
 assert_contains crates/tahiti-driver-k8s/src/tests.rs 'fn the_admission_fixtures_are_the_drivers_own_manifests'
-assert_contains crates/tahiti-azure-disk/src/reader.rs 'fn the_admission_fixture_is_the_backends_own_checksum_job'
 for test in TestTheServicesOwnManifestsAreAdmitted TestDefaultsTheAPIServerAddsAreAdmitted \
   TestTheCallersImageIsTheOnlyFreeSandboxField TestOtherIdentitiesAreNotMatched \
   TestEveryHardenedSandboxFieldIsEnforced TestEveryChecksumJobFieldIsEnforced \
@@ -75,9 +67,6 @@ done
 # The test compiles each policy as the API server's plugin does.
 assert_contains tests/admission/policy.go 'environment.MustBaseEnvSet(environment.DefaultCompatibilityVersion())'
 assert_contains tests/admission/policy.go 'celconfig.RuntimeCELCostBudget'
-for test in without_a_dac_capability_the_reader_fails the_reader_can_change_nothing_on_its_volume; do
-  assert_contains crates/tahiti-azure-disk/tests/reader_script.rs "fn ${test}()"
-done
 
 # The namespace enforces baseline; the installer requires it and applies the
 # policies before the service; the verifier requires both, and no longer

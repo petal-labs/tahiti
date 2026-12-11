@@ -7,13 +7,114 @@ use std::{
     sync::Mutex,
 };
 
+use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
-
-use tahiti_telemetry::{Pseudonymizer, ReferenceKind};
+use sha2::Sha256;
+use zeroize::Zeroizing;
 
 use crate::{ExecTermination, GuestChannelErrorCode};
 
 const MAX_EVENT_BYTES: usize = 4_096;
+/// Shortest accepted deployment reference key for keyed path references.
+pub const MIN_REFERENCE_KEY_BYTES: usize = 32;
+const REFERENCE_DOMAIN: &[u8] = b"tahiti.telemetry.v1";
+const REFERENCE_BYTES: usize = 16;
+
+/// What a keyed audit reference stands for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReferenceKind {
+    Run,
+    Sandbox,
+    Request,
+    Approval,
+    Artifact,
+    /// A workspace path, for file operation audit (#77).
+    Path,
+}
+
+impl ReferenceKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Run => "run",
+            Self::Sandbox => "sandbox",
+            Self::Request => "request",
+            Self::Approval => "approval",
+            Self::Artifact => "artifact",
+            Self::Path => "path",
+        }
+    }
+}
+
+/// Invalid reference key (shorter than [`MIN_REFERENCE_KEY_BYTES`]).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReferenceKeyError;
+
+impl fmt::Display for ReferenceKeyError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("reference key is invalid")
+    }
+}
+
+impl Error for ReferenceKeyError {}
+
+/// Turns sensitive identifiers (such as workspace file paths) into keyed,
+/// scoped references `ref:<kind>:<32 hex>` for redacted file audit records.
+pub struct Pseudonymizer {
+    key: Zeroizing<Vec<u8>>,
+}
+
+impl Pseudonymizer {
+    /// Creates a pseudonymizer from a deployment key.
+    ///
+    /// # Errors
+    ///
+    /// Rejects keys shorter than [`MIN_REFERENCE_KEY_BYTES`].
+    pub fn new(key: &[u8]) -> Result<Self, ReferenceKeyError> {
+        if key.len() < MIN_REFERENCE_KEY_BYTES {
+            return Err(ReferenceKeyError);
+        }
+        Ok(Self {
+            key: Zeroizing::new(key.to_vec()),
+        })
+    }
+
+    /// Returns the keyed reference for one value within one scope.
+    #[must_use]
+    pub fn reference(&self, kind: ReferenceKind, scope: &str, value: &str) -> String {
+        const DIGITS: &[u8; 16] = b"0123456789abcdef";
+        let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(&self.key) else {
+            unreachable!("HMAC accepts keys of any length");
+        };
+        for field in [
+            REFERENCE_DOMAIN,
+            kind.as_str().as_bytes(),
+            scope.as_bytes(),
+            value.as_bytes(),
+        ] {
+            mac.update(&(field.len() as u64).to_be_bytes());
+            mac.update(field);
+        }
+        let digest = mac.finalize().into_bytes();
+        let hex: String = digest[..REFERENCE_BYTES]
+            .iter()
+            .flat_map(|byte| {
+                [
+                    DIGITS[usize::from(byte >> 4)],
+                    DIGITS[usize::from(byte & 0x0f)],
+                ]
+            })
+            .map(char::from)
+            .collect();
+        format!("ref:{}:{hex}", kind.as_str())
+    }
+}
+
+impl fmt::Debug for Pseudonymizer {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("Pseudonymizer { redacted: true }")
+    }
+}
 
 /// Why the manager asked the guest to stop a command.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

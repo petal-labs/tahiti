@@ -9,12 +9,11 @@ use tahiti_egress::{
     DirectConnector, EgressProxy, FileEgressAuditSink, ProxyOptions, ResolvingPolicy,
     SystemResolver,
 };
-use tahiti_guest_channel::{FileExecAuditSink, JsonlFileAuditSink};
+use tahiti_guest_channel::{FileExecAuditSink, JsonlFileAuditSink, Pseudonymizer};
 use tahiti_manager::{
     FileLifecycleAuditSink, FileStateStore, LeaseManager, ManagerError, ManagerErrorCode,
     StateAnchor, SystemClock,
 };
-use tahiti_telemetry::Pseudonymizer;
 use tokio::{net::TcpListener, sync::watch};
 
 use crate::{
@@ -102,10 +101,8 @@ impl fmt::Debug for Prepared {
 /// TLS material, identity policy, every audit stream, the runtime and its
 /// isolation, then lease state.
 ///
-/// `volumes` are the workspace volumes the configuration's
-/// `workspace_volumes` section describes, and must be given exactly when
-/// that section is. Likewise `anchor` is the rollback anchor that
-/// `state.anchor` describes (#146).
+/// Optional `volumes` and `anchor` plug in persistent workspace volume and
+/// rollback-anchor adapters when provided by the host deployment.
 ///
 /// # Errors
 ///
@@ -117,12 +114,6 @@ pub async fn prepare(
     volumes: Option<Arc<dyn WorkspaceVolumes>>,
     anchor: Option<Arc<dyn StateAnchor>>,
 ) -> Result<Prepared, StartupError> {
-    if config.workspace_volumes().is_some() != volumes.is_some() {
-        return Err(StartupError::Configuration);
-    }
-    if config.state_anchor().is_some() != anchor.is_some() {
-        return Err(StartupError::Configuration);
-    }
     let tls = server::tls_config(config.tls()).map_err(|_error| StartupError::Tls)?;
     let identities = IdentityPolicy::new(config.take_identities())
         .map_err(|_error| StartupError::Configuration)?;
@@ -168,6 +159,10 @@ pub async fn prepare(
         volumes,
     })
     .map_err(|_error| StartupError::Internal)?;
+    let service = match config.take_allowed_images() {
+        Some(allowed) => service.with_allowed_images(allowed),
+        None => service,
+    };
     let service = with_operators(service, operators)?;
     let egress = match egress {
         Some((listen, advertised, roots, policy)) => {
@@ -213,7 +208,6 @@ fn probe_audit(
     operator_audit: Option<&std::path::PathBuf>,
 ) -> Result<(), StartupError> {
     let audit = config.audit();
-    let volume_audit = config.workspace_volumes().map(|volumes| &volumes.audit);
     let egress_audit = config.egress().map(|egress| egress.audit().to_owned());
     for path in [
         &audit.control,
@@ -223,7 +217,6 @@ fn probe_audit(
         &audit.runtime,
     ]
     .into_iter()
-    .chain(volume_audit)
     .chain(egress_audit.as_ref())
     .chain(operator_audit)
     {

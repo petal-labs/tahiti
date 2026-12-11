@@ -1,18 +1,14 @@
 #!/usr/bin/env bash
 # Installs the tahiti control-plane service. See docs/install.md.
 #
-#   install-service.sh <exact-kube-context> <image@sha256:...> <state-node> <workload-identity-client-id>
+#   install-service.sh <exact-kube-context> <image@sha256:...> <state-node>
 #
 # Before running it, apply namespace.yaml and sandbox-namespace.yaml, then
 # create in tahiti-system:
 # - Secret tahiti-tls with tls.crt, tls.key, and client-ca.crt;
 # - ConfigMap tahiti-config with config.json;
-# - ConfigMap tahiti-volumes with disk-catalog.json, key-catalog.json, and
-#   roots.pem, and Secret tahiti-volume-key with record.key (ADR-057);
 # - Secret tahiti-reference-key with reference.key, the deployment reference
-#   key of at least 32 bytes (ADR-043).
-# The client ID is the managed identity federated with the tahiti service
-# account, which reads the workspace volume keys in Key Vault.
+#   key of at least 32 bytes.
 # The state node is a system node, never a sandbox node, where
 # /var/lib/tahiti exists, owned by 65532:65532 with mode 0700.
 set -euo pipefail
@@ -22,14 +18,12 @@ fail() {
   exit 1
 }
 
-[[ $# -eq 4 ]] || fail "usage: $0 <exact-kube-context> <image@sha256:...> <state-node> <workload-identity-client-id>"
-readonly CONTEXT="$1" IMAGE="$2" NODE="$3" CLIENT_ID="$4"
+[[ $# -eq 3 ]] || fail "usage: $0 <exact-kube-context> <image@sha256:...> <state-node>"
+readonly CONTEXT="$1" IMAGE="$2" NODE="$3"
 readonly SERVICE_NAMESPACE=tahiti-system SANDBOX_NAMESPACE=tahiti-sandboxes
 [[ "${IMAGE}" =~ ^[a-z0-9][a-z0-9./:_-]*@sha256:[0-9a-f]{64}$ ]] ||
   fail 'the image must be a digest reference, never a tag'
 [[ "${NODE}" =~ ^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$ ]] || fail 'the state node must be a node name'
-[[ "${CLIENT_ID}" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] ||
-  fail 'the workload identity client ID must be a lowercase GUID'
 for tool in kubectl jq; do
   command -v "${tool}" >/dev/null || fail "${tool} is not on PATH"
 done
@@ -59,19 +53,13 @@ jq -e '.data | has("tls.crt") and has("tls.key") and has("client-ca.crt")' <<<"$
   fail 'Secret tahiti-tls needs tls.crt, tls.key, and client-ca.crt'
 kubectl -n "${SERVICE_NAMESPACE}" get configmap tahiti-config -o json |
   jq -e '.data | has("config.json")' >/dev/null || fail 'ConfigMap tahiti-config needs config.json'
-kubectl -n "${SERVICE_NAMESPACE}" get configmap tahiti-volumes -o json |
-  jq -e '.data | has("disk-catalog.json") and has("key-catalog.json") and has("roots.pem")' >/dev/null ||
-  fail 'ConfigMap tahiti-volumes needs disk-catalog.json, key-catalog.json, and roots.pem'
-kubectl -n "${SERVICE_NAMESPACE}" get secret tahiti-volume-key -o json |
-  jq -e '.data | has("record.key")' >/dev/null || fail 'Secret tahiti-volume-key needs record.key'
 kubectl -n "${SERVICE_NAMESPACE}" get secret tahiti-reference-key -o json |
   jq -e '.data | has("reference.key")' >/dev/null || fail 'Secret tahiti-reference-key needs reference.key'
 
 sed "s|TAHITI_STATE_NODE|${NODE}|" "${ROOT_DIR}/deploy/service/state-volume.yaml" >"${work}/state-volume.yaml"
-sed -e "s|TAHITI_IMAGE_DIGEST_REFERENCE|${IMAGE}|" -e "s|TAHITI_WORKLOAD_IDENTITY_CLIENT_ID|${CLIENT_ID}|" \
-  "${ROOT_DIR}/deploy/service/tahiti.yaml" >"${work}/tahiti.yaml"
+sed "s|TAHITI_IMAGE_DIGEST_REFERENCE|${IMAGE}|" "${ROOT_DIR}/deploy/service/tahiti.yaml" >"${work}/tahiti.yaml"
 # Only these are placeholders: the manifest also names TAHITI_ variables.
-readonly PLACEHOLDERS='TAHITI_(STATE_NODE|IMAGE_DIGEST_REFERENCE|WORKLOAD_IDENTITY_CLIENT_ID)'
+readonly PLACEHOLDERS='TAHITI_(STATE_NODE|IMAGE_DIGEST_REFERENCE)'
 if grep -Eq "${PLACEHOLDERS}" "${work}/state-volume.yaml" "${work}/tahiti.yaml"; then
   fail 'a manifest was not fully rendered'
 fi

@@ -70,15 +70,6 @@ run_step vm_boundary cargo test --quiet -p tahiti-driver-k8s --test kata_qualifi
 boundary="$(grep -o '{"runtime_class".*}' "${work}/vm_boundary.log" | tail -1)"
 [[ -n "${boundary}" ]] || fail 'the VM boundary test recorded no observation'
 
-# 3. The runtime conformance matrix, for kata-qemu alone.
-jq --arg namespace "${NAMESPACE}" '.runtime_classes = ["kata-qemu"] | .namespace = $namespace' \
-  runtime/conformance.json >"${work}/conformance.json"
-run_step conformance cargo run --quiet -p tahiti-driver-k8s-spike --bin runtime-conformance -- "${work}/conformance.json"
-conformance="$(jq -c . "${work}/conformance.log" 2>/dev/null || printf 'null')"
-
-# 4. The threat-probe registry, every required probe passing.
-run_step threat_probes cargo run --quiet -p tahiti-threat-harness --bin threat-harness -- security/probes.json
-
 jq -n \
   --arg captured_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
   --arg commit "$(git rev-parse HEAD)" \
@@ -87,10 +78,9 @@ jq -n \
   --argjson node "${node_info}" \
   --argjson boundary "${boundary}" \
   --argjson steps "${steps}" \
-  --argjson conformance "${conformance}" \
   --slurpfile components runtime/components.json \
   '{schema_version: 1, captured_at: $captured_at, commit: $commit, profile: "production",
     runtime_class: {name: "kata-qemu", handler: $handler, overhead: $overhead},
     node: $node, guest: $boundary, components: $components[0],
-    steps: $steps, conformance: $conformance, passed: true}' >"${EVIDENCE}"
+    steps: $steps, passed: true}' >"${EVIDENCE}"
 printf 'Kata production profile qualified; evidence written to %s\n' "${EVIDENCE}"

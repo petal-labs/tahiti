@@ -5,7 +5,7 @@
 //! checks the lease on every protected action. Uncertain state fails closed.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt,
     future::Future,
     net::SocketAddr,
@@ -14,7 +14,7 @@ use std::{
 };
 
 use ring::rand::{SecureRandom as _, SystemRandom};
-use tahiti_artifacts::ArtifactScope;
+use sha2::{Digest as _, Sha256};
 use tahiti_auth::AuthorizationContext;
 use tahiti_driver::{
     CancellationToken, DriverError, LeasedSandboxDriver, ReconcileDriver, ReconcileFuture,
@@ -23,7 +23,7 @@ use tahiti_driver::{
 use tahiti_guest_channel::{
     EGRESS_SCOPE, EXEC_SCOPE, EgressGrant, ExecAuditSink, ExecSession, FileAudit, FileAuditSink,
     FileSession, GuestChannelClient, GuestChannelError, GuestChannelErrorCode,
-    GuestCredentialIssuer, ManagerCredential, ProxyIdentity,
+    GuestCredentialIssuer, ManagerCredential, ProxyIdentity, Pseudonymizer,
 };
 use tahiti_manager::{
     AuditSinkError, Clock, ExhaustedCleanup, IdempotentAcquireRequest, LeaseManager, LeaseTarget,
@@ -35,7 +35,6 @@ use tahiti_protocol::{
     FileReadRequest, FileReadResult, FileWriteRequest, FileWriteResult, Lease, LeaseRenewRequest,
     ProtocolVersion, SandboxClaim, SandboxSpec, SandboxState, SandboxStatus,
 };
-use tahiti_telemetry::Pseudonymizer;
 use tokio::sync::{Semaphore, watch};
 
 use crate::{
@@ -48,12 +47,10 @@ use crate::{
     guest::{DeliveryError, GuestDelivery},
     identity::IdentityPolicy,
     operator::{
-        BrowserProfileDeleted, BrowserProfileDestruction, BrowserProfileRequest,
         ExhaustedSandboxClear, ExhaustedSandboxCleared, OperatorContext, OperatorPolicy,
         RecoverOutcome, RetireOutcome, VolumeDestruction, VolumeLifecycleRequest, VolumeRecovered,
         VolumeRetired,
     },
-    profiles::{BrowserProfiles, ProfileCommandError},
     volumes::{VolumeLifecycleError, VolumeMountError, WorkspaceVolumes},
 };
 
@@ -134,8 +131,8 @@ pub struct Service<S, C> {
     references: Arc<Pseudonymizer>,
     lease_duration_ms: u64,
     volumes: Option<Arc<dyn WorkspaceVolumes>>,
-    /// The browser profile store the operator commands act on (#190).
-    profiles: OnceLock<Arc<dyn BrowserProfiles>>,
+    /// Optional digest-pinned sandbox image allowlist (#202).
+    allowed_images: Option<HashSet<String>>,
     /// The egress proxy, once attached. Until then no sandbox gets egress.
     egress: OnceLock<EgressAttachment>,
     issuer: GuestCredentialIssuer<C>,
@@ -179,7 +176,7 @@ impl<S: StateStore + 'static, C: Clock + Clone + 'static> Service<S, C> {
             references: parts.references,
             lease_duration_ms: parts.lease_duration_ms,
             volumes: parts.volumes,
-            profiles: OnceLock::new(),
+            allowed_images: None,
             egress: OnceLock::new(),
             issuer,
             endpoints: Mutex::new(HashMap::new()),
@@ -222,19 +219,11 @@ impl<S: StateStore + 'static, C: Clock + Clone + 'static> Service<S, C> {
         &self.operators
     }
 
-    /// Attaches the browser profile store the operator profile commands act
-    /// on (#190), before the service serves.
-    ///
-    /// # Errors
-    ///
-    /// `Internal` when profiles are already attached.
-    pub fn attach_browser_profiles(
-        &self,
-        profiles: Arc<dyn BrowserProfiles>,
-    ) -> Result<(), ServiceError> {
-        self.profiles
-            .set(profiles)
-            .map_err(|_attached| ServiceError::internal())
+    /// Restricts `createSandbox` to exact digest-pinned images in `images`.
+    #[must_use]
+    pub fn with_allowed_images(mut self, images: HashSet<String>) -> Self {
+        self.allowed_images = Some(images);
+        self
     }
 
     /// Attaches the egress proxy, which guests reach at `proxy` (ADR-059).
@@ -316,9 +305,25 @@ impl<S: StateStore + 'static, C: Clock + Clone + 'static> Service<S, C> {
             Some(&spec.sandbox_id),
             None,
         )?;
+        // Disallowed images are refused before anything is claimed.
+        if let Some(allowed) = &self.allowed_images
+            && !allowed.contains(&spec.image)
+        {
+            tracing::warn!(
+                operation = "create_sandbox",
+                outcome = "denied",
+                reason = "image_not_allowed"
+            );
+            return Err(ServiceError::new(ServiceErrorKind::Forbidden));
+        }
         // Egress is refused before anything is claimed.
         let egress = requests_egress(&spec);
         if egress && !self.egress_allowed(authorization) {
+            tracing::warn!(
+                operation = "create_sandbox",
+                outcome = "denied",
+                reason = "egress_not_allowed"
+            );
             return Err(ServiceError::new(ServiceErrorKind::Forbidden));
         }
         let lease = self
@@ -816,7 +821,7 @@ impl<S: StateStore + 'static, C: Clock + Clone + 'static> Service<S, C> {
             Some(lease_id),
         )?;
         let endpoint = self.endpoint(authorization, lease_id, &request.sandbox_id)?;
-        let binding = workspace_binding(authorization)?;
+        let binding = workspace_binding(authorization);
         self.guest_client
             .write_file(
                 &self.session(&endpoint),
@@ -846,7 +851,7 @@ impl<S: StateStore + 'static, C: Clock + Clone + 'static> Service<S, C> {
             Some(lease_id),
         )?;
         let endpoint = self.endpoint(authorization, lease_id, &request.sandbox_id)?;
-        let binding = workspace_binding(authorization)?;
+        let binding = workspace_binding(authorization);
         self.guest_client
             .create_directory(
                 &self.session(&endpoint),
@@ -1048,91 +1053,6 @@ impl<S: StateStore + 'static, C: Clock + Clone + 'static> Service<S, C> {
         })
     }
 
-    /// Operator command: deletes a workspace's browser profile, bound to its
-    /// profile ID, unless a browser session holds it (#190). The profile
-    /// never launches again under its key. The reply names the key to
-    /// destroy, and whether any other profile uses it.
-    ///
-    /// # Errors
-    ///
-    /// See [`Self::profile_command`]; `ProfileUnconfirmed` for another
-    /// workspace's profile ID, `ProfileHeld` while a session holds it, and
-    /// `Internal` when the key binding or the store is uncertain.
-    pub async fn delete_browser_profile(
-        &self,
-        operator: &OperatorContext,
-        request: &BrowserProfileRequest,
-    ) -> Result<BrowserProfileDeleted, ServiceError> {
-        let profiles =
-            self.profile_command(operator, request, OperatorOperation::DeleteBrowserProfile)?;
-        let deletion = profiles
-            .delete(&request.tenant, &request.workspace, &request.profile_id)
-            .await
-            .map_err(profile_error)?;
-        Ok(BrowserProfileDeleted {
-            version: ProtocolVersion::current(),
-            outcome: deletion.removal.into(),
-            key_name: deletion.key_name,
-            key_exclusive: deletion.key_exclusive,
-        })
-    }
-
-    /// Operator command: the deleted profile's key state. Only `purged`
-    /// means the key is gone. It changes nothing.
-    ///
-    /// # Errors
-    ///
-    /// See [`Self::profile_command`]; `ProfileNotDeleted` for a profile
-    /// that is not deleted, and `Internal` for an uncertain answer.
-    pub async fn confirm_browser_profile_destroyed(
-        &self,
-        operator: &OperatorContext,
-        request: &BrowserProfileRequest,
-    ) -> Result<BrowserProfileDestruction, ServiceError> {
-        let profiles = self.profile_command(
-            operator,
-            request,
-            OperatorOperation::ConfirmBrowserProfileDestroyed,
-        )?;
-        let state = profiles
-            .confirm_destroyed(&request.tenant, &request.workspace, &request.profile_id)
-            .await
-            .map_err(profile_error)?;
-        Ok(BrowserProfileDestruction {
-            version: ProtocolVersion::current(),
-            key: state.into(),
-        })
-    }
-
-    /// Authorizes and audits one profile command, as [`Self::volume_command`]
-    /// does: `Forbidden` before any audit or effect, then the operator audit
-    /// event. A service without browser profiles has none, which is
-    /// `Internal`.
-    fn profile_command(
-        &self,
-        operator: &OperatorContext,
-        request: &BrowserProfileRequest,
-        operation: OperatorOperation,
-    ) -> Result<&dyn BrowserProfiles, ServiceError> {
-        if !self.operators.manages(operator, &request.tenant) {
-            return Err(ServiceError::new(ServiceErrorKind::Forbidden));
-        }
-        let profiles = self.profiles.get().ok_or(ServiceError::internal())?;
-        let audit = self
-            .operator_audit
-            .as_ref()
-            .ok_or(ServiceError::internal())?;
-        audit
-            .record(&OperatorAuditEvent::browser_profile(
-                operation,
-                operator.principal(),
-                request,
-                self.now_unix_ms()?,
-            ))
-            .map_err(|_error| ServiceError::internal())?;
-        Ok(profiles.as_ref())
-    }
-
     /// Authorizes and audits one volume command: `Forbidden` for a tenant
     /// the operator does not manage, before any audit or effect; then the
     /// operator audit event, without which it is `Internal`. A service
@@ -1278,16 +1198,6 @@ const fn volume_error(error: VolumeLifecycleError) -> ServiceError {
     })
 }
 
-const fn profile_error(error: ProfileCommandError) -> ServiceError {
-    ServiceError::new(match error {
-        ProfileCommandError::Invalid => ServiceErrorKind::InvalidRequest,
-        ProfileCommandError::Unconfirmed => ServiceErrorKind::ProfileUnconfirmed,
-        ProfileCommandError::Held => ServiceErrorKind::ProfileHeld,
-        ProfileCommandError::NotDeleted => ServiceErrorKind::ProfileNotDeleted,
-        ProfileCommandError::Unavailable => ServiceErrorKind::Internal,
-    })
-}
-
 fn requests_egress(spec: &SandboxSpec) -> bool {
     spec.scopes.iter().any(|scope| scope == EGRESS_SCOPE)
 }
@@ -1324,10 +1234,28 @@ fn lease_error(error: &ManagerError) -> ServiceError {
 
 /// The caller's workspace binding: the one artifact references use
 /// (ADR-043), so a path reference never correlates across workspaces.
-fn workspace_binding(authorization: &AuthorizationContext) -> Result<String, ServiceError> {
-    ArtifactScope::new(authorization.tenant(), authorization.workspace())
-        .map(|scope| scope.workspace_binding())
-        .map_err(|_error| ServiceError::internal())
+fn workspace_binding(authorization: &AuthorizationContext) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut hasher = Sha256::new();
+    for part in [
+        "tahiti-artifact-workspace-v1",
+        authorization.tenant(),
+        authorization.workspace(),
+    ] {
+        hasher.update((part.len() as u64).to_be_bytes());
+        hasher.update(part.as_bytes());
+    }
+    let digest = hasher.finalize();
+    digest
+        .iter()
+        .flat_map(|byte| {
+            [
+                DIGITS[usize::from(byte >> 4)],
+                DIGITS[usize::from(byte & 0x0f)],
+            ]
+        })
+        .map(char::from)
+        .collect()
 }
 
 fn guest_error(error: &GuestChannelError) -> ServiceError {

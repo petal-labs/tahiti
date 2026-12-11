@@ -4,8 +4,8 @@
 
 mod support;
 
+use support::client::{ClientError, ClientErrorKind};
 use support::{TestService, WORKLOAD_A, key, spec};
-use tahiti_client::{ClientError, ClientErrorKind};
 use tahiti_guest_channel::FS_READ_SCOPE;
 use tahiti_protocol::{
     ErrorCode, FileReadRequest, LeaseRenewRequest, ProtocolVersion, SandboxState,

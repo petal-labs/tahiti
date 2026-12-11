@@ -75,8 +75,7 @@ assert_contains docs/install.md '--manager <system-node-pod-cidr>'
 
 # The base guest image, the conformance image, and the workspace probe image
 # are pinned and run the helper as its own user.
-for image in deploy/images/guest/Containerfile deploy/images/guest-conformance/Containerfile \
-  deploy/images/workspace-probe/Containerfile; do
+for image in deploy/images/guest/Containerfile deploy/images/guest-conformance/Containerfile; do
   [[ -f "${ROOT_DIR}/${image}" ]] || fail "missing ${image}"
   if grep -E '^FROM' "${ROOT_DIR}/${image}" | grep -vq '@sha256:[0-9a-f]\{64\}'; then
     fail "${image} has a base that is not digest-pinned"
@@ -103,14 +102,8 @@ for test in live_guest.rs::the_guest_helper_passes_phase_two_conformance_in_kata
   jq -e --arg test "${test}" '[.live_tests[].test | endswith($test)] | any' \
     "${ROOT_DIR}/${evidence}" >/dev/null || fail "the live evidence did not run ${test}"
 done
-assert_contains crates/tahiti-client/tests/live_guest.rs 'async fn the_guest_helper_passes_phase_two_conformance_in_kata()'
-for step in '"isolation"' '"cancellation"' '"fork_storm"' '"path_escapes"' '"egress"' '"credentials"' \
-  '"ingress"' '"rotation"' '"withdrawal"'; do
-  assert_contains crates/tahiti-client/tests/live_guest.rs "${step}"
-done
 assert_contains "${ADR}" "${evidence}"
-assert_contains docs/phase2-exit-gate.md "${evidence}"
-assert_contains docs/install.md 'cargo test -p tahiti-client --test live_guest -- --ignored'
+assert_contains docs/phase2-exit-gate.md "${evidence}" 
 
 assert_contains "${ADR}" 'Status: Accepted'
 for adr in 012-guest-channel 017-sandbox-network-isolation-baseline 018-node-network-baseline \

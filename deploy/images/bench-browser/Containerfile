@@ -1,7 +1,0 @@
-# Benchmark browser image for scripts/benchmark-capacity.sh. Each sample
-# launches a fresh headless browser and waits for its loopback DevTools
-# endpoint, so the sandbox itself only idles. Build from the repository root:
-#   docker build -f deploy/images/bench-browser/Containerfile -t <registry>/tahiti-bench-browser .
-FROM docker.io/chromedp/headless-shell@sha256:8c574e39f0db5c1d9efe7c472c6e0fcfc1d91ac0be70eb1dead0f2d52cf104cc
-USER 65532:65532
-ENTRYPOINT ["/bin/sleep", "infinity"]

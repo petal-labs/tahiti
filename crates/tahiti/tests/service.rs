@@ -5,11 +5,11 @@ mod support;
 
 use std::time::Duration;
 
+use support::client::{Client, ClientError, ClientErrorKind};
 use support::{
     Guests, MARKER, Options, TestService, UNBOUND, WORKLOAD_A, WORKLOAD_B, eventually, key, spec,
 };
 use tahiti::ControlOperation;
-use tahiti_client::{Client, ClientError, ClientErrorKind};
 use tahiti_guest_channel::{FS_READ_SCOPE, FS_WRITE_SCOPE, FileAuditOutcome};
 use tahiti_protocol::{
     DirectoryCreateRequest, ErrorCode, FileListRequest, FileReadRequest, FileWriteRequest,

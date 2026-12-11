@@ -361,7 +361,7 @@ fn an_operator_can_never_also_be_a_workload() {
         exec_audit: Arc::new(tahiti_guest_channel::MemoryExecAuditSink::new()),
         file_audit: Arc::new(tahiti_guest_channel::MemoryFileAuditSink::new()),
         references: Arc::new(
-            tahiti_telemetry::Pseudonymizer::new(&support::REFERENCE_KEY).expect("key"),
+            tahiti_guest_channel::Pseudonymizer::new(&support::REFERENCE_KEY).expect("key"),
         ),
         lease_duration_ms: 60_000,
         volumes: None,

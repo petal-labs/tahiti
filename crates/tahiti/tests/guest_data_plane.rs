@@ -8,8 +8,8 @@ mod support;
 
 use std::{ffi::OsString, future::Future, pin::Pin, process::ExitCode, time::Duration};
 
+use support::client::{Client, ClientErrorKind};
 use support::{TestService, WORKLOAD_A, eventually, key, spec};
-use tahiti_client::{Client, ClientErrorKind};
 use tahiti_guest_channel::{
     EXEC_SCOPE, ExecAuditEvent, ExecAuditOutcome, FS_READ_SCOPE, SHIM_FLAG, exec_shim_main,
 };
