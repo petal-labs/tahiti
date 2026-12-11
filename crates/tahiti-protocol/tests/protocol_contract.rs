@@ -1,10 +1,11 @@
 use serde::{Deserialize, Serialize};
 use tahiti_protocol::{
     DirectoryCreateRequest, DirectoryCreateResult, ErrorCode, ErrorEnvelope, ExecRequest,
-    FileListRequest, FileListing, FileReadRequest, FileReadResult, FileWriteRequest,
-    FileWriteResult, Lease, LeaseRenewRequest, MAX_LIST_ENTRIES, MAX_MESSAGE_BYTES, MAX_READ_BYTES,
-    MAX_WRITE_BYTES, PROTOCOL_MAJOR, PROTOCOL_MINOR, ProtocolVersion, SandboxClaim, SandboxSpec,
-    SandboxStatus, Validate, decode, encode, negotiate,
+    ExecResult, ExecTerminationKind, FileListRequest, FileListing, FileReadRequest, FileReadResult,
+    FileWriteRequest, FileWriteResult, Lease, LeaseRenewRequest, MAX_EXEC_STREAM_BYTES,
+    MAX_LIST_ENTRIES, MAX_MESSAGE_BYTES, MAX_READ_BYTES, MAX_WRITE_BYTES, PROTOCOL_MAJOR,
+    PROTOCOL_MINOR, ProtocolVersion, SandboxClaim, SandboxSpec, SandboxStatus, Validate, decode,
+    encode, negotiate,
 };
 
 const SPEC_FIXTURE: &[u8] = include_bytes!("../../../protocol/fixtures/sandbox-spec.json");
@@ -13,6 +14,7 @@ const LEASE_FIXTURE: &[u8] = include_bytes!("../../../protocol/fixtures/lease.js
 const RENEW_FIXTURE: &[u8] = include_bytes!("../../../protocol/fixtures/lease-renew-request.json");
 const CLAIM_FIXTURE: &[u8] = include_bytes!("../../../protocol/fixtures/sandbox-claim.json");
 const EXEC_FIXTURE: &[u8] = include_bytes!("../../../protocol/fixtures/exec-request.json");
+const EXEC_RESULT_FIXTURE: &[u8] = include_bytes!("../../../protocol/fixtures/exec-result.json");
 const ERROR_FIXTURE: &[u8] = include_bytes!("../../../protocol/fixtures/error-envelope.json");
 const READ_FIXTURE: &[u8] = include_bytes!("../../../protocol/fixtures/file-read-request.json");
 const LIST_FIXTURE: &[u8] = include_bytes!("../../../protocol/fixtures/file-list-request.json");
@@ -49,6 +51,7 @@ fn golden_fixtures_round_trip_without_information_loss() {
     assert_round_trip::<LeaseRenewRequest>(RENEW_FIXTURE);
     assert_round_trip::<SandboxClaim>(CLAIM_FIXTURE);
     assert_round_trip::<ExecRequest>(EXEC_FIXTURE);
+    assert_round_trip::<ExecResult>(EXEC_RESULT_FIXTURE);
     assert_round_trip::<ErrorEnvelope>(ERROR_FIXTURE);
     assert_round_trip::<FileReadRequest>(READ_FIXTURE);
     assert_round_trip::<FileListRequest>(LIST_FIXTURE);
@@ -63,7 +66,7 @@ fn golden_fixtures_round_trip_without_information_loss() {
 #[test]
 fn negotiates_compatible_minor_and_rejects_incompatible_major() {
     let negotiated =
-        negotiate(ProtocolVersion { major: 1, minor: 8 }).expect("same major should negotiate");
+        negotiate(ProtocolVersion { major: 1, minor: 9 }).expect("same major should negotiate");
     assert_eq!(
         negotiated,
         ProtocolVersion {
@@ -71,6 +74,9 @@ fn negotiates_compatible_minor_and_rejects_incompatible_major() {
             minor: PROTOCOL_MINOR,
         }
     );
+    let older =
+        negotiate(ProtocolVersion { major: 1, minor: 8 }).expect("older minor should negotiate");
+    assert_eq!(older, ProtocolVersion { major: 1, minor: 8 });
 
     let error = negotiate(ProtocolVersion { major: 2, minor: 0 })
         .expect_err("different major must fail closed");
@@ -461,7 +467,10 @@ fn protocol_one_seven_renews_a_lease_for_a_server_chosen_duration() {
 
 #[test]
 fn protocol_one_eight_reports_unconfirmed_writes() {
-    assert_eq!((PROTOCOL_MAJOR, PROTOCOL_MINOR), (1, 8));
+    assert_eq!(PROTOCOL_MAJOR, 1);
+    const {
+        assert!(PROTOCOL_MINOR >= 8);
+    }
     let unconfirmed: ErrorEnvelope = decode(
         br#"{"version":{"major":1,"minor":8},"code":"unconfirmed","message":"written content may be visible but is not confirmed durable"}"#,
     )
@@ -471,4 +480,75 @@ fn protocol_one_eight_reports_unconfirmed_writes() {
         serde_json::to_value(ErrorCode::Unconfirmed).expect("encode"),
         serde_json::json!("unconfirmed")
     );
+}
+
+#[test]
+fn protocol_one_nine_returns_bounded_exec_results() {
+    assert_eq!((PROTOCOL_MAJOR, PROTOCOL_MINOR), (1, 9));
+    let result: ExecResult = decode(EXEC_RESULT_FIXTURE).expect("exec result fixture");
+    assert_eq!(result.termination, ExecTerminationKind::Exited);
+    assert_eq!(result.exit_code, Some(0));
+    assert_eq!(result.signal, None);
+    assert_eq!(result.decoded_stdout().expect("stdout"), b"hello\n");
+    assert_eq!(result.decoded_stderr().expect("stderr"), b"");
+    assert!(!result.stdout_truncated);
+    assert!(!result.stderr_truncated);
+
+    // Maximum-sized stdout + stderr both fit well inside MAX_MESSAGE_BYTES.
+    let full = ExecResult::encode_stream(&vec![b'x'; MAX_EXEC_STREAM_BYTES]).expect("max stream");
+    let max_result = ExecResult {
+        version: ProtocolVersion::current(),
+        termination: ExecTerminationKind::Exited,
+        exit_code: Some(0),
+        signal: None,
+        stdout: full.clone(),
+        stderr: full,
+        stdout_truncated: true,
+        stderr_truncated: true,
+        duration_ms: 42,
+    };
+    let encoded = encode(&max_result).expect("max ExecResult must fit in MAX_MESSAGE_BYTES");
+    assert!(encoded.len() <= MAX_MESSAGE_BYTES);
+    assert!(ExecResult::encode_stream(&vec![b'x'; MAX_EXEC_STREAM_BYTES + 1]).is_err());
+
+    let signaled: ExecResult = decode(
+        br#"{"version":{"major":1,"minor":9},"termination":"signaled","signal":9,"stdout":"","stderr":"","stdout_truncated":false,"stderr_truncated":false,"duration_ms":5}"#,
+    )
+    .expect("signaled result");
+    assert_eq!(signaled.termination, ExecTerminationKind::Signaled);
+    assert_eq!(signaled.signal, Some(9));
+
+    for termination in ["timed_out", "output_limit_exceeded", "cancelled"] {
+        let payload = format!(
+            r#"{{"version":{{"major":1,"minor":9}},"termination":"{termination}","stdout":"","stderr":"","stdout_truncated":false,"stderr_truncated":false,"duration_ms":1}}"#
+        );
+        decode::<ExecResult>(payload.as_bytes()).expect("valid non-exit termination");
+    }
+
+    // Invalid combinations must fail closed.
+    let oversized = ExecResult::encode_stream(&vec![b'a'; MAX_EXEC_STREAM_BYTES]).expect("max");
+    let over_by_one = format!("{oversized}QQ==");
+    let oversized_json = format!(
+        r#"{{"version":{{"major":1,"minor":9}},"termination":"exited","exit_code":0,"stdout":"{over_by_one}","stderr":"","stdout_truncated":true,"stderr_truncated":false,"duration_ms":1}}"#
+    );
+    for invalid in [
+        // Exited without exit_code
+        r#"{"version":{"major":1,"minor":9},"termination":"exited","stdout":"","stderr":"","stdout_truncated":false,"stderr_truncated":false,"duration_ms":1}"#,
+        // Exited with signal
+        r#"{"version":{"major":1,"minor":9},"termination":"exited","exit_code":0,"signal":9,"stdout":"","stderr":"","stdout_truncated":false,"stderr_truncated":false,"duration_ms":1}"#,
+        // Signaled with zero signal
+        r#"{"version":{"major":1,"minor":9},"termination":"signaled","signal":0,"stdout":"","stderr":"","stdout_truncated":false,"stderr_truncated":false,"duration_ms":1}"#,
+        // TimedOut with exit_code
+        r#"{"version":{"major":1,"minor":9},"termination":"timed_out","exit_code":124,"stdout":"","stderr":"","stdout_truncated":false,"stderr_truncated":false,"duration_ms":1}"#,
+        // Invalid base64
+        r#"{"version":{"major":1,"minor":9},"termination":"exited","exit_code":0,"stdout":"!!!","stderr":"","stdout_truncated":false,"stderr_truncated":false,"duration_ms":1}"#,
+        // Unknown field
+        r#"{"version":{"major":1,"minor":9},"termination":"exited","exit_code":0,"stdout":"","stderr":"","stdout_truncated":false,"stderr_truncated":false,"duration_ms":1,"extra":true}"#,
+        // Oversized stream (> 16 KiB raw)
+        oversized_json.as_str(),
+    ] {
+        let error =
+            decode::<ExecResult>(invalid.as_bytes()).expect_err("invalid ExecResult must fail");
+        assert_eq!(error.envelope().code, ErrorCode::InvalidRequest);
+    }
 }

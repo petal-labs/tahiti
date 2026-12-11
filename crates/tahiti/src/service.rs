@@ -21,9 +21,9 @@ use tahiti_driver::{
     ReconcileObservation, ReconcileTarget,
 };
 use tahiti_guest_channel::{
-    EGRESS_SCOPE, EXEC_SCOPE, EgressGrant, ExecAuditSink, ExecSession, FileAudit, FileAuditSink,
-    FileSession, GuestChannelClient, GuestChannelError, GuestChannelErrorCode,
-    GuestCredentialIssuer, ManagerCredential, ProxyIdentity, Pseudonymizer,
+    EGRESS_SCOPE, EXEC_SCOPE, EgressGrant, ExecAuditSink, ExecSession, ExecTermination, FileAudit,
+    FileAuditSink, FileSession, GuestChannelClient, GuestChannelError, GuestChannelErrorCode,
+    GuestCredentialIssuer, ManagerCredential, OutputStream, ProxyIdentity, Pseudonymizer,
 };
 use tahiti_manager::{
     AuditSinkError, Clock, ExhaustedCleanup, IdempotentAcquireRequest, LeaseManager, LeaseTarget,
@@ -31,9 +31,10 @@ use tahiti_manager::{
     StateStore,
 };
 use tahiti_protocol::{
-    DirectoryCreateRequest, DirectoryCreateResult, ExecRequest, FileListRequest, FileListing,
-    FileReadRequest, FileReadResult, FileWriteRequest, FileWriteResult, Lease, LeaseRenewRequest,
-    ProtocolVersion, SandboxClaim, SandboxSpec, SandboxState, SandboxStatus,
+    DirectoryCreateRequest, DirectoryCreateResult, ExecRequest, ExecResult, ExecTerminationKind,
+    FileListRequest, FileListing, FileReadRequest, FileReadResult, FileWriteRequest,
+    FileWriteResult, Lease, LeaseRenewRequest, MAX_EXEC_STREAM_BYTES, ProtocolVersion,
+    SandboxClaim, SandboxSpec, SandboxState, SandboxStatus,
 };
 use tokio::sync::{Semaphore, watch};
 
@@ -753,6 +754,61 @@ impl<S: StateStore + 'static, C: Clock + Clone + 'static> Service<S, C> {
         Ok(())
     }
 
+    /// `execSandbox` (protocol 1.9+): runs the command in the leased guest,
+    /// captures up to [`MAX_EXEC_STREAM_BYTES`] of stdout and stderr each, and
+    /// returns the bounded [`ExecResult`].
+    ///
+    /// Output bytes are never written to audit logs, tracing logs, or error
+    /// envelopes.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Service::exec`], plus `InvalidRequest` when the guest
+    /// rejects the command or `GuestUnavailable` when the guest channel fails.
+    pub async fn exec_and_wait(
+        &self,
+        authorization: &AuthorizationContext,
+        lease_id: &str,
+        request: &ExecRequest,
+    ) -> Result<ExecResult, ServiceError> {
+        self.record(
+            ControlOperation::ExecSandbox,
+            authorization,
+            Some(&request.sandbox_id),
+            Some(lease_id),
+        )?;
+        let located = self.endpoint(authorization, lease_id, &request.sandbox_id)?;
+        if !request.scopes.iter().any(|scope| scope == EXEC_SCOPE) {
+            return Err(ServiceError::new(ServiceErrorKind::Forbidden));
+        }
+        let _permit = Arc::clone(&self.execs)
+            .try_acquire_owned()
+            .map_err(|_error| ServiceError::internal())?;
+        let mut shutdown = self.shutdown.subscribe();
+        let session = ExecSession {
+            manager: &self.manager,
+            authorization: &located.endpoint.authorization,
+            target: &located.endpoint.target,
+            credential: &located.endpoint.credential,
+            address: located.address,
+            audit: self.exec_audit.as_ref(),
+        };
+        let cancel = async move {
+            let _stopped = shutdown.wait_for(|stopped| *stopped).await;
+        };
+        let mut capture = OutputCapture::default();
+        let started = std::time::Instant::now();
+        let termination = self
+            .guest_client
+            .exec(&session, request, cancel, |stream, chunk| {
+                capture.push(stream, chunk);
+            })
+            .await
+            .map_err(|error| guest_error(&error))?;
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        capture.into_result(termination, duration_ms)
+    }
+
     /// `readFile`.
     ///
     /// # Errors
@@ -1358,5 +1414,69 @@ struct Lifecycle<'a>(&'a dyn LifecycleAuditSink);
 impl LifecycleAuditSink for Lifecycle<'_> {
     fn record(&self, event: &LifecycleAuditEvent) -> Result<(), AuditSinkError> {
         self.0.record(event)
+    }
+}
+
+#[derive(Default)]
+struct OutputCapture {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    stdout_truncated: bool,
+    stderr_truncated: bool,
+}
+
+impl OutputCapture {
+    fn push(&mut self, stream: OutputStream, chunk: &[u8]) {
+        let (buffer, truncated) = match stream {
+            OutputStream::Stdout => (&mut self.stdout, &mut self.stdout_truncated),
+            OutputStream::Stderr => (&mut self.stderr, &mut self.stderr_truncated),
+        };
+        let remaining = MAX_EXEC_STREAM_BYTES.saturating_sub(buffer.len());
+        if remaining > 0 {
+            let take = chunk.len().min(remaining);
+            buffer.extend_from_slice(&chunk[..take]);
+            if take < chunk.len() {
+                *truncated = true;
+            }
+        } else if !chunk.is_empty() {
+            *truncated = true;
+        }
+    }
+
+    fn into_result(
+        mut self,
+        termination: ExecTermination,
+        duration_ms: u64,
+    ) -> Result<ExecResult, ServiceError> {
+        let (kind, exit_code, signal) = match termination {
+            ExecTermination::Exited { code } => (ExecTerminationKind::Exited, Some(code), None),
+            ExecTermination::Signaled { signal } => {
+                (ExecTerminationKind::Signaled, None, Some(signal))
+            }
+            ExecTermination::TimedOut => (ExecTerminationKind::TimedOut, None, None),
+            ExecTermination::OutputLimitExceeded => {
+                if !self.stdout_truncated && !self.stderr_truncated {
+                    self.stdout_truncated = true;
+                    self.stderr_truncated = true;
+                }
+                (ExecTerminationKind::OutputLimitExceeded, None, None)
+            }
+            ExecTermination::Cancelled => (ExecTerminationKind::Cancelled, None, None),
+        };
+        let stdout =
+            ExecResult::encode_stream(&self.stdout).map_err(|_error| ServiceError::internal())?;
+        let stderr =
+            ExecResult::encode_stream(&self.stderr).map_err(|_error| ServiceError::internal())?;
+        Ok(ExecResult {
+            version: ProtocolVersion::current(),
+            termination: kind,
+            exit_code,
+            signal,
+            stdout,
+            stderr,
+            stdout_truncated: self.stdout_truncated,
+            stderr_truncated: self.stderr_truncated,
+            duration_ms,
+        })
     }
 }
