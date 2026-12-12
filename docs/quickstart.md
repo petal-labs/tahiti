@@ -12,7 +12,7 @@ Run the local setup script from the repository root:
 
 This script performs four steps:
 
-1. Creates temporary Ed25519 mutual TLS certificates for SPIFFE ID `spiffe://dev.tahiti.local/workload/dev-agent`.
+1. Creates temporary 7-day Ed25519 mutual TLS certificates for SPIFFE ID `spiffe://dev.tahiti.local/workload/dev-agent` (Ed25519 is fast, compact, and verified by `rustls`/`aws-lc-rs`; production clusters pin `ECDSA-P384` in `deploy/cluster/kubeadm.yaml` and `tahiti-tls`).
 2. Creates a 32-byte HMAC audit reference key and writes `.tahiti-dev/config.json`.
 3. Builds the `tahiti` and `tahiti-guest` binaries.
 4. Runs `tahiti doctor --offline` to check the local configuration and certificates.

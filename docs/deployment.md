@@ -17,6 +17,23 @@ Pinned runtime components live in [`runtime/components.json`](../runtime/compone
 
 Tahiti runs hostile, multi-tenant workloads only in Kata Containers VMs (`kata-qemu`). The `gvisor` profile is for local development only and requires an explicit code-level acknowledgment (`Adr005LocalDevelopment`).
 
+## Cluster PKI, `etcd` Secret Encryption, and Pod-Network Transport
+
+- **Explicit kubeadm cluster PKI (`encryptionAlgorithm: ECDSA-P384`):** [`deploy/cluster/kubeadm.yaml`](../deploy/cluster/kubeadm.yaml) explicitly sets `encryptionAlgorithm: ECDSA-P384` on `ClusterConfiguration` (aligning Kubernetes CA and component certificates with `tahiti_tls::KEY_ALGORITHM`) instead of relying on kubeadm's implicit `RSA-2048` default. Kubelet serving certificates (`serverTLSBootstrap: true`) are signed by this CA and follow the same algorithm.
+  - **New clusters only:** `encryptionAlgorithm` is applied during `kubeadm init`. Existing clusters retain their current CA until an explicit, planned CA rotation procedure is performed. If a legacy cluster add-on lacks P-384 support, use `RSA-3072` as the compatibility fallback.
+  - **Verify after `kubeadm init`:** Inspect both the cluster CA and API server certificates on the control-plane node:
+    ```sh
+    openssl x509 -in /etc/kubernetes/pki/ca.crt -noout -text | grep -E 'Signature Algorithm|Public Key Algorithm|ASN1 OID'
+    openssl x509 -in /etc/kubernetes/pki/apiserver.crt -noout -text | grep -E 'Signature Algorithm|Public Key Algorithm|ASN1 OID'
+    ```
+    Expected output for both certificates: `Signature Algorithm: ecdsa-with-SHA384`, `Public Key Algorithm: id-ecPublicKey`, and `ASN1 OID: secp384r1`. You can also verify from a workstation with `KUBECONFIG` set:
+    ```sh
+    cargo test -p tahiti-driver-k8s --test live_cluster cluster_ca_uses_pinned_encryption_algorithm -- --ignored
+    ```
+  - **Classical signatures today:** Cluster PKI uses classical algorithms (`ECDSA-P384`) and will track Kubernetes' upstream post-quantum signature roadmap as kubeadm adopts ML-DSA.
+- **Encrypt Kubernetes Secrets at rest in `etcd`:** On every sandbox launch, `tahiti-driver-k8s` writes ephemeral guest mTLS credentials (including the guest private key) into a `tahiti-guest-<hash>` Kubernetes Secret. Production clusters should enable Kubernetes `EncryptionConfiguration` for `secrets` using a KMS v2 provider (recommended) or a 256-bit `aesgcm` key stored only on control-plane nodes (`0600`, `root:root`). Start from [`deploy/cluster/encryption-config.example.yaml`](../deploy/cluster/encryption-config.example.yaml), place it at `/etc/kubernetes/enc/encryption-config.yaml`, uncomment the `apiServer.extraArgs` / `extraVolumes` block in `deploy/cluster/kubeadm.yaml`, and re-encrypt any existing Secrets after enabling (`kubectl get secrets --all-namespaces -o json | kubectl replace -f -`).
+- **Pod network encryption (Flannel VXLAN):** [`deploy/cluster/install-addons.sh`](../deploy/cluster/install-addons.sh) installs Flannel `v0.27.4` with its default unencrypted VXLAN backend. Cross-node confidentiality and integrity for Tahiti control-plane, guest-channel, and egress traffic rely on Tahiti's TLS 1.3 hybrid (`X25519MLKEM768`) mTLS on ports `7443`, `8443`, and `8444`.
+
 ## 1. Prepare Dedicated Sandbox Nodes
 
 Run sandboxes only on dedicated worker nodes. Do not mix sandbox pods with control-plane pods or host credentials.
