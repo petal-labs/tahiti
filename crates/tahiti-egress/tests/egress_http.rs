@@ -466,3 +466,63 @@ async fn egress_endpoints_reject_tls12_only_client_hello() {
     );
     fixture.assert_upstream_untouched();
 }
+
+#[tokio::test]
+async fn egress_client_server_interception_and_upstream_negotiate_x25519_mlkem768() {
+    let fixture = Fixture::new().await;
+    let identity = fixture.scoped_guest();
+
+    // 1. Outer egress client <-> proxy mTLS link negotiates X25519MLKEM768.
+    let tunnel = fixture
+        .client(&identity)
+        .connect(fixture.address, "mirror.example.com:443")
+        .await
+        .expect("tunnel");
+    assert_eq!(
+        tunnel
+            .get_ref()
+            .get_ref()
+            .1
+            .negotiated_key_exchange_group()
+            .map(rustls::crypto::SupportedKxGroup::name),
+        Some(rustls::NamedGroup::X25519MLKEM768),
+        "outer egress client/server mTLS must negotiate X25519MLKEM768"
+    );
+
+    // 2. Inner guest <-> proxy interception TLS link negotiates X25519MLKEM768.
+    let tls = inner_tls(
+        tunnel,
+        &identity,
+        "mirror.example.com",
+        &fixture.clock,
+        &[b"http/1.1"],
+    )
+    .await
+    .expect("inner tls");
+    assert_eq!(
+        tls.get_ref()
+            .1
+            .negotiated_key_exchange_group()
+            .map(rustls::crypto::SupportedKxGroup::name),
+        Some(rustls::NamedGroup::X25519MLKEM768),
+        "egress interception TLS must negotiate X25519MLKEM768"
+    );
+
+    // 3. Egress proxy upstream leg <-> upstream server negotiates X25519MLKEM768.
+    let (mut sender, connection) =
+        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(tls))
+            .await
+            .expect("http1 handshake");
+    tokio::spawn(connection);
+    let request = Request::get("/ok")
+        .header("host", "mirror.example.com")
+        .body(Full::new(Bytes::new()))
+        .expect("request");
+    let response = sender.send_request(request).await.expect("response");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        *fixture.upstream.last_kx_group.lock().expect("lock"),
+        Some(rustls::NamedGroup::X25519MLKEM768),
+        "egress upstream leg must negotiate X25519MLKEM768"
+    );
+}

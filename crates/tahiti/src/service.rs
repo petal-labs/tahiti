@@ -13,7 +13,6 @@ use std::{
     sync::{Arc, Mutex, OnceLock, PoisonError, RwLock},
 };
 
-use ring::rand::{SecureRandom as _, SystemRandom};
 use sha2::{Digest as _, Sha256};
 use tahiti_auth::AuthorizationContext;
 use tahiti_driver::{
@@ -148,7 +147,6 @@ pub struct Service<S, C> {
     endpoints: Mutex<HashMap<String, Endpoint>>,
     execs: Arc<Semaphore>,
     shutdown: watch::Sender<bool>,
-    random: SystemRandom,
 }
 
 impl<S, C> fmt::Debug for Service<S, C> {
@@ -189,7 +187,6 @@ impl<S: StateStore + 'static, C: Clock + Clone + 'static> Service<S, C> {
             endpoints: Mutex::new(HashMap::new()),
             execs: Arc::new(Semaphore::new(MAX_ACTIVE_EXECS)),
             shutdown: watch::channel(false).0,
-            random: SystemRandom::new(),
         })
     }
 
@@ -350,7 +347,7 @@ impl<S: StateStore + 'static, C: Clock + Clone + 'static> Service<S, C> {
         key: &str,
         spec: SandboxSpec,
     ) -> Result<SandboxClaim, ServiceError> {
-        let lease_id = self.new_lease_id()?;
+        let lease_id = Self::new_lease_id()?;
         let request =
             IdempotentAcquireRequest::new(key, &lease_id, spec.clone(), self.lease_duration_ms)
                 .map_err(|_error| ServiceError::invalid_request())?;
@@ -1283,12 +1280,10 @@ impl<S: StateStore + 'static, C: Clock + Clone + 'static> Service<S, C> {
     }
 
     /// A fresh, unguessable lease ID: `lease_` and 32 hexadecimal digits.
-    fn new_lease_id(&self) -> Result<String, ServiceError> {
+    fn new_lease_id() -> Result<String, ServiceError> {
         use std::fmt::Write as _;
         let mut bytes = [0_u8; 16];
-        self.random
-            .fill(&mut bytes)
-            .map_err(|_error| ServiceError::internal())?;
+        tahiti_tls::fill_random(&mut bytes).map_err(|_error| ServiceError::internal())?;
         Ok(bytes.iter().fold(String::from("lease_"), |mut text, byte| {
             let _written = write!(text, "{byte:02x}");
             text

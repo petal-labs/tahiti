@@ -896,3 +896,53 @@ fn a_failure_after_the_final_chunk_is_handed_over_is_unconfirmed() {
         GuestChannelErrorCode::Unconfirmed
     );
 }
+
+#[tokio::test]
+async fn guest_channel_mtls_negotiates_x25519_mlkem768() {
+    let fixture = Fixture::new();
+    let target = fixture.lease("lease-pqc", "sandbox-pqc");
+    let (bundle, credential) = fixture.issue(&target).into_parts();
+    let server_name = ServerName::try_from(bundle.binding_name().to_owned()).expect("name");
+    let address = fixture.guest(bundle).await;
+
+    let provider = tahiti_tls::crypto_provider();
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(credential.authority_certificate.clone())
+        .expect("root");
+    let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+        Arc::new(roots),
+        provider.clone(),
+    )
+    .build()
+    .expect("verifier");
+    let config = tahiti_tls::client_config_builder_with_details(
+        provider,
+        Arc::new(ClockTimeProvider::new(Arc::new(fixture.clock.clone()))),
+    )
+    .expect("tls13")
+    .with_webpki_verifier(verifier)
+    .with_client_auth_cert(
+        vec![credential.certificate.clone()],
+        PrivateKeyDer::Pkcs8(credential.private_key.clone_key()),
+    )
+    .expect("client auth");
+
+    let tcp = TcpStream::connect(address).await.expect("connect");
+    let tls = TlsConnector::from(Arc::new(config))
+        .connect(server_name, tcp)
+        .await
+        .expect("guest mTLS handshake");
+    assert_eq!(
+        tls.get_ref().1.protocol_version(),
+        Some(rustls::ProtocolVersion::TLSv1_3)
+    );
+    assert_eq!(
+        tls.get_ref()
+            .1
+            .negotiated_key_exchange_group()
+            .map(rustls::crypto::SupportedKxGroup::name),
+        Some(rustls::NamedGroup::X25519MLKEM768),
+        "guest channel mTLS must negotiate X25519MLKEM768"
+    );
+}

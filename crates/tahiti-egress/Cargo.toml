@@ -20,20 +20,20 @@ http = "1.5.0"
 http-body-util = "0.1.5"
 hyper = { version = "1.12.0", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1.21", features = ["tokio"] }
-rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws-lc-rs", "std"] }
 rustls-native-certs = "0.8.5"
 rustls-pki-types = { version = "1.16.0", features = ["std"] }
-rustls-webpki = { version = "0.103.17", default-features = false, features = ["ring", "std"] }
+rustls-webpki = { version = "0.103.17", default-features = false, features = ["aws-lc-rs", "std"] }
 socket2 = { version = "0.6.5", features = ["all"] }
 tahiti-auth = { version = "0.1.0", path = "../tahiti-auth" }
 tahiti-guest-channel = { version = "0.1.0", path = "../tahiti-guest-channel" }
 tahiti-manager = { version = "0.1.0", path = "../tahiti-manager" }
 tahiti-tls = { version = "0.1.0", path = "../tahiti-tls" }
 tokio = { version = "1.48.0", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
-tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws-lc-rs"] }
 
 [dev-dependencies]
-rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem", "ring"] }
+rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }
 tahiti-protocol = { version = "0.1.0", path = "../tahiti-protocol" }
 
 [lints]

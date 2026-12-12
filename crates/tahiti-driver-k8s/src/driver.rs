@@ -88,6 +88,7 @@ impl KubernetesSandboxDriver {
         config: &KubernetesDriverConfig,
         audit: Arc<dyn RuntimeAuditSink>,
     ) -> Result<Self, DriverError> {
+        tahiti_tls::install_default_provider();
         let client = Client::try_default()
             .await
             .map_err(|_error| DriverError::internal())?;

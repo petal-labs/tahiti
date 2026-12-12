@@ -55,10 +55,12 @@ grep -Fq 'name: Authenticated guest channel' "${ROOT_DIR}/.github/workflows/ci.y
 grep -Fq 'cargo test -p tahiti-guest-channel --all-targets' \
   "${ROOT_DIR}/.github/workflows/ci.yml" || fail 'guest channel tests are missing from CI'
 
-if grep -R -Eq 'aws_lc_rs|aws-lc-rs|tls12' \
+if grep -R -Eq '"ring"|tls12' \
   "${ROOT_DIR}/crates/tahiti-guest-channel/Cargo.toml"; then
-  fail 'guest channel enables an unreviewed crypto backend or TLS 1.2'
+  fail 'guest channel enables deprecated ring backend or TLS 1.2'
 fi
+grep -Fq 'aws-lc-rs' "${ROOT_DIR}/crates/tahiti-guest-channel/Cargo.toml" ||
+  fail 'guest channel does not use reviewed aws-lc-rs backend'
 if grep -R -Eq 'println!|dbg!|tracing::|log::' "${ROOT_DIR}/crates/tahiti-guest-channel/src"; then
   fail 'guest channel boundary emits potentially sensitive logs or traces'
 fi
