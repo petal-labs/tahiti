@@ -1,0 +1,58 @@
+name: Base image CA freshness
+
+on:
+  schedule:
+    # Weekly on Mondays at 06:00 UTC so pinned distroless CA roots never drift
+    # past the 30-day freshness window (#216).
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check-distroless-ca-freshness:
+    name: Check distroless base image freshness
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Compare pinned distroless digest with upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          readonly CONTAINERFILE="deploy/images/tahiti/Containerfile"
+          readonly BASE_REF="gcr.io/distroless/cc-debian12:nonroot"
+          readonly MAX_AGE_DAYS=30
+
+          pinned="$(sed -n 's|^FROM gcr\.io/distroless/cc-debian12:nonroot@\(sha256:[0-9a-f]\{64\}\).*|\1|p' "${CONTAINERFILE}")"
+          if [[ -z "${pinned}" ]]; then
+            echo "error: could not parse pinned distroless digest from ${CONTAINERFILE}" >&2
+            exit 1
+          fi
+
+          upstream="$(docker buildx imagetools inspect "${BASE_REF}" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+          echo "Pinned distroless digest:   ${pinned}"
+          echo "Upstream distroless digest: ${upstream}"
+
+          if [[ "${pinned}" == "${upstream}" ]]; then
+            echo "Distroless base image digest is up to date."
+            exit 0
+          fi
+
+          # Check age of the last commit that touched the Containerfile against
+          # the 30-day CA freshness window. Updates go through a reviewed PR so
+          # release builds and Key Vault attestation stay intact.
+          last_updated_epoch="$(git log -1 --format=%ct -- "${CONTAINERFILE}")"
+          now_epoch="$(date +%s)"
+          age_days="$(( (now_epoch - last_updated_epoch) / 86400 ))"
+          echo "Containerfile last updated ${age_days} day(s) ago (max freshness window: ${MAX_AGE_DAYS}d)."
+          echo "::warning::Newer ${BASE_REF} digest available (${upstream}); open a PR updating ${CONTAINERFILE} and re-run release attestation."
+          if (( age_days > MAX_AGE_DAYS )); then
+            echo "error: pinned distroless base image is ${age_days} days old (> ${MAX_AGE_DAYS}d) and behind ${upstream}" >&2
+            exit 1
+          fi
