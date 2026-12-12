@@ -503,17 +503,23 @@ fn key_exchange_policy_classical_omits_hybrid_and_hybrid_offers_it_first() {
 
 #[test]
 fn generated_keys_and_certificates_match_key_algorithm_constant() {
+    assert_eq!(
+        KEY_ALGORITHM,
+        &rcgen::PKCS_ECDSA_P384_SHA384,
+        "KEY_ALGORITHM must stay explicitly pinned to PKCS_ECDSA_P384_SHA384"
+    );
+
     let key = generate_key_pair().expect("generate key");
     assert_eq!(key.algorithm(), KEY_ALGORITHM);
 
     let pki = TestPki::generate();
-    for cert_der in [&pki.ca_der, &pki.server_cert] {
+    for cert_der in [&pki.ca_der, &pki.server_cert, &pki.client_cert] {
         let (_, cert) =
             x509_parser::certificate::X509Certificate::from_der(cert_der.as_ref()).expect("x509");
         assert_eq!(
             cert.signature_algorithm.algorithm,
-            oid_registry::OID_SIG_ECDSA_WITH_SHA256,
-            "certificate signature algorithm must match KEY_ALGORITHM (ECDSA P-256 / SHA-256)"
+            oid_registry::OID_SIG_ECDSA_WITH_SHA384,
+            "certificate signature algorithm must match KEY_ALGORITHM (ECDSA P-384 / SHA-384)"
         );
         let spki = cert.public_key();
         assert_eq!(
@@ -530,13 +536,57 @@ fn generated_keys_and_certificates_match_key_algorithm_constant() {
             .expect("curve OID");
         assert_eq!(
             curve_oid,
-            oid_registry::OID_EC_P256,
-            "certificate SPKI curve must match KEY_ALGORITHM (P-256)"
+            oid_registry::OID_NIST_EC_P384,
+            "certificate SPKI curve must match KEY_ALGORITHM (P-384)"
         );
     }
 
     // Smoke-check default client_config_builder compiles and uses TlsPolicy::INTERNAL.
     let _ = client_config_builder().expect("client builder");
+}
+
+#[test]
+fn key_algorithm_constant_and_generate_for_do_not_diverge() {
+    // Compare tahiti_tls::generate_key_pair() directly against
+    // rcgen::KeyPair::generate_for(KEY_ALGORITHM) and inspect the actual
+    // encoded certificate SPKI + signature OIDs so an rcgen upgrade cannot
+    // silently diverge from KEY_ALGORITHM.
+    let via_helper = generate_key_pair().expect("helper key");
+    let via_direct = rcgen::KeyPair::generate_for(KEY_ALGORITHM).expect("direct key");
+    assert_eq!(via_helper.algorithm(), KEY_ALGORITHM);
+    assert_eq!(via_direct.algorithm(), KEY_ALGORITHM);
+    assert_eq!(via_helper.algorithm(), via_direct.algorithm());
+
+    let params = CertificateParams::new(vec!["check.tahiti.internal".to_owned()]).expect("params");
+    let helper_cert = params.self_signed(&via_helper).expect("self-sign helper");
+    let direct_cert = params.self_signed(&via_direct).expect("self-sign direct");
+
+    for cert_der in [helper_cert.der(), direct_cert.der()] {
+        let (_, parsed) =
+            x509_parser::certificate::X509Certificate::from_der(cert_der.as_ref()).expect("x509");
+        assert_eq!(
+            parsed.signature_algorithm.algorithm,
+            oid_registry::OID_SIG_ECDSA_WITH_SHA384,
+            "signature OID must match KEY_ALGORITHM (ecdsa-with-SHA384)"
+        );
+        let spki = parsed.public_key();
+        assert_eq!(
+            spki.algorithm.algorithm,
+            oid_registry::OID_KEY_TYPE_EC_PUBLIC_KEY
+        );
+        let curve = spki
+            .algorithm
+            .parameters
+            .as_ref()
+            .expect("curve parameters")
+            .as_oid()
+            .expect("curve OID");
+        assert_eq!(
+            curve,
+            oid_registry::OID_NIST_EC_P384,
+            "SPKI curve OID must match KEY_ALGORITHM (secp384r1 / P-384)"
+        );
+    }
 }
 
 #[test]

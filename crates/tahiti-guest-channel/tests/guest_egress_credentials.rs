@@ -364,3 +364,89 @@ fn a_bundle_without_egress_names_no_proxy_or_interception_authority() {
     json["egress_proxy"] = serde_json::Value::String("10.244.0.20:8444".to_owned());
     assert!(GuestBundle::from_json(&serde_json::to_vec(&json).expect("encode")).is_err());
 }
+
+fn assert_p384_sha384_cert(label: &str, der: &[u8]) {
+    use x509_parser::{oid_registry, prelude::FromDer as _};
+
+    let (_, cert) =
+        x509_parser::certificate::X509Certificate::from_der(der).expect("parse X.509 certificate");
+    assert_eq!(
+        cert.signature_algorithm.algorithm,
+        oid_registry::OID_SIG_ECDSA_WITH_SHA384,
+        "{label}: signature algorithm must match KEY_ALGORITHM (ECDSA SHA-384)"
+    );
+    let spki = cert.public_key();
+    assert_eq!(
+        spki.algorithm.algorithm,
+        oid_registry::OID_KEY_TYPE_EC_PUBLIC_KEY,
+        "{label}: SPKI must be an EC public key"
+    );
+    let curve = spki
+        .algorithm
+        .parameters
+        .as_ref()
+        .expect("EC curve parameters")
+        .as_oid()
+        .expect("curve OID");
+    assert_eq!(
+        curve,
+        oid_registry::OID_NIST_EC_P384,
+        "{label}: SPKI curve must match KEY_ALGORITHM (P-384)"
+    );
+}
+
+#[test]
+fn issued_authorities_and_leaves_use_pinned_p384_key_algorithm() {
+    use rustls_pki_types::{CertificateDer, pem::PemObject as _};
+
+    let fixture = fixture();
+    let proxy_identity = fixture
+        .issuer
+        .issue_proxy_identity()
+        .expect("proxy identity");
+    let issued = fixture
+        .issuer
+        .issue_with(
+            &fixture.manager,
+            &fixture.owner,
+            &fixture.target,
+            IssueOptions { egress: true },
+        )
+        .expect("issue with egress");
+    let grant = issued.egress_grant().expect("grant").clone();
+    let (bundle, manager_credential) = issued.into_parts();
+    let egress_identity = bundle.egress_identity().expect("egress identity");
+    let (manager_leaf, _manager_key) = manager_credential.client_identity();
+    let (interception_leaf, _interception_key) = grant
+        .mint_interception_leaf("mirror.example.com", NOW_MS / 1_000)
+        .expect("mint interception leaf");
+
+    let bundle_bytes = bundle.to_json().expect("bundle json");
+    assert!(
+        bundle_bytes.len() <= tahiti_guest_channel::MAX_BUNDLE_BYTES,
+        "P-384 bundle ({} bytes) must fit within MAX_BUNDLE_BYTES",
+        bundle_bytes.len()
+    );
+    let bundle_json: serde_json::Value = serde_json::from_slice(&bundle_bytes).expect("json");
+    let guest_leaf_pem = bundle_json["certificate_pem"]
+        .as_str()
+        .expect("guest leaf pem");
+    let guest_leaf = CertificateDer::from_pem_slice(guest_leaf_pem.as_bytes()).expect("guest der");
+
+    // Verify all four minting sites:
+    // 1. Guest-channel CA (issuer.rs)
+    assert_p384_sha384_cert("guest-channel CA", egress_identity.authority().as_ref());
+    assert_p384_sha384_cert("proxy-view CA", proxy_identity.authority().as_ref());
+    // 2. Guest-channel / manager / egress / proxy leaves (issuer.rs)
+    assert_p384_sha384_cert("guest server leaf", guest_leaf.as_ref());
+    assert_p384_sha384_cert("manager client leaf", manager_leaf.as_ref());
+    assert_p384_sha384_cert("guest egress leaf", egress_identity.certificate().as_ref());
+    assert_p384_sha384_cert("proxy server leaf", proxy_identity.certificate().as_ref());
+    // 3. Per-lease interception CA (egress.rs)
+    assert_p384_sha384_cert(
+        "interception CA",
+        egress_identity.interception_authority().as_ref(),
+    );
+    // 4. Minted interception leaf (egress.rs)
+    assert_p384_sha384_cert("interception leaf", interception_leaf.as_ref());
+}

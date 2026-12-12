@@ -34,6 +34,7 @@ zeroize = "1.9.1"
 
 [dev-dependencies]
 tahiti-driver = { version = "0.1.0", path = "../tahiti-driver" }
+x509-parser = "0.18.1"
 
 [lints]
 workspace = true
