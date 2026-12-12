@@ -32,9 +32,9 @@ Forward these files with your standard cluster log shipper (for example, Fluent 
 
 ### Reload Policy Without Downtime
 
-You can update `identities`, per-identity `egress` rules, `egress.upstream_tls`, and `allowed_images` while `tahiti` runs:
+You can update `identities`, per-identity `egress` rules, `egress.upstream_tls`, `egress.roots`, and `allowed_images` while `tahiti` runs:
 
-1. Update `config.json` (or `ConfigMap/tahiti-config`).
+1. Update `config.json` (or `ConfigMap/tahiti-config`) and/or the mounted `egress.roots` Secret (`tahiti-egress-roots`).
 2. Send `SIGHUP`:
 
 ```sh
@@ -43,7 +43,7 @@ kubectl -n tahiti-system exec deployment/tahiti -- kill -HUP 1
 
 3. Check the structured JSON log to confirm reload succeeded.
 
-Active leases are not interrupted. If validation fails, `tahiti` rejects the change and keeps the previous policy.
+Active leases are not interrupted. If validation fails (including a missing, empty, oversized, or malformed `egress.roots` file), `tahiti` rejects the change and keeps the previous policy and trust store.
 
 ### Egress Upstream Hybrid PQC Telemetry and Classical Fallback
 
@@ -85,6 +85,45 @@ kubectl -n tahiti-system rollout restart deployment/tahiti
 ```
 
 The in-process egress proxy rotates its internal leaf certificate automatically every 5 minutes (`PROXY_ROTATION_INTERVAL`). Per-lease guest channel certificates expire with each lease.
+
+### Refresh Egress Upstream CA Roots
+
+Public internet sites are rotating CA chains ahead of browser and OS root-program changes (including Chrome's 2027-03-15 P-256 CA cutoff). This procedure covers **public** CA chains verified by the egress proxy on upstream connections; Tahiti's own ephemeral internal CAs (guest-channel CA and per-lease interception CAs) never chain to a public root and are unaffected.
+
+**Freshness policy:** Keep the egress upstream CA bundle no older than **30 days** (matching the 30-day release scan age; `MAX_TRUST_BUNDLE_AGE_DAYS = 30`). Refresh weekly on a 7-day cadence so unexpected CA additions or removals propagate well ahead of the 30-day ceiling.
+
+**Recommended method (Secret mount + `SIGHUP`, zero downtime and preserves image attestation):**
+
+The Helm chart mounts `Secret/tahiti-egress-roots` at `/etc/tahiti-egress/roots.pem` (`egress.roots`). Because `tahiti` reloads `egress.roots` atomically on `SIGHUP`, refreshing this Secret never interrupts active leases and never changes the digest-pinned control-plane container image (preserving Key Vault / release image attestation):
+
+1. Run a weekly cluster `CronJob` (or GitOps sync) that fetches a verified public CA bundle (such as the Mozilla CA bundle), validates PEM syntax and non-zero root count, updates `Secret/tahiti-egress-roots` (`roots.pem`), waits for kubelet Secret projection, and triggers `SIGHUP`:
+   ```sh
+   kubectl -n tahiti-system create secret generic tahiti-egress-roots \
+     --from-file=roots.pem=/path/to/verified-cacert.pem \
+     --dry-run=client -o yaml | kubectl apply -f -
+   # After kubelet projects the updated Secret into /etc/tahiti-egress/roots.pem:
+   kubectl -n tahiti-system exec deployment/tahiti -- kill -HUP 1
+   ```
+2. Restrict RBAC write access to `Secret/tahiti-egress-roots` to the refresh automation and cluster security admins only, and keep Kubernetes audit logging enabled on Secret mutations (adding roots broadens upstream TLS trust).
+
+**Base-image freshness check (for image-embedded `/etc/ssl/certs/ca-certificates.crt`):**
+
+Deployments pointing `egress.roots` at the distroless image's `/etc/ssl/certs/ca-certificates.crt` do not pick up OS root updates until the pinned `gcr.io/distroless/cc-debian12:nonroot@sha256:...` digest in `deploy/images/tahiti/Containerfile` is rebuilt. `.github/workflows/base-image-freshness.yml` runs weekly (`cron: '0 6 * * 1'`) to detect upstream distroless updates and fail if the pinned base image ages past 30 days, so every digest update flows through a reviewed PR, full CI, and release re-attestation without breaking Key Vault trust policies.
+
+**Monitoring and alerting on trust-bundle age:**
+
+- On startup and every `SIGHUP` reload, `tahiti` emits a non-sensitive structured JSON log event (`"egress upstream CA trust bundle active"`) containing `root_count`, `newest_root_not_before_unix_seconds`, and `bundle_age_days`, plus a `WARN` log whenever `bundle_age_days > 30`.
+- `tahiti doctor --config /etc/tahiti/config.json --json` reports `root_count`, `bundle_age_days`, and `newest notBefore` in the `egress` check, returning `warn` past 30 days and `fail` if the bundle is unreadable or malformed.
+- Alert if `bundle_age_days > 30` or if `SIGHUP` logs `"rejected runtime policy reload"`.
+
+**Emergency override:**
+
+If a critical public upstream rotates to a newly issued root before the next weekly refresh:
+
+1. Obtain the verified root PEM from the CA's official repository and append it to the current verified bundle (keeping the file under 1 MiB).
+2. Update `Secret/tahiti-egress-roots` through your audited change path and send `SIGHUP` (`kubectl -n tahiti-system exec deployment/tahiti -- kill -HUP 1`).
+3. Confirm the reload log shows the incremented `root_count` and `bundle_age_days: 0`; if the file was malformed, `tahiti` rejects it fail-closed and retains the previous bundle.
+4. Remove the ad-hoc addition once the root lands in the standard upstream bundle.
 
 ## Fault Recovery
 

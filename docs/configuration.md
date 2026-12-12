@@ -84,6 +84,7 @@ Tahiti reloads these sections atomically on `SIGHUP` without dropping active lea
 - `identities` (including per-identity `egress` rules)
 - `allowed_images`
 - `egress.upstream_tls` (default `kx` and per-destination `overrides`)
+- `egress.roots` (PEM CA bundle up to 1 MiB; malformed or empty bundles are rejected fail-closed, keeping the previous trust store intact, and non-sensitive `root_count` / `newest_root_not_before_unix_seconds` / `bundle_age_days` metadata is logged)
 
 Other fields (`listen`, `tls`, `state`, `audit`, `kubernetes`, `operators`) require a service restart. If the updated file fails validation, Tahiti logs a structured error and keeps the previous policy.
 

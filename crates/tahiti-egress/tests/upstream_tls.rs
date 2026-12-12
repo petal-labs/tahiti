@@ -452,3 +452,87 @@ async fn size_limited_upstream_fails_attributably_under_hybrid_and_succeeds_with
         sizes[1]
     );
 }
+
+#[tokio::test]
+async fn upstream_roots_reload_trusts_new_ca_fails_closed_without_it_and_rejects_empty() {
+    // Upstream chains to its own fresh CA (`upstream.root`).
+    let harness = SizeLimitedHarness::start(65_535).await;
+
+    // 1. Replace trust store with an unrelated CA: connection fails closed.
+    let unrelated_key = tahiti_tls::generate_key_pair().expect("key");
+    let mut unrelated_params = rcgen::CertificateParams::default();
+    unrelated_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    unrelated_params.key_usages = vec![
+        rcgen::KeyUsagePurpose::KeyCertSign,
+        rcgen::KeyUsagePurpose::DigitalSignature,
+    ];
+    let unrelated_ca = unrelated_params.self_signed(&unrelated_key).expect("ca");
+    let mut unrelated_roots = RootCertStore::empty();
+    unrelated_roots
+        .add(unrelated_ca.der().clone())
+        .expect("root");
+    harness
+        .proxy
+        .replace_upstream_roots(unrelated_roots)
+        .expect("replace with unrelated CA");
+
+    let err = harness
+        .client
+        .connect(harness.proxy_addr, "mirror.example.com:443")
+        .await
+        .expect_err("upstream chaining to untrusted CA must fail closed");
+    assert_eq!(err.code(), EgressClientErrorCode::Unavailable);
+    let failed = harness
+        .audit
+        .events()
+        .into_iter()
+        .rfind(|e| e.decision() == EgressDecision::UpstreamFailed)
+        .expect("UpstreamFailed audit event");
+    assert_eq!(
+        failed
+            .upstream_tls()
+            .and_then(tahiti_egress::UpstreamTlsTelemetry::failure_reason),
+        Some(UpstreamFailureReason::TlsHandshakeFailed)
+    );
+
+    // 2. Empty RootCertStore is rejected and keeps the active trust store intact.
+    assert!(
+        harness
+            .proxy
+            .replace_upstream_roots(RootCertStore::empty())
+            .is_err(),
+        "empty root store must be rejected"
+    );
+    assert!(
+        harness
+            .client
+            .connect(harness.proxy_addr, "mirror.example.com:443")
+            .await
+            .is_err(),
+        "rejected empty reload must leave prior trust store active"
+    );
+
+    // 3. Reloading the upstream's custom CA live allows connections without restart.
+    let mut updated_roots = RootCertStore::empty();
+    updated_roots
+        .add(harness.upstream.root.clone())
+        .expect("upstream root");
+    harness
+        .proxy
+        .replace_upstream_roots(updated_roots)
+        .expect("replace with upstream CA");
+
+    let tunnel = harness
+        .client
+        .connect(harness.proxy_addr, "mirror.example.com:443")
+        .await
+        .expect("reloaded custom CA must verify upstream");
+    let mut session = Https::open(
+        tunnel,
+        &harness.identity,
+        "mirror.example.com",
+        &harness.clock,
+    )
+    .await;
+    assert_eq!(session.get("/ok").await.expect("get").body, "ok");
+}

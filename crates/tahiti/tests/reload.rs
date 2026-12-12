@@ -329,3 +329,100 @@ async fn reloading_egress_upstream_tls_updates_live_and_rejects_invalid_config()
     assert_eq!(other.key_exchange, KeyExchangePolicy::Classical);
     assert!(!other.override_applied);
 }
+
+#[tokio::test]
+async fn reloading_egress_roots_updates_live_rejects_malformed_and_tracks_metadata() {
+    let dir = TempDir::new("reload-egress-roots");
+    let pki_a = Pki::new();
+    let pki_b = Pki::new();
+    let mut doc = config_document(&dir, &pki_a);
+    let roots_path = dir.join("roots.pem");
+    std::fs::write(&roots_path, pki_a.root_pem()).expect("roots pem");
+    doc["egress"] = json!({
+        "listen": "127.0.0.1:8444",
+        "roots": roots_path,
+        "audit": dir.join("egress.jsonl"),
+    });
+    let config_path = dir.join("config.json");
+    std::fs::write(&config_path, serde_json::to_vec(&doc).expect("json")).expect("write");
+
+    let mut initial = ServiceConfig::load(&config_path).expect("initial config");
+    initial.advertise_egress_at("127.0.0.1".parse().expect("ip"));
+    let prepared = prepare(
+        initial,
+        Arc::new(TestBackend::default()),
+        Arc::new(NoGuestHelper),
+        None,
+        None,
+    )
+    .await
+    .expect("prepared");
+    let reloader = prepared.reloader();
+    let egress = prepared.egress.as_ref().expect("egress");
+
+    // Initial metadata reflects 1 loaded root and a fresh bundle.
+    let initial_meta = egress.roots_metadata();
+    assert_eq!(initial_meta.root_count, 1);
+    assert!(initial_meta.newest_not_before_unix_seconds.is_some());
+    assert_eq!(initial_meta.bundle_age_days, Some(0));
+
+    // Malformed, empty, or partially corrupted roots files are rejected and
+    // leave the previous bundle and metadata intact.
+    let partial_corrupt = format!(
+        "{}\n-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+        pki_a.root_pem()
+    );
+    for malformed in [
+        "",
+        "not a pem certificate",
+        "-----BEGIN CERTIFICATE-----\n!!!invalid-base64!!!\n-----END CERTIFICATE-----\n",
+        "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+        partial_corrupt.as_str(),
+    ] {
+        std::fs::write(&roots_path, malformed).expect("write malformed");
+        assert_eq!(
+            reloader.reload_from_file(&config_path),
+            Err(StartupError::Configuration)
+        );
+        assert_eq!(
+            egress.roots_metadata(),
+            initial_meta,
+            "rejected reload must keep previous trust bundle metadata"
+        );
+    }
+
+    // Valid updated bundle with two roots reloads atomically without restart.
+    let combined = format!("{}\n{}", pki_a.root_pem(), pki_b.root_pem());
+    std::fs::write(&roots_path, &combined).expect("write combined roots");
+    reloader
+        .reload_from_file(&config_path)
+        .expect("valid roots reload");
+
+    let updated_meta = egress.roots_metadata();
+    assert_eq!(updated_meta.root_count, 2);
+    assert!(updated_meta.newest_not_before_unix_seconds.is_some());
+    assert_eq!(updated_meta.bundle_age_days, Some(0));
+
+    // Release the exclusive state lock before running offline `tahiti doctor`.
+    drop(reloader);
+    drop(prepared);
+
+    // Offline `tahiti doctor` surfaces the root count and bundle age.
+    let report = tahiti::diagnose(&config_path, true).await;
+    assert!(report.passed, "doctor should pass on valid roots: {report}");
+    let egress_check = report
+        .checks
+        .iter()
+        .find(|check| check.name == "egress")
+        .expect("egress check");
+    assert!(
+        egress_check.detail.contains("2 root(s)"),
+        "doctor detail should report root count: {}",
+        egress_check.detail
+    );
+    assert!(
+        egress_check.detail.contains("age 0d"),
+        "doctor detail should report bundle age: {}",
+        egress_check.detail
+    );
+}

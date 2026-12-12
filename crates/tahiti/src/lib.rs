@@ -53,7 +53,8 @@ pub use service::{
     MAX_ACTIVE_EXECS, MAX_REAPS_PER_PASS, PreflightFuture, SandboxBackend, Service, ServiceParts,
 };
 pub use startup::{
-    PROXY_ROTATION_INTERVAL, PolicyReloader, Prepared, PreparedEgress, StartupError, prepare,
+    MAX_TRUST_BUNDLE_AGE_DAYS, PROXY_ROTATION_INTERVAL, PolicyReloader, Prepared, PreparedEgress,
+    StartupError, TrustBundleMetadata, prepare,
 };
 pub use volumes::{
     LifecycleFuture, ManagedVolumes, VolumeFuture, VolumeLifecycleError, VolumeMountError,

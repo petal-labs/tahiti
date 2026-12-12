@@ -214,9 +214,10 @@ async fn serve(path: PathBuf) -> Result<(), Failure> {
     Ok(())
 }
 
-/// Reloads identity bindings, `allowed_images`, and egress rules on `SIGHUP`
-/// without disrupting active leases (#204). Invalid configs are rejected and
-/// leave the previous policy intact.
+/// Reloads identity bindings, `allowed_images`, egress rules,
+/// `egress.upstream_tls`, and `egress.roots` on `SIGHUP` without disrupting
+/// active leases (#204, #214, #216). Invalid configs or malformed root bundles
+/// are rejected and leave the previous policy and trust store intact.
 async fn reload_on_sighup(
     path: PathBuf,
     reloader: PolicyReloader,

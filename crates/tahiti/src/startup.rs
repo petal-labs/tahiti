@@ -75,8 +75,25 @@ impl std::error::Error for StartupError {}
 /// How often the egress proxy's server certificate is replaced. It lives
 /// 15 minutes, so a failed rotation still leaves time for the next one.
 pub const PROXY_ROTATION_INTERVAL: Duration = Duration::from_secs(300);
+/// Maximum recommended age (in days) of the egress upstream CA trust bundle
+/// before operators are warned to refresh it (#216, aligned with the 30-day
+/// release scan age).
+pub const MAX_TRUST_BUNDLE_AGE_DAYS: u64 = 30;
 /// The largest file of destination roots the egress proxy reads.
 const MAX_ROOTS_BYTES: u64 = 1_048_576;
+
+/// Non-sensitive summary of the active egress upstream CA trust bundle (#216).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TrustBundleMetadata {
+    /// Number of valid CA root certificates loaded into the trust store.
+    pub root_count: usize,
+    /// Unix timestamp (seconds) of the newest loaded root certificate's `notBefore`.
+    pub newest_not_before_unix_seconds: Option<i64>,
+    /// File modification timestamp (Unix seconds) of the loaded bundle, if available.
+    pub file_modified_unix_seconds: Option<i64>,
+    /// Age of the trust bundle file in whole days relative to the current wall clock.
+    pub bundle_age_days: Option<u64>,
+}
 
 /// A service whose dependencies are all proven, ready to listen.
 pub struct Prepared {
@@ -96,15 +113,30 @@ pub struct PreparedEgress {
     pub listen: SocketAddr,
     /// Where guests reach it: the service pod's address and the listen port.
     pub advertised: SocketAddr,
+    roots_metadata: Arc<RwLock<TrustBundleMetadata>>,
+}
+
+impl PreparedEgress {
+    /// Returns non-sensitive metadata describing the active egress upstream
+    /// CA trust bundle (#216).
+    #[must_use]
+    pub fn roots_metadata(&self) -> TrustBundleMetadata {
+        *self
+            .roots_metadata
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// Live-reloadable handle for identity bindings, digest-pinned `allowed_images`,
-/// per-identity egress rules, and `egress.upstream_tls` policy (#204, #214).
+/// per-identity egress rules, `egress.upstream_tls` policy, and `egress.roots`
+/// (#204, #214, #216).
 #[derive(Clone)]
 pub struct PolicyReloader {
     service: Arc<Service<FileStateStore, SystemClock>>,
     egress_policy: Option<Arc<ReloadableDestinationPolicy>>,
     egress_proxy: Option<EgressProxy>,
+    egress_roots_metadata: Option<Arc<RwLock<TrustBundleMetadata>>>,
 }
 
 impl fmt::Debug for PolicyReloader {
@@ -114,15 +146,17 @@ impl fmt::Debug for PolicyReloader {
 }
 
 impl PolicyReloader {
-    /// Reloads identity bindings, `allowed_images`, egress allowlist rules, and
-    /// `egress.upstream_tls` from `path`. Any read, parse, or validation error
-    /// leaves the previous valid policy intact.
+    /// Reloads identity bindings, `allowed_images`, egress allowlist rules,
+    /// `egress.upstream_tls`, and `egress.roots` from `path`. Any read, parse,
+    /// or validation error leaves the previous valid policy and trust bundle
+    /// intact.
     ///
     /// # Errors
     ///
-    /// Returns [`StartupError::Configuration`] when the file cannot be read or
-    /// fails closed-schema validation, or [`StartupError::Internal`] when the
-    /// candidate identities violate operator/workload separation.
+    /// Returns [`StartupError::Configuration`] when the file or `egress.roots`
+    /// cannot be read or fails closed-schema validation, or
+    /// [`StartupError::Internal`] when the candidate identities violate
+    /// operator/workload separation.
     pub fn reload_from_file(&self, path: &Path) -> Result<(), StartupError> {
         let config = ServiceConfig::load(path).map_err(|_error| StartupError::Configuration)?;
         self.reload_from_config(config)
@@ -133,7 +167,8 @@ impl PolicyReloader {
     /// # Errors
     ///
     /// Returns [`StartupError::Configuration`] on invalid policy rules or
-    /// [`StartupError::Internal`] on operator/workload overlap.
+    /// malformed `egress.roots`, or [`StartupError::Internal`] on
+    /// operator/workload overlap.
     pub fn reload_from_config(&self, mut config: ServiceConfig) -> Result<(), StartupError> {
         let egress_principals: Vec<String> = config
             .egress()
@@ -154,6 +189,12 @@ impl PolicyReloader {
             }
             None => None,
         };
+        let next_roots = match (&self.egress_proxy, config.egress()) {
+            (Some(_), Some(settings)) => Some(
+                load_roots_with_metadata(settings.roots()).ok_or(StartupError::Configuration)?,
+            ),
+            _ => None,
+        };
         let next_upstream_tls = config
             .egress()
             .map_or_default(|settings| settings.upstream_tls().clone());
@@ -166,6 +207,15 @@ impl PolicyReloader {
             target.replace(next);
         }
         if let Some(proxy) = &self.egress_proxy {
+            if let Some((roots, metadata)) = next_roots {
+                proxy
+                    .replace_upstream_roots(roots)
+                    .map_err(|_error| StartupError::Configuration)?;
+                if let Some(slot) = &self.egress_roots_metadata {
+                    *slot.write().unwrap_or_else(PoisonError::into_inner) = metadata;
+                }
+                log_trust_bundle("reloaded", metadata);
+            }
             proxy.replace_upstream_tls(next_upstream_tls);
         }
         Ok(())
@@ -232,10 +282,11 @@ pub async fn prepare(
     let egress = match config.egress() {
         Some(settings) => {
             let advertised = settings.advertised().ok_or(StartupError::Configuration)?;
-            let roots = roots(settings.roots()).ok_or(StartupError::Configuration)?;
+            let (roots, roots_metadata) =
+                load_roots_with_metadata(settings.roots()).ok_or(StartupError::Configuration)?;
             let policy = ResolvingPolicy::new(settings.rules().to_vec(), Arc::new(SystemResolver))
                 .map_err(|_error| StartupError::Configuration)?;
-            Some((settings.listen(), advertised, roots, policy))
+            Some((settings.listen(), advertised, roots, roots_metadata, policy))
         }
         None => None,
     };
@@ -270,7 +321,7 @@ pub async fn prepare(
     };
     let service = with_operators(service, operators)?;
     let (egress, egress_policy) = match egress {
-        Some((listen, advertised, roots, policy)) => {
+        Some((listen, advertised, roots, roots_metadata, policy)) => {
             let identity = service
                 .proxy_identity()
                 .map_err(|_error| StartupError::Internal)?;
@@ -291,11 +342,13 @@ pub async fn prepare(
             service
                 .attach_egress(Arc::new(proxy.clone()) as Arc<dyn EgressGrants>, advertised)
                 .map_err(|_error| StartupError::Internal)?;
+            log_trust_bundle("loaded", roots_metadata);
             (
                 Some(PreparedEgress {
                     proxy,
                     listen,
                     advertised,
+                    roots_metadata: Arc::new(RwLock::new(roots_metadata)),
                 }),
                 Some(reloadable),
             )
@@ -403,13 +456,22 @@ fn with_operators<S: tahiti_manager::StateStore + 'static>(
     }
 }
 
-/// The destination roots in `path`: at least one certificate, nothing else.
-fn roots(path: &std::path::Path) -> Option<RootCertStore> {
-    use std::io::Read as _;
+/// Loads the destination roots in `path` and computes non-sensitive freshness
+/// metadata (#216). Fails closed if the file is unreadable, oversized, empty,
+/// or contains any malformed PEM/DER certificate block.
+pub(crate) fn load_roots_with_metadata(
+    path: &std::path::Path,
+) -> Option<(RootCertStore, TrustBundleMetadata)> {
+    use std::{
+        io::Read as _,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+    use x509_parser::prelude::FromDer as _;
+
+    let file = std::fs::File::open(path).ok()?;
+    let modified = file.metadata().ok().and_then(|meta| meta.modified().ok());
     let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .ok()?
-        .take(MAX_ROOTS_BYTES + 1)
+    file.take(MAX_ROOTS_BYTES + 1)
         .read_to_end(&mut bytes)
         .ok()?;
     if u64::try_from(bytes.len()).ok()? > MAX_ROOTS_BYTES {
@@ -418,21 +480,80 @@ fn roots(path: &std::path::Path) -> Option<RootCertStore> {
     let certificates: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&bytes)
         .collect::<Result<_, _>>()
         .ok()?;
+    if certificates.is_empty() {
+        return None;
+    }
+    let mut newest_not_before_unix_seconds: Option<i64> = None;
+    for der in &certificates {
+        let (_, parsed) = x509_parser::certificate::X509Certificate::from_der(der.as_ref()).ok()?;
+        let not_before = parsed.validity().not_before.timestamp();
+        newest_not_before_unix_seconds = Some(match newest_not_before_unix_seconds {
+            Some(current) => current.max(not_before),
+            None => not_before,
+        });
+    }
     let mut store = RootCertStore::empty();
-    let (added, _ignored) = store.add_parsable_certificates(certificates);
-    (added > 0).then_some(store)
+    let (added, ignored) = store.add_parsable_certificates(certificates);
+    if added == 0 || ignored > 0 {
+        return None;
+    }
+    let file_modified_unix_seconds = modified.and_then(|mtime| {
+        mtime
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|duration| i64::try_from(duration.as_secs()).ok())
+    });
+    let bundle_age_days = modified.map(|mtime| {
+        SystemTime::now()
+            .duration_since(mtime)
+            .map_or(0, |elapsed| elapsed.as_secs() / 86_400)
+    });
+    Some((
+        store,
+        TrustBundleMetadata {
+            root_count: added,
+            newest_not_before_unix_seconds,
+            file_modified_unix_seconds,
+            bundle_age_days,
+        },
+    ))
+}
+
+fn log_trust_bundle(action: &'static str, metadata: TrustBundleMetadata) {
+    tracing::info!(
+        action,
+        root_count = metadata.root_count,
+        newest_root_not_before_unix_seconds = metadata.newest_not_before_unix_seconds,
+        bundle_age_days = metadata.bundle_age_days,
+        "egress upstream CA trust bundle active"
+    );
+    if let Some(age_days) = metadata.bundle_age_days
+        && age_days > MAX_TRUST_BUNDLE_AGE_DAYS
+    {
+        tracing::warn!(
+            action,
+            root_count = metadata.root_count,
+            bundle_age_days = age_days,
+            max_trust_bundle_age_days = MAX_TRUST_BUNDLE_AGE_DAYS,
+            "egress upstream CA trust bundle exceeds recommended freshness window"
+        );
+    }
 }
 
 impl Prepared {
     /// Returns a cloneable handle that atomically reloads workload identities,
-    /// `allowed_images`, egress rules, and `egress.upstream_tls` without
-    /// restarting the service.
+    /// `allowed_images`, egress rules, `egress.upstream_tls`, and `egress.roots`
+    /// without restarting the service.
     #[must_use]
     pub fn reloader(&self) -> PolicyReloader {
         PolicyReloader {
             service: Arc::clone(&self.service),
             egress_policy: self.egress_policy.as_ref().map(Arc::clone),
             egress_proxy: self.egress.as_ref().map(|egress| egress.proxy.clone()),
+            egress_roots_metadata: self
+                .egress
+                .as_ref()
+                .map(|egress| Arc::clone(&egress.roots_metadata)),
         }
     }
 
@@ -489,6 +610,24 @@ async fn rotate_proxy_identity(
                 }
             }
             _changed = shutdown.changed() => return,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn system_ca_bundle_loads_with_metadata_when_present() {
+        let system_bundle = Path::new("/etc/ssl/certs/ca-certificates.crt");
+        if system_bundle.is_file() {
+            let (store, metadata) = load_roots_with_metadata(system_bundle)
+                .expect("system CA bundle must load cleanly with metadata");
+            assert!(!store.is_empty());
+            assert_eq!(metadata.root_count, store.len());
+            assert!(metadata.newest_not_before_unix_seconds.is_some());
+            assert!(metadata.bundle_age_days.is_some());
         }
     }
 }

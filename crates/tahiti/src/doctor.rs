@@ -10,8 +10,6 @@ use std::{fmt, io::Read as _, path::Path, sync::Arc};
 
 use k8s_openapi::api::core::v1::{Namespace, Node};
 use kube::{Api, Client, api::ListParams};
-use rustls::RootCertStore;
-use rustls_pki_types::{CertificateDer, pem::PemObject as _};
 use serde::Serialize;
 use tahiti_driver_k8s::{KubernetesDriverConfig, KubernetesSandboxDriver};
 use tahiti_egress::{ResolvingPolicy, SystemResolver};
@@ -24,7 +22,6 @@ use crate::{
 };
 
 const MAX_REFERENCE_KEY_BYTES: u64 = 4_096;
-const MAX_ROOTS_BYTES: u64 = 1_048_576;
 
 /// Outcome of one preflight check.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -280,32 +277,14 @@ fn check_egress(config: &ServiceConfig) -> DoctorCheck {
             detail: "egress proxy disabled".to_owned(),
         };
     };
-    let roots_ok = std::fs::File::open(egress.roots())
-        .ok()
-        .and_then(|file| {
-            let mut bytes = Vec::new();
-            file.take(MAX_ROOTS_BYTES + 1)
-                .read_to_end(&mut bytes)
-                .ok()?;
-            if bytes.len() as u64 > MAX_ROOTS_BYTES {
-                return None;
-            }
-            let certs = CertificateDer::pem_slice_iter(&bytes)
-                .collect::<Result<Vec<_>, _>>()
-                .ok()?;
-            let mut store = RootCertStore::empty();
-            let (added, _ignored) = store.add_parsable_certificates(certs);
-            (added > 0).then_some(())
-        })
-        .is_some();
-    if !roots_ok {
+    let Some((_store, metadata)) = crate::startup::load_roots_with_metadata(egress.roots()) else {
         return DoctorCheck {
             name: "egress",
             status: DoctorStatus::Fail,
-            detail: "egress destination root CA bundle is unreadable or contains no valid roots"
+            detail: "egress destination root CA bundle is unreadable, malformed, or contains no valid roots"
                 .to_owned(),
         };
-    }
+    };
     if ResolvingPolicy::new(egress.rules().to_vec(), Arc::new(SystemResolver)).is_err() {
         return DoctorCheck {
             name: "egress",
@@ -313,13 +292,38 @@ fn check_egress(config: &ServiceConfig) -> DoctorCheck {
             detail: "egress allowlist rules failed validation".to_owned(),
         };
     }
+    let age_label = metadata
+        .bundle_age_days
+        .map_or_else(|| "unknown".to_owned(), |days| format!("{days}d"));
+    let newest_label = metadata
+        .newest_not_before_unix_seconds
+        .map_or_else(|| "unknown".to_owned(), |ts| ts.to_string());
+    let stale = metadata
+        .bundle_age_days
+        .is_some_and(|days| days > crate::MAX_TRUST_BUNDLE_AGE_DAYS);
+    let status = if stale {
+        DoctorStatus::Warn
+    } else {
+        DoctorStatus::Pass
+    };
+    let detail = if stale {
+        format!(
+            "egress roots ({} root(s), age {age_label} exceeds {}d freshness window, newest notBefore {newest_label}) and {} allowlist rule(s) verified",
+            metadata.root_count,
+            crate::MAX_TRUST_BUNDLE_AGE_DAYS,
+            egress.rules().len()
+        )
+    } else {
+        format!(
+            "egress roots ({} root(s), age {age_label}, newest notBefore {newest_label}) and {} allowlist rule(s) verified",
+            metadata.root_count,
+            egress.rules().len()
+        )
+    };
     DoctorCheck {
         name: "egress",
-        status: DoctorStatus::Pass,
-        detail: format!(
-            "egress roots and {} allowlist rule(s) verified",
-            egress.rules().len()
-        ),
+        status,
+        detail,
     }
 }
 

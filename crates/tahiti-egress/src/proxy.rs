@@ -80,6 +80,11 @@ pub struct EgressProxy {
     inner: Arc<Inner>,
 }
 
+struct UpstreamTlsConfigs {
+    hybrid: Arc<ClientConfig>,
+    classical: Arc<ClientConfig>,
+}
+
 pub(crate) struct Inner {
     config: RwLock<Arc<ServerConfig>>,
     authority: CertificateDer<'static>,
@@ -88,8 +93,7 @@ pub(crate) struct Inner {
     pub(crate) policy: Arc<dyn DestinationPolicy>,
     audit: Arc<dyn EgressAuditSink>,
     upstream: Arc<dyn UpstreamConnector>,
-    upstream_tls_hybrid: Arc<ClientConfig>,
-    upstream_tls_classical: Arc<ClientConfig>,
+    upstream_tls_configs: RwLock<Arc<UpstreamTlsConfigs>>,
     upstream_tls_policy: RwLock<Arc<UpstreamTlsPolicy>>,
     pub(crate) ledger: Arc<QuotaLedger>,
     next_tunnel: AtomicU64,
@@ -216,16 +220,7 @@ impl EgressProxy {
     ) -> Result<Self, EgressError> {
         let clock: Arc<dyn Clock> = Arc::new(clock);
         let config = server_config(identity, &clock)?;
-        let upstream_tls_hybrid = upstream_config(
-            &options.upstream_roots,
-            &clock,
-            tahiti_tls::KeyExchangePolicy::Hybrid,
-        )?;
-        let upstream_tls_classical = upstream_config(
-            &options.upstream_roots,
-            &clock,
-            tahiti_tls::KeyExchangePolicy::Classical,
-        )?;
+        let upstream_tls_configs = build_upstream_tls_configs(&options.upstream_roots, &clock)?;
         let upstream = options.upstream;
         let ledger = Arc::new(QuotaLedger::new(options.quotas));
         Ok(Self {
@@ -237,14 +232,35 @@ impl EgressProxy {
                 policy,
                 audit,
                 upstream,
-                upstream_tls_hybrid,
-                upstream_tls_classical,
+                upstream_tls_configs: RwLock::new(Arc::new(upstream_tls_configs)),
                 upstream_tls_policy: RwLock::new(Arc::new(options.upstream_tls)),
                 ledger,
                 next_tunnel: AtomicU64::new(1),
                 clock,
             }),
         })
+    }
+
+    /// Atomically replaces the upstream CA trust store used to verify public
+    /// destination certificates (#216). Active tunnels continue uninterrupted;
+    /// subsequent upstream handshakes verify against `roots`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidConfiguration` when `roots` is empty, leaving the
+    /// previous trust store intact.
+    pub fn replace_upstream_roots(&self, roots: RootCertStore) -> Result<(), EgressError> {
+        if roots.is_empty() {
+            return Err(EgressError::invalid_configuration());
+        }
+        let next = build_upstream_tls_configs(&Arc::new(roots), &self.inner.clock)?;
+        let mut guard = self
+            .inner
+            .upstream_tls_configs
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Arc::new(next);
+        Ok(())
     }
 
     /// Atomically replaces the upstream TLS key-exchange policy and
@@ -781,9 +797,15 @@ async fn connect_upstream(
     let Ok(server_name) = ServerName::try_from(target.name.clone()) else {
         return Err(failure(UpstreamFailureReason::TlsHandshakeFailed));
     };
+    let configs = Arc::clone(
+        &inner
+            .upstream_tls_configs
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
     let config = match resolved.key_exchange {
-        tahiti_tls::KeyExchangePolicy::Hybrid => Arc::clone(&inner.upstream_tls_hybrid),
-        tahiti_tls::KeyExchangePolicy::Classical => Arc::clone(&inner.upstream_tls_classical),
+        tahiti_tls::KeyExchangePolicy::Hybrid => Arc::clone(&configs.hybrid),
+        tahiti_tls::KeyExchangePolicy::Classical => Arc::clone(&configs.classical),
     };
     let deadline = tokio::time::Instant::now() + REQUEST_TIMEOUT;
     let Ok(Ok(stream)) =
@@ -850,6 +872,15 @@ fn classify_tls_failure(
         | std::io::ErrorKind::TimedOut => UpstreamFailureReason::HybridHandshakeFailed,
         _ => UpstreamFailureReason::TlsHandshakeFailed,
     }
+}
+
+fn build_upstream_tls_configs(
+    roots: &Arc<RootCertStore>,
+    clock: &Arc<dyn Clock>,
+) -> Result<UpstreamTlsConfigs, EgressError> {
+    let hybrid = upstream_config(roots, clock, tahiti_tls::KeyExchangePolicy::Hybrid)?;
+    let classical = upstream_config(roots, clock, tahiti_tls::KeyExchangePolicy::Classical)?;
+    Ok(UpstreamTlsConfigs { hybrid, classical })
 }
 
 fn upstream_config(
