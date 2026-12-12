@@ -35,7 +35,7 @@ assert_file docs/architecture.md
 assert_file scripts/test-bootstrap-gates.sh
 
 assert_contains Cargo.toml '^resolver = "3"$'
-for member in tahiti tahiti-auth tahiti-driver tahiti-driver-k8s tahiti-egress tahiti-guest-channel tahiti-manager tahiti-protocol tahiti-workspace; do
+for member in tahiti tahiti-auth tahiti-driver tahiti-driver-k8s tahiti-egress tahiti-guest-channel tahiti-manager tahiti-protocol tahiti-tls tahiti-workspace; do
   assert_contains Cargo.toml "\"crates/${member}\""
 done
 assert_contains Cargo.toml '^edition = "2024"$'

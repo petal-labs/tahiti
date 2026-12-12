@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+readonly ROOT_DIR
+
+fail() {
+  printf 'TLS policy contract failed: %s\n' "$1" >&2
+  exit 1
+}
+
+assert_file() {
+  [[ -f "${ROOT_DIR}/$1" ]] || fail "missing $1"
+}
+
+assert_contains() {
+  grep -Fq -- "$2" "${ROOT_DIR}/$1" || fail "$1 does not contain $2"
+}
+
+assert_file crates/tahiti-tls/Cargo.toml
+assert_file crates/tahiti-tls/src/lib.rs
+assert_file crates/tahiti-tls/tests/tls_policy.rs
+assert_file scripts/check-tls-features.sh
+assert_file docs/security.md
+
+# Single crypto_provider() boundary: crypto::ring or crypto::aws_lc_rs may
+# appear only inside crates/tahiti-tls/src/lib.rs.
+provider_hits="$(grep -R -l -E 'crypto::ring|crypto::aws_lc_rs' "${ROOT_DIR}/crates" || true)"
+if [[ "${provider_hits}" != "${ROOT_DIR}/crates/tahiti-tls/src/lib.rs" ]]; then
+  fail "crypto provider reference found outside crates/tahiti-tls/src/lib.rs: ${provider_hits}"
+fi
+
+# Every rustls ServerConfig/ClientConfig builder must go through tahiti-tls
+# and set TLS 1.3 explicitly; no implicit default protocol versions or
+# providerless builders anywhere in crates/.
+if grep -R -Eq 'with_safe_default_protocol_versions|(ServerConfig|ClientConfig)::builder\(' "${ROOT_DIR}/crates"; then
+  fail 'implicit protocol versions or providerless rustls config builder found in crates/'
+fi
+
+builder_hits="$(grep -R -l -E '(ServerConfig|ClientConfig)::builder_with_' "${ROOT_DIR}/crates" || true)"
+if [[ "${builder_hits}" != "${ROOT_DIR}/crates/tahiti-tls/src/lib.rs" ]]; then
+  fail "direct rustls builder_with_* call found outside crates/tahiti-tls/src/lib.rs: ${builder_hits}"
+fi
+
+# tahiti-tls enforces explicit TLS 1.3, 256-bit internal cipher suites,
+# explicit key-exchange policy, and pinned key algorithm.
+assert_contains crates/tahiti-tls/src/lib.rs 'builder_with_provider'
+assert_contains crates/tahiti-tls/src/lib.rs 'builder_with_details'
+assert_contains crates/tahiti-tls/src/lib.rs '&[&rustls::version::TLS13]'
+assert_contains crates/tahiti-tls/src/lib.rs 'CipherSuite::TLS13_AES_256_GCM_SHA384'
+assert_contains crates/tahiti-tls/src/lib.rs 'CipherSuite::TLS13_CHACHA20_POLY1305_SHA256'
+assert_contains crates/tahiti-tls/src/lib.rs 'pub static KEY_ALGORITHM'
+assert_contains crates/tahiti-tls/src/lib.rs 'pub enum KeyExchangePolicy'
+
+# tahiti-tls must never expose dangerous verifiers or log key material.
+if grep -R -Eq 'dangerous\(|println!|eprintln!|dbg!|tracing::|log::' "${ROOT_DIR}/crates/tahiti-tls/src"; then
+  fail 'crates/tahiti-tls/src contains dangerous() verifier or logging'
+fi
+
+# No Tahiti workspace manifest may enable rustls/tls12 directly.
+if grep -Eq 'tls12' "${ROOT_DIR}"/crates/*/Cargo.toml; then
+  fail 'a workspace Cargo.toml directly enables tls12'
+fi
+
+# CI and development docs must wire both the static contract and feature-tree check.
+assert_contains .github/workflows/ci.yml './tests/tls_policy_contract.sh'
+assert_contains .github/workflows/ci.yml './scripts/check-tls-features.sh'
+assert_contains docs/development.md './tests/tls_policy_contract.sh'
+assert_contains docs/development.md './scripts/check-tls-features.sh'
+
+printf 'TLS policy contract passed\n'

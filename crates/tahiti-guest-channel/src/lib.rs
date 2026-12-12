@@ -1,7 +1,5 @@
 //! Authenticated, lease-bound manager-to-guest channel and unprivileged guest helper.
 
-use std::sync::Arc;
-
 mod audit;
 mod binding;
 mod bundle;
@@ -52,7 +50,3 @@ pub use server::{CONNECTION_TIMEOUT, GuestServer, MAX_CONCURRENT_CONNECTIONS, WR
 pub use shim::{SHIM_FLAG, exec_shim_main};
 pub use startup::StartupEnvironment;
 pub use wire::{GuestHealth, MAX_FRAME_BYTES, MAX_REQUEST_FRAME_BYTES};
-
-fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
-}

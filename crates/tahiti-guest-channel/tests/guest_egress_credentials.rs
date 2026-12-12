@@ -164,7 +164,7 @@ fn each_egress_grant_has_its_own_interception_authority() {
     roots.add(authority).expect("root");
     let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
         std::sync::Arc::new(roots),
-        std::sync::Arc::new(rustls::crypto::ring::default_provider()),
+        tahiti_tls::crypto_provider(),
     )
     .build()
     .expect("verifier");
@@ -230,7 +230,7 @@ fn leaf_chains_to(
     roots.add(authority).expect("root");
     rustls::client::WebPkiServerVerifier::builder_with_provider(
         std::sync::Arc::new(roots),
-        std::sync::Arc::new(rustls::crypto::ring::default_provider()),
+        tahiti_tls::crypto_provider(),
     )
     .build()
     .expect("verifier")

@@ -24,7 +24,7 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::{Request, Response, StatusCode, body::Incoming, service::service_fn};
 use hyper_util::rt::TokioIo;
-use rustls::{ClientConfig, RootCertStore, ServerConfig};
+use rustls::RootCertStore;
 use rustls_pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use tahiti_auth::IdentityBinding;
 use tahiti_egress::{
@@ -232,7 +232,7 @@ fn write_owner_only(path: &Path, contents: &[u8]) -> Result<(), Failure> {
 /// HTTPS servers for the allowlisted names on both upstream addresses,
 /// signed by a fixture CA the proxy trusts.
 async fn start_upstreams(v4: IpAddr, v6: IpAddr) -> Result<RootCertStore, Failure> {
-    let authority_key = rcgen::KeyPair::generate()?;
+    let authority_key = tahiti_tls::generate_key_pair()?;
     let mut authority = rcgen::CertificateParams::default();
     authority.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
     authority.key_usages = vec![
@@ -241,10 +241,10 @@ async fn start_upstreams(v4: IpAddr, v6: IpAddr) -> Result<RootCertStore, Failur
     ];
     let authority_certificate = authority.self_signed(&authority_key)?;
     let issuer = rcgen::Issuer::new(authority, authority_key);
-    let leaf_key = rcgen::KeyPair::generate()?;
+    let leaf_key = tahiti_tls::generate_key_pair()?;
     let names: Vec<String> = ALLOWED.iter().map(|name| (*name).to_owned()).collect();
     let leaf = rcgen::CertificateParams::new(names)?.signed_by(&leaf_key, &issuer)?;
-    let mut config = ServerConfig::builder()
+    let mut config = tahiti_tls::server_config_builder()?
         .with_no_client_auth()
         .with_single_cert(
             vec![leaf.der().clone()],
@@ -313,7 +313,7 @@ impl Session {
             .map_err(|error| format!("connect: {error}"))?;
         let mut roots = RootCertStore::empty();
         roots.add(identity.interception_authority().clone())?;
-        let mut config = ClientConfig::builder()
+        let mut config = tahiti_tls::client_config_builder()?
             .with_root_certificates(roots)
             .with_no_client_auth();
         config.alpn_protocols = vec![b"http/1.1".to_vec()];

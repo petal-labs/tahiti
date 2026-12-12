@@ -15,7 +15,7 @@ use bytes::Bytes;
 use http_body_util::{BodyExt as _, Full};
 use hyper::Request;
 use hyper_util::rt::TokioIo;
-use rustls::{ClientConfig, RootCertStore};
+use rustls::RootCertStore;
 use rustls_pki_types::{CertificateDer, ServerName, pem::PemObject as _};
 use support::{Fixture, LEASE_MS, NOW_MS};
 use tahiti_egress::EgressDecision;
@@ -99,11 +99,10 @@ async fn get(
     .expect("pem");
     let mut roots = RootCertStore::empty();
     roots.add(authority).expect("root");
-    let mut config = ClientConfig::builder_with_details(
-        Arc::new(rustls::crypto::ring::default_provider()),
+    let mut config = tahiti_tls::client_config_builder_with_details(
+        tahiti_tls::crypto_provider(),
         Arc::new(ClockTimeProvider::new(Arc::new(clock.clone()))),
     )
-    .with_safe_default_protocol_versions()
     .expect("versions")
     .with_root_certificates(roots)
     .with_no_client_auth();
@@ -327,17 +326,14 @@ async fn recording_proxy(
         .issuer
         .issue_proxy_identity()
         .expect("proxy identity");
-    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .expect("versions")
-    .with_no_client_auth()
-    .with_single_cert(
-        vec![identity.certificate().clone()],
-        identity.private_key().clone_key(),
-    )
-    .expect("config");
+    let config = tahiti_tls::server_config_builder()
+        .expect("versions")
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![identity.certificate().clone()],
+            identity.private_key().clone_key(),
+        )
+        .expect("config");
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let address = listener.local_addr().expect("address");

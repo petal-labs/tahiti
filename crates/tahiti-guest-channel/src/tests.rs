@@ -7,7 +7,7 @@ use std::{
 };
 
 use rustls::{
-    ClientConfig, DigitallySignedStruct, SignatureScheme,
+    DigitallySignedStruct, SignatureScheme,
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
     crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature},
 };
@@ -23,7 +23,6 @@ use tokio_rustls::TlsConnector;
 use crate::{
     ExecConfig, GuestBundle, GuestChannelErrorCode, GuestCredentialIssuer, GuestServer,
     IssuedCredentials, MAX_REQUEST_FRAME_BYTES, ManagerCredential, clock::ClockTimeProvider,
-    crypto_provider,
 };
 
 const NOW_MS: u64 = 1_800_000_000_000;
@@ -178,12 +177,11 @@ async fn raw_exchange(
     clock: &FakeClock,
     payload: &[u8],
 ) -> Vec<u8> {
-    let provider = crypto_provider();
-    let config = ClientConfig::builder_with_details(
+    let provider = tahiti_tls::crypto_provider();
+    let config = tahiti_tls::client_config_builder_with_details(
         Arc::clone(&provider),
         Arc::new(ClockTimeProvider::new(Arc::new(clock.clone()))),
     )
-    .with_protocol_versions(&[&rustls::version::TLS13])
     .expect("versions")
     .dangerous()
     .with_custom_certificate_verifier(Arc::new(AcceptAnyServer(provider)))
@@ -654,12 +652,11 @@ async fn raw_exchange_closing(
     clock: &FakeClock,
     payload: &[u8],
 ) -> Vec<u8> {
-    let provider = crypto_provider();
-    let config = ClientConfig::builder_with_details(
+    let provider = tahiti_tls::crypto_provider();
+    let config = tahiti_tls::client_config_builder_with_details(
         Arc::clone(&provider),
         Arc::new(ClockTimeProvider::new(Arc::new(clock.clone()))),
     )
-    .with_protocol_versions(&[&rustls::version::TLS13])
     .expect("versions")
     .dangerous()
     .with_custom_certificate_verifier(Arc::new(AcceptAnyServer(provider)))

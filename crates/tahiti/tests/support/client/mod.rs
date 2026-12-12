@@ -132,7 +132,7 @@ impl Client {
     ) -> Result<Self, ClientError> {
         let invalid = |_error| ClientError::invalid_request();
         let endpoint = Endpoint::parse(base_url)?;
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = tahiti_tls::crypto_provider();
         let mut store = RootCertStore::empty();
         for root in roots {
             store.add(root.clone()).map_err(invalid)?;
@@ -141,8 +141,7 @@ impl Client {
             WebPkiServerVerifier::builder_with_provider(Arc::new(store), Arc::clone(&provider))
                 .build()
                 .map_err(|_error| ClientError::invalid_request())?;
-        let builder = rustls::ClientConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&rustls::version::TLS13])
+        let builder = tahiti_tls::client_config_builder_with_provider(provider)
             .map_err(invalid)?
             .with_webpki_verifier(verifier);
         let mut config = match identity {

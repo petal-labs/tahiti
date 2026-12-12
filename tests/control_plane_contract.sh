@@ -23,7 +23,8 @@ done
 
 # Every caller authenticates with a client certificate over TLS 1.3 only.
 assert_contains "${SRC}/server.rs" 'with_client_cert_verifier'
-assert_contains "${SRC}/server.rs" 'rustls::version::TLS13'
+assert_contains "${SRC}/server.rs" 'tahiti_tls::server_config_builder_with_provider'
+assert_contains crates/tahiti-tls/src/lib.rs '&[&rustls::version::TLS13]'
 if grep -Eq 'allow_unauthenticated|with_no_client_auth|danger' "${ROOT_DIR}/${SRC}/server.rs"; then
   fail 'the listener can accept a caller without a verified certificate'
 fi

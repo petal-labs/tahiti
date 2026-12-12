@@ -20,7 +20,12 @@ for file in "${SRC}/proxy.rs" "${SRC}/request.rs" "${SRC}/client.rs" \
   [[ -f "${ROOT_DIR}/${file}" ]] || fail "missing ${file}"
 done
 
-assert_contains "${SRC}/proxy.rs" '.with_protocol_versions(&[&rustls::version::TLS13])'
+assert_contains "${SRC}/proxy.rs" 'tahiti_tls::server_config_builder_with_details'
+assert_contains "${SRC}/proxy.rs" 'tahiti_tls::client_config_builder_with_details'
+assert_contains crates/tahiti-tls/src/lib.rs '.with_protocol_versions(&[&rustls::version::TLS13])'
+if grep -Fq 'with_safe_default_protocol_versions' "${ROOT_DIR}/${SRC}/proxy.rs"; then
+  fail 'egress proxy uses implicit protocol versions instead of explicit TLS 1.3'
+fi
 assert_contains "${SRC}/proxy.rs" 'WebPkiClientVerifier::builder_with_provider'
 assert_contains "${SRC}/proxy.rs" '.is_active(grant.authorization(), grant.target())'
 assert_contains "${SRC}/policy.rs" 'impl DestinationPolicy for DenyAll'

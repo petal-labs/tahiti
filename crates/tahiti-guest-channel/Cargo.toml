@@ -26,6 +26,7 @@ sha2 = "0.10.9"
 tahiti-auth = { version = "0.1.0", path = "../tahiti-auth" }
 tahiti-manager = { version = "0.1.0", path = "../tahiti-manager" }
 tahiti-protocol = { version = "0.1.0", path = "../tahiti-protocol" }
+tahiti-tls = { version = "0.1.0", path = "../tahiti-tls" }
 time = { version = "0.3.6", default-features = false }
 tokio = { version = "1.48.0", features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] }

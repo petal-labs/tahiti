@@ -190,7 +190,7 @@ pub enum RedirectDenial {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProtocolDenial {
-    /// The guest did not complete TLS 1.2+ with ALPN `http/1.1` (or none).
+    /// The guest did not complete TLS 1.3 with ALPN `http/1.1` (or none).
     TlsHandshake,
     /// Bytes that do not parse as HTTP/1.x.
     NotHttp,

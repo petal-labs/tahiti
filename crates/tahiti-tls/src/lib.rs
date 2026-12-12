@@ -1,0 +1,244 @@
+//! Centralized TLS 1.3 and cryptographic policy configuration for Tahiti.
+//!
+//! Every rustls configuration and `rcgen` key pair in Tahiti is built through
+//! this crate so that the active crypto provider, protocol version (TLS 1.3
+//! only), cipher-suite policy, key-exchange policy, and generated key
+//! algorithm are decided in one reviewed place.
+
+use std::sync::Arc;
+
+use rustls::{
+    CipherSuite, ClientConfig, ConfigBuilder, NamedGroup, ServerConfig, SupportedCipherSuite,
+    WantsVerifier,
+    crypto::{CryptoProvider, SupportedKxGroup},
+    time_provider::TimeProvider,
+};
+
+/// The key and signature algorithm used for every Tahiti-minted key pair.
+///
+/// Pinning the algorithm explicitly prevents `rcgen` upgrades or provider
+/// swaps from silently changing generated keys.
+pub static KEY_ALGORITHM: &rcgen::SignatureAlgorithm = &rcgen::PKCS_ECDSA_P256_SHA256;
+
+/// Ordered 256-bit TLS 1.3 cipher suites permitted on internal and mTLS links.
+const INTERNAL_CIPHER_SUITES: [CipherSuite; 2] = [
+    CipherSuite::TLS13_AES_256_GCM_SHA384,
+    CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
+];
+
+/// Ordered TLS 1.3 cipher suites permitted on the internet egress upstream leg
+/// (256-bit preferred first, with AES-128-GCM retained as compatibility
+/// fallback).
+const UPSTREAM_COMPAT_CIPHER_SUITES: [CipherSuite; 3] = [
+    CipherSuite::TLS13_AES_256_GCM_SHA384,
+    CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
+    CipherSuite::TLS13_AES_128_GCM_SHA256,
+];
+
+/// Classical key-exchange groups permitted under [`KeyExchangePolicy::Classical`].
+const CLASSICAL_KX_GROUPS: [NamedGroup; 3] = [
+    NamedGroup::X25519,
+    NamedGroup::secp256r1,
+    NamedGroup::secp384r1,
+];
+
+/// Key-exchange group policy applied to a [`CryptoProvider`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum KeyExchangePolicy {
+    /// Prefer hybrid post-quantum key exchange (`X25519MLKEM768`) whenever
+    /// supported by the active crypto provider, falling back to classical
+    /// groups.
+    #[default]
+    Hybrid,
+    /// Restrict key exchange to classical groups only (never offers
+    /// `X25519MLKEM768` or other post-quantum groups).
+    Classical,
+}
+
+/// TLS 1.3 cipher-suite policy applied to a [`CryptoProvider`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CipherPolicy {
+    /// Internal and mTLS endpoints: 256-bit TLS 1.3 cipher suites only
+    /// (`TLS13_AES_256_GCM_SHA384`, `TLS13_CHACHA20_POLY1305_SHA256`),
+    /// excluding `TLS13_AES_128_GCM_SHA256`.
+    #[default]
+    Internal256,
+    /// Internet egress upstream leg: TLS 1.3 cipher suites with 256-bit
+    /// suites preferred first and `TLS13_AES_128_GCM_SHA256` retained as
+    /// fallback for public servers that only negotiate AES-128-GCM.
+    UpstreamCompat,
+}
+
+/// Combined cipher-suite and key-exchange policy for building a rustls
+/// [`CryptoProvider`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TlsPolicy {
+    pub cipher: CipherPolicy,
+    pub key_exchange: KeyExchangePolicy,
+}
+
+impl TlsPolicy {
+    /// Policy for all internal and mTLS Tahiti endpoints: 256-bit TLS 1.3
+    /// cipher suites only and hybrid key exchange when available.
+    pub const INTERNAL: Self = Self {
+        cipher: CipherPolicy::Internal256,
+        key_exchange: KeyExchangePolicy::Hybrid,
+    };
+
+    /// Policy for the egress proxy's upstream leg to public internet
+    /// destinations: TLS 1.3 with 256-bit cipher suites preferred and
+    /// AES-128-GCM fallback, using the requested key-exchange policy.
+    #[must_use]
+    pub const fn upstream(key_exchange: KeyExchangePolicy) -> Self {
+        Self {
+            cipher: CipherPolicy::UpstreamCompat,
+            key_exchange,
+        }
+    }
+}
+
+/// Generates a fresh [`rcgen::KeyPair`] using [`KEY_ALGORITHM`].
+///
+/// # Errors
+///
+/// Returns an [`rcgen::Error`] if key generation fails.
+pub fn generate_key_pair() -> Result<rcgen::KeyPair, rcgen::Error> {
+    rcgen::KeyPair::generate_for(KEY_ALGORITHM)
+}
+
+/// Filters and orders key-exchange groups according to `policy`.
+///
+/// Under [`KeyExchangePolicy::Hybrid`], `X25519MLKEM768` is placed first
+/// whenever supported by the provider, followed by the remaining groups in
+/// provider order. Under [`KeyExchangePolicy::Classical`], only classical
+/// groups are retained and `X25519MLKEM768` is never offered.
+#[must_use]
+pub fn select_kx_groups(
+    policy: KeyExchangePolicy,
+    groups: Vec<&'static dyn SupportedKxGroup>,
+) -> Vec<&'static dyn SupportedKxGroup> {
+    match policy {
+        KeyExchangePolicy::Hybrid => {
+            let mut hybrid = Vec::with_capacity(groups.len());
+            let mut rest = Vec::with_capacity(groups.len());
+            for group in groups {
+                if group.name() == NamedGroup::X25519MLKEM768 {
+                    hybrid.push(group);
+                } else {
+                    rest.push(group);
+                }
+            }
+            hybrid.extend(rest);
+            hybrid
+        }
+        KeyExchangePolicy::Classical => groups
+            .into_iter()
+            .filter(|group| CLASSICAL_KX_GROUPS.contains(&group.name()))
+            .collect(),
+    }
+}
+
+fn select_cipher_suites(
+    policy: CipherPolicy,
+    available: &[SupportedCipherSuite],
+) -> Vec<SupportedCipherSuite> {
+    let desired: &[CipherSuite] = match policy {
+        CipherPolicy::Internal256 => &INTERNAL_CIPHER_SUITES,
+        CipherPolicy::UpstreamCompat => &UPSTREAM_COMPAT_CIPHER_SUITES,
+    };
+    desired
+        .iter()
+        .filter_map(|target| {
+            available
+                .iter()
+                .find(|candidate| candidate.suite() == *target)
+                .copied()
+        })
+        .collect()
+}
+
+/// Returns the workspace's default TLS 1.3 [`CryptoProvider`] using
+/// [`TlsPolicy::INTERNAL`].
+#[must_use]
+pub fn crypto_provider() -> Arc<CryptoProvider> {
+    crypto_provider_with(TlsPolicy::INTERNAL)
+}
+
+/// Returns a TLS 1.3 [`CryptoProvider`] configured for `policy`.
+#[must_use]
+pub fn crypto_provider_with(policy: TlsPolicy) -> Arc<CryptoProvider> {
+    let mut provider = rustls::crypto::ring::default_provider();
+    provider.cipher_suites = select_cipher_suites(policy.cipher, &provider.cipher_suites);
+    provider.kx_groups = select_kx_groups(policy.key_exchange, provider.kx_groups);
+    Arc::new(provider)
+}
+
+/// Starts a TLS 1.3 [`ServerConfig`] builder using [`crypto_provider`].
+///
+/// # Errors
+///
+/// Returns a [`rustls::Error`] if the protocol version cannot be configured.
+pub fn server_config_builder() -> Result<ConfigBuilder<ServerConfig, WantsVerifier>, rustls::Error>
+{
+    server_config_builder_with_provider(crypto_provider())
+}
+
+/// Starts a TLS 1.3 [`ServerConfig`] builder using `provider`.
+///
+/// # Errors
+///
+/// Returns a [`rustls::Error`] if the protocol version cannot be configured.
+pub fn server_config_builder_with_provider(
+    provider: Arc<CryptoProvider>,
+) -> Result<ConfigBuilder<ServerConfig, WantsVerifier>, rustls::Error> {
+    ServerConfig::builder_with_provider(provider).with_protocol_versions(&[&rustls::version::TLS13])
+}
+
+/// Starts a TLS 1.3 [`ServerConfig`] builder using `provider` and a custom
+/// [`TimeProvider`].
+///
+/// # Errors
+///
+/// Returns a [`rustls::Error`] if the protocol version cannot be configured.
+pub fn server_config_builder_with_details(
+    provider: Arc<CryptoProvider>,
+    time_provider: Arc<dyn TimeProvider>,
+) -> Result<ConfigBuilder<ServerConfig, WantsVerifier>, rustls::Error> {
+    ServerConfig::builder_with_details(provider, time_provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+}
+
+/// Starts a TLS 1.3 [`ClientConfig`] builder using [`crypto_provider`].
+///
+/// # Errors
+///
+/// Returns a [`rustls::Error`] if the protocol version cannot be configured.
+pub fn client_config_builder() -> Result<ConfigBuilder<ClientConfig, WantsVerifier>, rustls::Error>
+{
+    client_config_builder_with_provider(crypto_provider())
+}
+
+/// Starts a TLS 1.3 [`ClientConfig`] builder using `provider`.
+///
+/// # Errors
+///
+/// Returns a [`rustls::Error`] if the protocol version cannot be configured.
+pub fn client_config_builder_with_provider(
+    provider: Arc<CryptoProvider>,
+) -> Result<ConfigBuilder<ClientConfig, WantsVerifier>, rustls::Error> {
+    ClientConfig::builder_with_provider(provider).with_protocol_versions(&[&rustls::version::TLS13])
+}
+
+/// Starts a TLS 1.3 [`ClientConfig`] builder using `provider` and a custom
+/// [`TimeProvider`].
+///
+/// # Errors
+///
+/// Returns a [`rustls::Error`] if the protocol version cannot be configured.
+pub fn client_config_builder_with_details(
+    provider: Arc<CryptoProvider>,
+    time_provider: Arc<dyn TimeProvider>,
+) -> Result<ConfigBuilder<ClientConfig, WantsVerifier>, rustls::Error> {
+    ClientConfig::builder_with_details(provider, time_provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+}

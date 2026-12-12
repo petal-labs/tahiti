@@ -407,3 +407,62 @@ async fn audit_failure_on_a_redirect_fails_closed() {
     );
     assert_eq!(reply.location, None);
 }
+
+fn tls12_only_client_hello() -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&[0x03, 0x03]);
+    body.extend_from_slice(&[0x42; 32]);
+    body.push(0x00);
+    body.extend_from_slice(&[0x00, 0x04, 0xc0, 0x2c, 0xc0, 0x30]);
+    body.extend_from_slice(&[0x01, 0x00, 0x00, 0x00]);
+    let mut handshake = vec![0x01];
+    let body_len = u32::try_from(body.len()).expect("len");
+    handshake.extend_from_slice(&body_len.to_be_bytes()[1..4]);
+    handshake.extend_from_slice(&body);
+    let mut record = vec![0x16, 0x03, 0x03];
+    let rec_len = u16::try_from(handshake.len()).expect("len");
+    record.extend_from_slice(&rec_len.to_be_bytes());
+    record.extend_from_slice(&handshake);
+    record
+}
+
+#[tokio::test]
+async fn egress_endpoints_reject_tls12_only_client_hello() {
+    let fixture = Fixture::new().await;
+    let hello = tls12_only_client_hello();
+
+    // 1. Outer guest-facing mTLS listener rejects TLS 1.2.
+    let mut outer = tokio::net::TcpStream::connect(fixture.address)
+        .await
+        .expect("connect");
+    outer.write_all(&hello).await.expect("write");
+    let mut reply = Vec::new();
+    let _read = tokio::time::timeout(Duration::from_secs(2), outer.read_to_end(&mut reply)).await;
+    assert!(
+        reply.is_empty() || reply[0] == 0x15,
+        "egress mTLS listener must reject TLS 1.2 ClientHello, got {:?}",
+        reply.first()
+    );
+
+    // 2. Inner TLS interception server rejects TLS 1.2 and records TlsHandshake denial.
+    let identity = fixture.scoped_guest();
+    let mut tunnel = fixture
+        .client(&identity)
+        .connect(fixture.address, "mirror.example.com:443")
+        .await
+        .expect("tunnel");
+    tunnel.write_all(&hello).await.expect("write");
+    let mut inner_reply = Vec::new();
+    let _read =
+        tokio::time::timeout(Duration::from_secs(2), tunnel.read_to_end(&mut inner_reply)).await;
+    assert!(
+        inner_reply.is_empty() || inner_reply[0] == 0x15,
+        "egress interception server must reject TLS 1.2 ClientHello, got {:?}",
+        inner_reply.first()
+    );
+    assert_eq!(
+        eventual_protocol_denial(&fixture).await,
+        Some(ProtocolDenial::TlsHandshake)
+    );
+    fixture.assert_upstream_untouched();
+}

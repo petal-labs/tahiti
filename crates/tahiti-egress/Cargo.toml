@@ -28,6 +28,7 @@ socket2 = { version = "0.6.5", features = ["all"] }
 tahiti-auth = { version = "0.1.0", path = "../tahiti-auth" }
 tahiti-guest-channel = { version = "0.1.0", path = "../tahiti-guest-channel" }
 tahiti-manager = { version = "0.1.0", path = "../tahiti-manager" }
+tahiti-tls = { version = "0.1.0", path = "../tahiti-tls" }
 tokio = { version = "1.48.0", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] }
 

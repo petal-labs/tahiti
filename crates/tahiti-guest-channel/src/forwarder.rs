@@ -23,7 +23,7 @@ use tokio::{
 };
 use tokio_rustls::TlsConnector;
 
-use crate::{GuestBundle, GuestChannelError, clock::ClockTimeProvider, crypto_provider};
+use crate::{GuestBundle, GuestChannelError, clock::ClockTimeProvider};
 
 /// The loopback port the forwarder listens on in every guest.
 pub const FORWARDER_PORT: u16 = 3128;
@@ -159,17 +159,16 @@ impl Inner {
 fn activate(bundle: &GuestBundle, clock: &Arc<dyn Clock>) -> Option<Active> {
     let identity = bundle.egress_identity()?;
     let proxy = identity.proxy()?;
-    let provider = crypto_provider();
+    let provider = tahiti_tls::crypto_provider();
     let mut roots = RootCertStore::empty();
     roots.add(identity.authority().clone()).ok()?;
     let verifier = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
         .build()
         .ok()?;
-    let config = ClientConfig::builder_with_details(
+    let config = tahiti_tls::client_config_builder_with_details(
         provider,
         Arc::new(ClockTimeProvider::new(Arc::clone(clock))),
     )
-    .with_protocol_versions(&[&rustls::version::TLS13])
     .ok()?
     .with_webpki_verifier(verifier)
     .with_client_auth_cert(
