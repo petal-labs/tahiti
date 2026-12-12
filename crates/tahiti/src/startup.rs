@@ -630,4 +630,21 @@ mod tests {
             assert!(metadata.bundle_age_days.is_some());
         }
     }
+
+    #[test]
+    fn proxy_rotation_interval_matches_operations_doc() {
+        assert_eq!(PROXY_ROTATION_INTERVAL, Duration::from_secs(300));
+        let minutes = PROXY_ROTATION_INTERVAL.as_secs() / 60;
+        let doc_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/operations.md");
+        let doc = std::fs::read_to_string(&doc_path).expect("docs/operations.md must be readable");
+        let expected_phrase = format!("every {minutes} minutes (`PROXY_ROTATION_INTERVAL`");
+        assert!(
+            doc.contains(&expected_phrase),
+            "docs/operations.md must document PROXY_ROTATION_INTERVAL as {expected_phrase}"
+        );
+        assert!(
+            doc.contains("crates/tahiti/src/startup.rs"),
+            "docs/operations.md must link/point to crates/tahiti/src/startup.rs for PROXY_ROTATION_INTERVAL"
+        );
+    }
 }
