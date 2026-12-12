@@ -19,6 +19,14 @@ the Kubernetes Agent Sandbox controller.
   `Recreate` replica running as `65532:65532` with `readOnlyRootFilesystem`,
   `drop: ["ALL"]`, `RuntimeDefault` seccomp, and anti-affinity off sandbox
   nodes.
+- **Post-quantum hybrid TLS & CA root freshness:** Control-plane, guest-channel,
+  egress, and Kubernetes API links enforce TLS 1.3 with hybrid
+  `X25519MLKEM768` via `aws-lc-rs` and 256-bit internal mTLS cipher suites.
+  Optional `Secret/tahiti-egress-roots` (`egress.roots`) and
+  `egress.upstream_tls` overrides reload atomically on `SIGHUP` without
+  changing the attested image digest (see
+  [`docs/security.md`](../../../docs/security.md) and
+  [`docs/operations.md`](../../../docs/operations.md)).
 
 ## Prerequisites
 
@@ -76,7 +84,7 @@ kubectl -n tahiti-system exec deployment/tahiti -- \
 # Default-deny cluster audit
 ./scripts/verify-default-install.sh <kube-context> tahiti-sandboxes production
 
-# Live-reload identities, allowed_images, or egress rules after updating values
+# Live-reload identities, allowed_images, egress rules, egress.upstream_tls, or egress.roots
 helm upgrade tahiti deploy/helm/tahiti -n tahiti-system -f my-values.yaml
 kubectl -n tahiti-system exec deployment/tahiti -- kill -HUP 1
 ```

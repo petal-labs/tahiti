@@ -55,9 +55,9 @@ Read [`deploy/helm/tahiti/README.md`](../deploy/helm/tahiti/README.md) for all c
 
 ## 4. Reload Policy Without Restart
 
-You can update workload `identities`, `allowed_images`, and egress allow rules while `tahiti` runs.
+You can update workload `identities`, `allowed_images`, egress allow rules, `egress.upstream_tls` overrides, and `egress.roots` CA bundles while `tahiti` runs.
 
-1. Edit `config.json` (or update `ConfigMap/tahiti-config`).
+1. Edit `config.json` (or update `ConfigMap/tahiti-config` and/or `Secret/tahiti-egress-roots`).
 2. Send `SIGHUP` to the `tahiti` process:
 
 ```sh

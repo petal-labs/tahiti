@@ -87,7 +87,7 @@ Protocol clients live in dedicated per-language repositories (ADR-038):
 - **Python:** `petal-labs/tahiti-client-python`
 
 Every client enforces the same contract:
-- HTTPS only, over TLS 1.3, with mutual TLS;
+- HTTPS only, over TLS 1.3 (preferring hybrid `X25519MLKEM768` key exchange where supported by the language runtime), with mutual TLS;
 - client-side validation of every request before sending;
 - strict decoding and version-negotiation checks on every response;
 - stable, redacted error kinds.
