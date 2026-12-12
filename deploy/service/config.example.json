@@ -2,8 +2,8 @@
   "version": 1,
   "listen": "0.0.0.0:8443",
   "tls": {
-    "certificate_chain": "/etc/tahiti-tls/tls.crt",
-    "private_key": "/etc/tahiti-tls/tls.key",
+    "certificate_chain": "/etc/tahiti-tls/server.crt",
+    "private_key": "/etc/tahiti-tls/server.key",
     "client_ca": "/etc/tahiti-tls/client-ca.crt"
   },
   "identities": [

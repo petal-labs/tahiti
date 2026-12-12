@@ -5,7 +5,8 @@
 #
 # Before running it, apply namespace.yaml and sandbox-namespace.yaml, then
 # create in tahiti-system:
-# - Secret tahiti-tls with tls.crt, tls.key, and client-ca.crt;
+# - Secret tahiti-tls with server.crt, server.key, and client-ca.crt
+#   (legacy tls.crt / tls.key keys remain accepted for existing installs);
 # - ConfigMap tahiti-config with config.json;
 # - Secret tahiti-reference-key with reference.key, the deployment reference
 #   key of at least 32 bytes.
@@ -49,8 +50,8 @@ kubectl get namespace "${SANDBOX_NAMESPACE}" -o json |
   fail "namespace ${SANDBOX_NAMESPACE} does not exist or does not enforce baseline; apply deploy/service/sandbox-namespace.yaml"
 kubectl get namespace "${SERVICE_NAMESPACE}" >/dev/null || fail 'apply deploy/service/namespace.yaml first'
 tls="$(kubectl -n "${SERVICE_NAMESPACE}" get secret tahiti-tls -o json)" || fail 'Secret tahiti-tls is missing'
-jq -e '.data | has("tls.crt") and has("tls.key") and has("client-ca.crt")' <<<"${tls}" >/dev/null ||
-  fail 'Secret tahiti-tls needs tls.crt, tls.key, and client-ca.crt'
+jq -e '.data | has("client-ca.crt") and ((has("server.crt") and has("server.key")) or (has("tls.crt") and has("tls.key")))' <<<"${tls}" >/dev/null ||
+  fail 'Secret tahiti-tls needs client-ca.crt and either server.crt/server.key (canonical) or tls.crt/tls.key (legacy)'
 kubectl -n "${SERVICE_NAMESPACE}" get configmap tahiti-config -o json |
   jq -e '.data | has("config.json")' >/dev/null || fail 'ConfigMap tahiti-config needs config.json'
 kubectl -n "${SERVICE_NAMESPACE}" get secret tahiti-reference-key -o json |

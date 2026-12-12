@@ -36,7 +36,7 @@ Tahiti treats the guest sandbox as hostile. See [`docs/security.md`](docs/securi
 Summary of key boundaries:
 
 - **VM isolation:** Production sandboxes run only in Kata Containers VMs (`kata-qemu`), never in plain containers.
-- **Mutual TLS everywhere:** Clients and guest helpers authenticate with TLS 1.3 and mutual TLS.
+- **Mutual TLS everywhere:** Clients and guest helpers authenticate with TLS 1.3 (preferring hybrid `X25519MLKEM768` key exchange) and mutual TLS.
 - **Deny-all network baseline:** Sandbox nodes block all outbound traffic by default with `nftables`. Allowed traffic passes through the lease-bound egress proxy.
 - **Immutable identity:** Tenant, workspace, and run identity come only from the authenticated SPIFFE certificate, never from request fields.
 - **Digest-pinned images:** Sandbox images must use SHA-256 digests (`@sha256:...`).

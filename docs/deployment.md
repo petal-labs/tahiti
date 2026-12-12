@@ -106,7 +106,7 @@ Prepare a `values.yaml` file with:
 
 - Your SHA-256 digest-pinned `image.reference` (`@sha256:...`).
 - Digest-pinned `config.allowedImages[]` entries.
-- Your TLS secret (`tls.crt`, `tls.key`, `client-ca.crt`) and HMAC reference key secret.
+- Your TLS secret (`server.crt`, `server.key`, `client-ca.crt`; the legacy raw-manifest installer `deploy/service/install-service.sh` also accepts `tls.crt` / `tls.key` for backwards compatibility) and HMAC reference key secret.
 - Workload SPIFFE `identities` and optional `egress` / `operators` sections.
 
 Install or upgrade the chart:

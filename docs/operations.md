@@ -77,14 +77,21 @@ Tahiti does **not** automatically retry failed hybrid handshakes with `classical
 
 ### Rotate TLS Certificates
 
-1. Replace the mounted server TLS secret (`tls.crt`, `tls.key`) or `client-ca.crt`.
+1. Replace the mounted server TLS secret (`server.crt`, `server.key`, or `client-ca.crt`; legacy raw-manifest installs using `tls.crt` / `tls.key` remain supported by `deploy/service/install-service.sh`).
 2. Restart the `tahiti` deployment:
 
 ```sh
 kubectl -n tahiti-system rollout restart deployment/tahiti
 ```
 
-The in-process egress proxy rotates its internal leaf certificate automatically every 5 minutes (`PROXY_ROTATION_INTERVAL`). Per-lease guest channel certificates expire with each lease.
+The in-process egress proxy rotates its internal leaf certificate automatically every 5 minutes (`PROXY_ROTATION_INTERVAL` = `300 s` in [`crates/tahiti/src/startup.rs`](../crates/tahiti/src/startup.rs)). Per-lease guest channel certificates expire with each lease.
+
+### Guest Image OpenSSL 3.0 Limitation
+
+Tahiti's guest container images (`deploy/images/guest/Containerfile`, `deploy/images/egress-probe/Containerfile`, and `deploy/images/guest-conformance/Containerfile`) are based on `debian:bookworm-slim`, which ships the OpenSSL 3.0 series and does **not** offer hybrid post-quantum key exchange (`X25519MLKEM768`).
+
+- **Why internet egress is still PQ-protected today:** The guest connects to `tahiti-egress` through the local `tahiti-guest` forwarder over Tahiti's TLS 1.3 hybrid mTLS channel, and `tahiti-egress` terminates the guest's inner TLS session and re-originates a fresh TLS 1.3 hybrid (`X25519MLKEM768`) connection to the public destination (`crates/tahiti-egress/src/proxy.rs`). Because the proxy intercepts and re-originates TLS, a guest tool's own key-exchange offer never reaches the external destination.
+- **When this matters:** If end-to-end post-quantum key exchange directly from inside a guest without proxy TLS interception is ever required, guest base images must migrate to OpenSSL 3.5+ (or a `rustls`/`aws-lc-rs`/BoringSSL runtime) **and** the egress proxy policy would require an explicit, audited non-intercepting tunnel mode.
 
 ### Refresh Egress Upstream CA Roots
 

@@ -61,6 +61,22 @@ if grep -R -Eiq 'azure\.workload\.identity|azure\.com|keyvault|blob\.core\.windo
   fail 'Helm chart contains cloud-specific Azure bindings'
 fi
 
+# Canonical TLS secret key names (server.crt, server.key, client-ca.crt) match
+# across Helm values, chart README, configmap, raw installer example, and docs (#219).
+assert_contains deploy/helm/tahiti/values.yaml 'server.crt, server.key, client-ca.crt'
+assert_contains deploy/helm/tahiti/README.md '--from-file=server.crt=server.crt'
+assert_contains deploy/helm/tahiti/README.md '--from-file=server.key=server.key'
+assert_contains deploy/helm/tahiti/README.md '--from-file=client-ca.crt=client-ca.crt'
+assert_contains deploy/helm/tahiti/templates/configmap.yaml '"/etc/tahiti-tls/server.crt"'
+assert_contains deploy/helm/tahiti/templates/configmap.yaml '"/etc/tahiti-tls/server.key"'
+assert_contains deploy/helm/tahiti/templates/configmap.yaml '"/etc/tahiti-tls/client-ca.crt"'
+assert_contains deploy/service/config.example.json '"/etc/tahiti-tls/server.crt"'
+assert_contains deploy/service/config.example.json '"/etc/tahiti-tls/server.key"'
+assert_contains deploy/service/config.example.json '"/etc/tahiti-tls/client-ca.crt"'
+assert_contains deploy/service/install-service.sh 'has("server.crt") and has("server.key")'
+assert_contains docs/deployment.md '`server.crt`, `server.key`, `client-ca.crt`'
+assert_contains docs/operations.md '`server.crt`, `server.key`'
+
 # When helm is available (e.g. GitHub Actions ubuntu-24.04), validate rendering
 # and verify tag images and non-Kata runtimes are rejected.
 if command -v helm >/dev/null 2>&1; then
@@ -88,6 +104,15 @@ YAML
     fail 'rendered chart does not include ADR-060 ValidatingAdmissionPolicy'
   grep -Fq 'pod-security.kubernetes.io/enforce: restricted' <<<"${rendered}" ||
     fail 'rendered chart does not enforce restricted PSS on tahiti-system'
+  for expected in \
+    'mountPath: /etc/tahiti-tls' \
+    'secretName: tahiti-tls' \
+    '"certificate_chain": "/etc/tahiti-tls/server.crt"' \
+    '"private_key": "/etc/tahiti-tls/server.key"' \
+    '"client_ca": "/etc/tahiti-tls/client-ca.crt"'; do
+    grep -Fq -- "${expected}" <<<"${rendered}" ||
+      fail "rendered chart is missing expected TLS mount/config entry: ${expected}"
+  done
 
   if helm template tahiti "${CHART}" -f "${work}/valid.yaml" \
     --set 'image.reference=ghcr.io/petal-labs/tahiti:latest' >/dev/null 2>&1; then
