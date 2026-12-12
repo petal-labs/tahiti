@@ -55,6 +55,7 @@ Read [`docs/quickstart.md`](docs/quickstart.md) for step-by-step instructions.
 | `tahiti-manager` | Exclusive lease ownership, idempotency, lock fencing, and orphan reaping |
 | `tahiti-guest-channel` | Per-lease mTLS channel and unprivileged `tahiti-guest` helper (`argv` exec, budgets, confined file I/O) |
 | `tahiti-egress` | Lease-authenticated, SSRF-safe outbound egress proxy and `tahiti-egress-probe` |
+| `tahiti-tls` | Centralized TLS 1.3-only rustls configuration, 256-bit internal cipher policy, key-exchange policy, and pinned `rcgen` key generation |
 | `tahiti-workspace` | Pluggable encrypted workspace volume ownership and attachment boundary |
 
 ## Companion Repositories

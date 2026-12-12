@@ -53,13 +53,12 @@ pub fn tls_config(paths: &TlsPaths) -> Result<Arc<ServerConfig>, TlsError> {
     for root in certificates(&paths.client_ca)? {
         roots.add(root).map_err(|_error| TlsError)?;
     }
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = tahiti_tls::crypto_provider();
     let verifier =
         WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider))
             .build()
             .map_err(|_error| TlsError)?;
-    let mut config = ServerConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS13])
+    let mut config = tahiti_tls::server_config_builder_with_provider(provider)
         .map_err(|_error| TlsError)?
         .with_client_cert_verifier(verifier)
         .with_single_cert(chain, key)

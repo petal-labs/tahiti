@@ -23,7 +23,6 @@ use crate::{
     GuestChannelErrorCode, GuestHealth, MAX_OUTPUT_BYTES, ManagerCredential, OutputStream,
     WRITE_TIMEOUT,
     clock::ClockTimeProvider,
-    crypto_provider,
     exec::{has_exec_scope, validate_exec_request},
     files::{has_read_scope, has_write_scope, sha256_hex},
     wire::{
@@ -728,7 +727,7 @@ impl<C: Clock + 'static> GuestChannelClient<C> {
         &self,
         credential: &ManagerCredential,
     ) -> Result<Arc<ClientConfig>, GuestChannelError> {
-        let provider = crypto_provider();
+        let provider = tahiti_tls::crypto_provider();
         let mut roots = RootCertStore::empty();
         roots
             .add(credential.authority_certificate.clone())
@@ -738,16 +737,17 @@ impl<C: Clock + 'static> GuestChannelClient<C> {
                 .build()
                 .map_err(|_error| GuestChannelError::internal())?;
         let clock: Arc<C> = Arc::clone(&self.clock);
-        let config =
-            ClientConfig::builder_with_details(provider, Arc::new(ClockTimeProvider::new(clock)))
-                .with_protocol_versions(&[&rustls::version::TLS13])
-                .map_err(|_error| GuestChannelError::internal())?
-                .with_webpki_verifier(verifier)
-                .with_client_auth_cert(
-                    vec![credential.certificate.clone()],
-                    PrivateKeyDer::Pkcs8(credential.private_key.clone_key()),
-                )
-                .map_err(|_error| GuestChannelError::internal())?;
+        let config = tahiti_tls::client_config_builder_with_details(
+            provider,
+            Arc::new(ClockTimeProvider::new(clock)),
+        )
+        .map_err(|_error| GuestChannelError::internal())?
+        .with_webpki_verifier(verifier)
+        .with_client_auth_cert(
+            vec![credential.certificate.clone()],
+            PrivateKeyDer::Pkcs8(credential.private_key.clone_key()),
+        )
+        .map_err(|_error| GuestChannelError::internal())?;
         Ok(Arc::new(config))
     }
 }

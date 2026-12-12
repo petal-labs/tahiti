@@ -145,7 +145,7 @@ impl Pki {
     }
 
     pub fn new() -> Self {
-        let key = rcgen::KeyPair::generate().expect("key");
+        let key = tahiti_tls::generate_key_pair().expect("key");
         let mut params = rcgen::CertificateParams::default();
         params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
         params.key_usages = vec![
@@ -188,7 +188,7 @@ impl Pki {
     }
 
     fn sign(&self, params: &rcgen::CertificateParams) -> Leaf {
-        let key = rcgen::KeyPair::generate().expect("key");
+        let key = tahiti_tls::generate_key_pair().expect("key");
         let certificate = params.signed_by(&key, &self.issuer).expect("leaf");
         Leaf {
             chain: vec![certificate.der().clone()],
@@ -811,17 +811,14 @@ async fn raw_request(
 ) -> Raw {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(service.pki.root.clone()).expect("root");
-    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .expect("tls13")
-    .with_root_certificates(roots)
-    .with_client_auth_cert(
-        leaf.chain.clone(),
-        PrivateKeyDer::Pkcs8(leaf.key.clone_key()),
-    )
-    .expect("client auth");
+    let mut config = tahiti_tls::client_config_builder()
+        .expect("tls13")
+        .with_root_certificates(roots)
+        .with_client_auth_cert(
+            leaf.chain.clone(),
+            PrivateKeyDer::Pkcs8(leaf.key.clone_key()),
+        )
+        .expect("client auth");
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     let stream = tokio::net::TcpStream::connect(service.address)
         .await

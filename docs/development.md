@@ -28,6 +28,7 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace --all-targets --all-features
 cargo build --workspace --all-targets --all-features
 ./scripts/check-unsafe.sh
+./scripts/check-tls-features.sh
 cargo deny --offline --locked --all-features check advisories bans licenses sources
 ```
 
@@ -52,6 +53,7 @@ Run the repository contract scripts and the Kubernetes admission policy harness:
 ./tests/guest_egress_contract.sh
 ./tests/admission_policy_contract.sh
 ./tests/helm_chart_contract.sh
+./tests/tls_policy_contract.sh
 (cd tests/admission && go vet ./... && go test ./...)
 ```
 

@@ -412,7 +412,7 @@ fn server_config(
     if now / 1_000 >= identity.not_after_unix_seconds() {
         return Err(EgressError::invalid_identity());
     }
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = tahiti_tls::crypto_provider();
     let mut roots = RootCertStore::empty();
     roots
         .add(identity.authority().clone())
@@ -421,11 +421,10 @@ fn server_config(
         WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider))
             .build()
             .map_err(|_error| EgressError::invalid_identity())?;
-    let config = ServerConfig::builder_with_details(
+    let config = tahiti_tls::server_config_builder_with_details(
         provider,
         Arc::new(ClockTimeProvider::new(Arc::clone(clock))),
     )
-    .with_protocol_versions(&[&rustls::version::TLS13])
     .map_err(|_error| EgressError::internal())?
     .with_client_cert_verifier(verifier)
     .with_single_cert(
@@ -704,11 +703,13 @@ fn upstream_config(
     roots: &Arc<RootCertStore>,
     clock: &Arc<dyn Clock>,
 ) -> Result<Arc<ClientConfig>, EgressError> {
-    let mut config = ClientConfig::builder_with_details(
-        Arc::new(rustls::crypto::ring::default_provider()),
+    let provider = tahiti_tls::crypto_provider_with(tahiti_tls::TlsPolicy::upstream(
+        tahiti_tls::KeyExchangePolicy::Hybrid,
+    ));
+    let mut config = tahiti_tls::client_config_builder_with_details(
+        provider,
         Arc::new(ClockTimeProvider::new(Arc::clone(clock))),
     )
-    .with_safe_default_protocol_versions()
     .map_err(|_error| EgressError::internal())?
     .with_root_certificates(Arc::clone(roots))
     .with_no_client_auth();
@@ -725,11 +726,10 @@ fn interception_config(
     ),
     clock: &Arc<dyn Clock>,
 ) -> Option<Arc<ServerConfig>> {
-    let mut config = ServerConfig::builder_with_details(
-        Arc::new(rustls::crypto::ring::default_provider()),
+    let mut config = tahiti_tls::server_config_builder_with_details(
+        tahiti_tls::crypto_provider(),
         Arc::new(ClockTimeProvider::new(Arc::clone(clock))),
     )
-    .with_safe_default_protocol_versions()
     .ok()?
     .with_no_client_auth()
     .with_single_cert(vec![certificate], key)

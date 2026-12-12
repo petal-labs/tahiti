@@ -53,7 +53,7 @@ impl EgressClient {
         authority: &CertificateDer<'static>,
         clock: impl Clock + 'static,
     ) -> Result<Self, EgressClientError> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = tahiti_tls::crypto_provider();
         let mut roots = RootCertStore::empty();
         roots
             .add(authority.clone())
@@ -62,11 +62,10 @@ impl EgressClient {
             WebPkiServerVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider))
                 .build()
                 .map_err(|_error| EgressClientError::internal())?;
-        let builder = ClientConfig::builder_with_details(
+        let builder = tahiti_tls::client_config_builder_with_details(
             provider,
             Arc::new(ClockTimeProvider::new(Arc::new(clock))),
         )
-        .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|_error| EgressClientError::internal())?
         .with_webpki_verifier(verifier);
         let config = match identity {

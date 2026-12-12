@@ -376,13 +376,10 @@ async fn unauthenticated_caller_is_denied() {
     .expect("parse ca certificate");
     let mut roots = rustls::RootCertStore::empty();
     roots.add(ca).expect("trust ca");
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .expect("tls versions")
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    let config = tahiti_tls::client_config_builder()
+        .expect("tls versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
     let stream = TcpStream::connect(address).await.expect("connect");
     let server_name = ServerName::try_from(binding).expect("server name");
@@ -544,6 +541,44 @@ fn bundle_file_must_be_owner_only() {
     );
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
     GuestBundle::load(&path).expect("owner-only bundle loads");
+}
+
+#[tokio::test]
+async fn guest_channel_rejects_tls12_only_client_hello() {
+    let fixture = Fixture::new();
+    let alice = owner("tenant-a", "workspace-a", "run-a");
+    let lease = fixture.acquire(&alice, "lease-tls12", "sandbox-tls12");
+    let (bundle, _credential) = fixture.issue(&alice, &lease).into_parts();
+    let (_server, address) = fixture.guest(bundle).await;
+
+    let mut stream = TcpStream::connect(address).await.expect("connect");
+    let mut body = Vec::new();
+    body.extend_from_slice(&[0x03, 0x03]);
+    body.extend_from_slice(&[0x42; 32]);
+    body.push(0x00);
+    body.extend_from_slice(&[0x00, 0x04, 0xc0, 0x2c, 0xc0, 0x30]);
+    body.extend_from_slice(&[0x01, 0x00, 0x00, 0x00]);
+    let mut handshake = vec![0x01];
+    let body_len = u32::try_from(body.len()).expect("len");
+    handshake.extend_from_slice(&body_len.to_be_bytes()[1..4]);
+    handshake.extend_from_slice(&body);
+    let mut record = vec![0x16, 0x03, 0x03];
+    let rec_len = u16::try_from(handshake.len()).expect("len");
+    record.extend_from_slice(&rec_len.to_be_bytes());
+    record.extend_from_slice(&handshake);
+
+    stream.write_all(&record).await.expect("write client hello");
+    let mut reply = Vec::new();
+    let _read = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        stream.read_to_end(&mut reply),
+    )
+    .await;
+    assert!(
+        reply.is_empty() || reply[0] == 0x15,
+        "guest channel must reject TLS 1.2 ClientHello, got record type {:?}",
+        reply.first()
+    );
 }
 
 /// Disambiguates temp dirs created in the same microsecond by parallel tests.

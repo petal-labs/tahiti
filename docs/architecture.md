@@ -12,7 +12,7 @@ Tahiti is a cloud-agnostic sandbox service written in Rust. It runs untrusted AI
 
 ## Workspace Crates
 
-Tahiti consists of nine focused crates:
+Tahiti consists of ten focused crates:
 
 | Crate | Purpose |
 | --- | --- |
@@ -24,6 +24,7 @@ Tahiti consists of nine focused crates:
 | `tahiti-manager` | Exclusive lease ownership, idempotent create/release, file locking, and orphan reaping. |
 | `tahiti-guest-channel` | Per-lease mTLS channel, unprivileged `tahiti-guest` helper, and local egress forwarder. |
 | `tahiti-egress` | Lease-authenticated, SSRF-safe outbound HTTP/HTTPS egress proxy and `tahiti-egress-probe`. |
+| `tahiti-tls` | Centralized TLS 1.3-only rustls configuration, 256-bit internal cipher policy, key-exchange policy, and pinned `rcgen` key generation. |
 | `tahiti-workspace` | Pluggable encrypted workspace volume ownership and attachment boundary. |
 
 ## Request Flow

@@ -19,7 +19,7 @@ use tokio_rustls::{TlsAcceptor, server::TlsStream};
 use crate::{
     ExecConfig, GuestBinding, GuestBundle, GuestChannelError, GuestHealth,
     clock::ClockTimeProvider,
-    crypto_provider, exec,
+    exec,
     files::{self, FileError},
     wire::{
         FileFrame, GuestOperation, GuestRequest, MAX_FRAME_BYTES, MAX_REQUEST_FRAME_BYTES,
@@ -183,7 +183,7 @@ fn activate(bundle: &GuestBundle, clock: &Arc<dyn Clock>) -> Result<Active, Gues
     if now / 1_000 >= parsed.not_after_unix_seconds {
         return Err(GuestChannelError::expired());
     }
-    let provider = crypto_provider();
+    let provider = tahiti_tls::crypto_provider();
     let mut roots = RootCertStore::empty();
     roots
         .add(parsed.ca_certificate)
@@ -192,11 +192,10 @@ fn activate(bundle: &GuestBundle, clock: &Arc<dyn Clock>) -> Result<Active, Gues
         WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider))
             .build()
             .map_err(|_error| GuestChannelError::invalid_bundle())?;
-    let config = ServerConfig::builder_with_details(
+    let config = tahiti_tls::server_config_builder_with_details(
         provider,
         Arc::new(ClockTimeProvider::new(Arc::clone(clock))),
     )
-    .with_protocol_versions(&[&rustls::version::TLS13])
     .map_err(|_error| GuestChannelError::internal())?
     .with_client_cert_verifier(verifier)
     .with_single_cert(vec![parsed.certificate], parsed.private_key)

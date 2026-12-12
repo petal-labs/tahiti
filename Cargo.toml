@@ -8,6 +8,7 @@ members = [
     "crates/tahiti-guest-channel",
     "crates/tahiti-manager",
     "crates/tahiti-protocol",
+    "crates/tahiti-tls",
     "crates/tahiti-workspace",
 ]
 resolver = "3"

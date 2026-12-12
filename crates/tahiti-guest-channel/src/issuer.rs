@@ -47,7 +47,8 @@ impl<C: Clock> GuestCredentialIssuer<C> {
         let not_after = now_seconds
             .checked_add(MAX_AUTHORITY_LIFETIME_MS / 1_000)
             .ok_or_else(GuestChannelError::internal)?;
-        let key = KeyPair::generate().map_err(|_error| GuestChannelError::internal())?;
+        let key =
+            tahiti_tls::generate_key_pair().map_err(|_error| GuestChannelError::internal())?;
         let mut params = CertificateParams::default();
         params
             .distinguished_name
@@ -288,7 +289,8 @@ impl<C: Clock> GuestCredentialIssuer<C> {
         not_before_seconds: u64,
         not_after_seconds: u64,
     ) -> Result<(rcgen::Certificate, KeyPair), GuestChannelError> {
-        let key = KeyPair::generate().map_err(|_error| GuestChannelError::internal())?;
+        let key =
+            tahiti_tls::generate_key_pair().map_err(|_error| GuestChannelError::internal())?;
         let mut params = CertificateParams::new(vec![name.to_owned()])
             .map_err(|_error| GuestChannelError::internal())?;
         params

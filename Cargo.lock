@@ -1582,6 +1582,7 @@ dependencies = [
  "tahiti-guest-channel",
  "tahiti-manager",
  "tahiti-protocol",
+ "tahiti-tls",
  "tahiti-workspace",
  "tokio",
  "tokio-rustls",
@@ -1648,6 +1649,7 @@ dependencies = [
  "tahiti-guest-channel",
  "tahiti-manager",
  "tahiti-protocol",
+ "tahiti-tls",
  "tokio",
  "tokio-rustls",
 ]
@@ -1670,6 +1672,7 @@ dependencies = [
  "tahiti-driver",
  "tahiti-manager",
  "tahiti-protocol",
+ "tahiti-tls",
  "time",
  "tokio",
  "tokio-rustls",
@@ -1696,6 +1699,16 @@ dependencies = [
  "base64 0.22.1",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "tahiti-tls"
+version = "0.1.0"
+dependencies = [
+ "rcgen",
+ "rustls",
+ "rustls-pki-types",
+ "x509-parser",
 ]
 
 [[package]]

@@ -63,7 +63,8 @@ impl InterceptionAuthority {
         not_before_seconds: u64,
         not_after_seconds: u64,
     ) -> Result<Self, GuestChannelError> {
-        let key = KeyPair::generate().map_err(|_error| GuestChannelError::internal())?;
+        let key =
+            tahiti_tls::generate_key_pair().map_err(|_error| GuestChannelError::internal())?;
         let mut params = CertificateParams::default();
         params
             .distinguished_name
@@ -136,7 +137,8 @@ impl EgressGrant {
         let not_after = now_unix_seconds
             .saturating_add(MAX_INTERCEPTION_LEAF_SECONDS)
             .min(self.not_after_unix_seconds);
-        let key = KeyPair::generate().map_err(|_error| GuestChannelError::internal())?;
+        let key =
+            tahiti_tls::generate_key_pair().map_err(|_error| GuestChannelError::internal())?;
         let mut params = CertificateParams::new(vec![name.to_owned()])
             .map_err(|_error| GuestChannelError::invalid_request())?;
         params.is_ca = IsCa::ExplicitNoCa;

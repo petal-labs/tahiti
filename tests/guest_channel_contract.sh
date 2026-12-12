@@ -36,11 +36,15 @@ grep -Fq '#[serde(deny_unknown_fields)]' \
 grep -Fq '#[serde(deny_unknown_fields)]' \
   "${ROOT_DIR}/crates/tahiti-guest-channel/src/wire.rs" ||
   fail 'guest wire schema is not closed'
-for file in server.rs client.rs; do
-  grep -Fq '&[&rustls::version::TLS13]' \
-    "${ROOT_DIR}/crates/tahiti-guest-channel/src/${file}" ||
-    fail "${file} does not restrict the channel to TLS 1.3"
-done
+grep -Fq 'tahiti_tls::server_config_builder_with_details' \
+  "${ROOT_DIR}/crates/tahiti-guest-channel/src/server.rs" ||
+  fail 'server.rs does not build its TLS 1.3 config through tahiti-tls'
+grep -Fq 'tahiti_tls::client_config_builder_with_details' \
+  "${ROOT_DIR}/crates/tahiti-guest-channel/src/client.rs" ||
+  fail 'client.rs does not build its TLS 1.3 config through tahiti-tls'
+grep -Fq '&[&rustls::version::TLS13]' \
+  "${ROOT_DIR}/crates/tahiti-tls/src/lib.rs" ||
+  fail 'tahiti-tls does not restrict the channel to TLS 1.3'
 grep -Fq 'WebPkiClientVerifier' "${ROOT_DIR}/crates/tahiti-guest-channel/src/server.rs" ||
   fail 'guest does not require client certificates'
 grep -Fq 'pub const MAX_CREDENTIAL_LIFETIME_MS: u64 = 900_000;' \

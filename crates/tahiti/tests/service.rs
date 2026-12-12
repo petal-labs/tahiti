@@ -739,3 +739,41 @@ async fn service_file_audit_scopes_path_refs_by_workspace() {
         "a holder of the key can test a suspected path"
     );
 }
+
+#[tokio::test]
+async fn control_plane_rejects_tls12_only_client_hello() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let service = TestService::start().await;
+    let mut stream = tokio::net::TcpStream::connect(service.address)
+        .await
+        .expect("connect");
+
+    // Minimal TLS 1.2-only ClientHello (legacy version 0x0303, no TLS 1.3
+    // supported_versions extension).
+    let mut body = Vec::new();
+    body.extend_from_slice(&[0x03, 0x03]);
+    body.extend_from_slice(&[0x42; 32]);
+    body.push(0x00);
+    body.extend_from_slice(&[0x00, 0x04, 0xc0, 0x2c, 0xc0, 0x30]);
+    body.extend_from_slice(&[0x01, 0x00, 0x00, 0x00]);
+    let mut handshake = vec![0x01];
+    let body_len = u32::try_from(body.len()).expect("len");
+    handshake.extend_from_slice(&body_len.to_be_bytes()[1..4]);
+    handshake.extend_from_slice(&body);
+    let mut record = vec![0x16, 0x03, 0x03];
+    let rec_len = u16::try_from(handshake.len()).expect("len");
+    record.extend_from_slice(&rec_len.to_be_bytes());
+    record.extend_from_slice(&handshake);
+
+    stream.write_all(&record).await.expect("write client hello");
+    let mut reply = Vec::new();
+    let _read = tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut reply)).await;
+    // Server must either close without a ServerHello or return a TLS Alert
+    // record (content type 0x15), never a Handshake record (0x16).
+    assert!(
+        reply.is_empty() || reply[0] == 0x15,
+        "control plane must reject TLS 1.2 ClientHello, got record type {:?}",
+        reply.first()
+    );
+}

@@ -12,7 +12,7 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::{Request, Response, StatusCode, body::Incoming, service::service_fn};
 use hyper_util::rt::TokioIo;
-use rustls::{ClientConfig, RootCertStore, ServerConfig};
+use rustls::RootCertStore;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use tahiti_auth::{AuthorizationContext, IdentityBinding};
 use tahiti_egress::{
@@ -117,7 +117,7 @@ pub struct Upstream {
 
 impl Upstream {
     pub async fn start() -> Self {
-        let authority_key = rcgen::KeyPair::generate().expect("key");
+        let authority_key = tahiti_tls::generate_key_pair().expect("key");
         let mut authority = rcgen::CertificateParams::default();
         authority.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
         authority.key_usages = vec![
@@ -126,7 +126,7 @@ impl Upstream {
         ];
         let authority_certificate = authority.self_signed(&authority_key).expect("ca");
         let issuer = rcgen::Issuer::new(authority, authority_key);
-        let leaf_key = rcgen::KeyPair::generate().expect("key");
+        let leaf_key = tahiti_tls::generate_key_pair().expect("key");
         let leaf = rcgen::CertificateParams::new(
             UPSTREAM_NAMES
                 .iter()
@@ -136,7 +136,8 @@ impl Upstream {
         .expect("params")
         .signed_by(&leaf_key, &issuer)
         .expect("leaf");
-        let mut config = ServerConfig::builder()
+        let mut config = tahiti_tls::server_config_builder()
+            .expect("versions")
             .with_no_client_auth()
             .with_single_cert(
                 vec![leaf.der().clone()],
@@ -451,11 +452,10 @@ pub async fn inner_tls(
     roots
         .add(identity.interception_authority().clone())
         .expect("interception root");
-    let mut config = ClientConfig::builder_with_details(
-        Arc::new(rustls::crypto::ring::default_provider()),
+    let mut config = tahiti_tls::client_config_builder_with_details(
+        tahiti_tls::crypto_provider(),
         Arc::new(ClockTimeProvider::new(Arc::new(clock.clone()))),
     )
-    .with_safe_default_protocol_versions()
     .expect("versions")
     .with_root_certificates(roots)
     .with_no_client_auth();
