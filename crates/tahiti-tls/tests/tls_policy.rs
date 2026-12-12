@@ -538,3 +538,149 @@ fn generated_keys_and_certificates_match_key_algorithm_constant() {
     // Smoke-check default client_config_builder compiles and uses TlsPolicy::INTERNAL.
     let _ = client_config_builder().expect("client builder");
 }
+
+#[test]
+fn migrated_peers_negotiate_x25519_mlkem768() {
+    let provider = crypto_provider();
+    assert_eq!(
+        provider.kx_groups.first().map(|group| group.name()),
+        Some(NamedGroup::X25519MLKEM768),
+        "aws-lc-rs internal provider must offer X25519MLKEM768 first"
+    );
+
+    let pki = TestPki::generate();
+    let (client, server) = handshake(
+        pki.mtls_client(crypto_provider()),
+        pki.mtls_server(crypto_provider()),
+    )
+    .expect("hybrid internal mTLS handshake");
+    assert_eq!(client.protocol_version(), Some(ProtocolVersion::TLSv1_3));
+    assert_eq!(server.protocol_version(), Some(ProtocolVersion::TLSv1_3));
+    assert_eq!(
+        client
+            .negotiated_key_exchange_group()
+            .map(SupportedKxGroup::name),
+        Some(NamedGroup::X25519MLKEM768)
+    );
+    assert_eq!(
+        server
+            .negotiated_key_exchange_group()
+            .map(SupportedKxGroup::name),
+        Some(NamedGroup::X25519MLKEM768)
+    );
+
+    // Upstream compat hybrid policy also negotiates X25519MLKEM768.
+    let upstream_client = Arc::new(
+        client_config_builder_with_provider(crypto_provider_with(TlsPolicy::upstream(
+            KeyExchangePolicy::Hybrid,
+        )))
+        .expect("upstream client")
+        .with_root_certificates(pki.roots())
+        .with_no_client_auth(),
+    );
+    let hybrid_server = Arc::new(
+        server_config_builder()
+            .expect("hybrid server")
+            .with_no_client_auth()
+            .with_single_cert(vec![pki.server_cert.clone()], pki.server_key.clone_key())
+            .expect("cert"),
+    );
+    let (client, server) = handshake(upstream_client, hybrid_server).expect("upstream hybrid");
+    assert_eq!(
+        client
+            .negotiated_key_exchange_group()
+            .map(SupportedKxGroup::name),
+        Some(NamedGroup::X25519MLKEM768)
+    );
+    assert_eq!(
+        server
+            .negotiated_key_exchange_group()
+            .map(SupportedKxGroup::name),
+        Some(NamedGroup::X25519MLKEM768)
+    );
+
+    // install_default_provider is idempotent and fill_random produces non-zero entropy.
+    tahiti_tls::install_default_provider();
+    tahiti_tls::install_default_provider();
+    let mut random_a = [0_u8; 32];
+    let mut random_b = [0_u8; 32];
+    tahiti_tls::fill_random(&mut random_a).expect("fill_random a");
+    tahiti_tls::fill_random(&mut random_b).expect("fill_random b");
+    assert_ne!(random_a, [0_u8; 32]);
+    assert_ne!(random_a, random_b);
+}
+
+#[test]
+fn mixed_classical_x25519_and_hybrid_peers_complete_tls13_with_x25519() {
+    let pki = TestPki::generate();
+
+    // Simulate a legacy ring-based peer offering classical X25519 without ML-KEM.
+    let mut legacy_x25519 = (*crypto_provider_with(TlsPolicy {
+        cipher: CipherPolicy::Internal256,
+        key_exchange: KeyExchangePolicy::Classical,
+    }))
+    .clone();
+    legacy_x25519
+        .kx_groups
+        .retain(|group| group.name() == NamedGroup::X25519);
+    assert_eq!(legacy_x25519.kx_groups.len(), 1);
+    let legacy_x25519 = Arc::new(legacy_x25519);
+
+    // Legacy X25519 client -> migrated aws-lc-rs hybrid server.
+    let (client, server) = handshake(
+        pki.mtls_client(Arc::clone(&legacy_x25519)),
+        pki.mtls_server(crypto_provider()),
+    )
+    .expect("legacy client to hybrid server must succeed");
+    assert_eq!(client.protocol_version(), Some(ProtocolVersion::TLSv1_3));
+    assert_eq!(
+        client
+            .negotiated_key_exchange_group()
+            .map(SupportedKxGroup::name),
+        Some(NamedGroup::X25519)
+    );
+    assert_eq!(
+        server
+            .negotiated_key_exchange_group()
+            .map(SupportedKxGroup::name),
+        Some(NamedGroup::X25519)
+    );
+
+    // Migrated aws-lc-rs hybrid client -> legacy X25519 server.
+    let (client, server) = handshake(
+        pki.mtls_client(crypto_provider()),
+        pki.mtls_server(legacy_x25519),
+    )
+    .expect("hybrid client to legacy server must succeed");
+    assert_eq!(client.protocol_version(), Some(ProtocolVersion::TLSv1_3));
+    assert_eq!(
+        client
+            .negotiated_key_exchange_group()
+            .map(SupportedKxGroup::name),
+        Some(NamedGroup::X25519)
+    );
+    assert_eq!(
+        server
+            .negotiated_key_exchange_group()
+            .map(SupportedKxGroup::name),
+        Some(NamedGroup::X25519)
+    );
+
+    // Full KeyExchangePolicy::Classical peer -> Hybrid peer also completes TLS 1.3 classically.
+    let classical = crypto_provider_with(TlsPolicy {
+        cipher: CipherPolicy::Internal256,
+        key_exchange: KeyExchangePolicy::Classical,
+    });
+    let (client, _) = handshake(
+        pki.mtls_client(classical),
+        pki.mtls_server(crypto_provider()),
+    )
+    .expect("classical policy client to hybrid server must succeed");
+    assert_eq!(client.protocol_version(), Some(ProtocolVersion::TLSv1_3));
+    assert_ne!(
+        client
+            .negotiated_key_exchange_group()
+            .map(SupportedKxGroup::name),
+        Some(NamedGroup::X25519MLKEM768)
+    );
+}

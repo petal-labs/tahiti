@@ -113,6 +113,8 @@ pub struct Upstream {
     pub root: CertificateDer<'static>,
     /// The headers of the most recent request, lowercased name and value.
     pub last_headers: Arc<Mutex<Vec<(String, String)>>>,
+    /// The TLS key-exchange group negotiated by the most recent upstream connection.
+    pub last_kx_group: Arc<Mutex<Option<rustls::NamedGroup>>>,
 }
 
 impl Upstream {
@@ -149,15 +151,23 @@ impl Upstream {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let address = listener.local_addr().expect("address");
         let last_headers = Arc::new(Mutex::new(Vec::new()));
+        let last_kx_group = Arc::new(Mutex::new(None));
         let headers = last_headers.clone();
+        let kx_group = last_kx_group.clone();
         tokio::spawn(async move {
             while let Ok((stream, _peer)) = listener.accept().await {
                 let acceptor = acceptor.clone();
                 let headers = headers.clone();
+                let kx_group = kx_group.clone();
                 tokio::spawn(async move {
                     let Ok(tls) = acceptor.accept(stream).await else {
                         return;
                     };
+                    *kx_group.lock().expect("lock") = tls
+                        .get_ref()
+                        .1
+                        .negotiated_key_exchange_group()
+                        .map(rustls::crypto::SupportedKxGroup::name);
                     let service = service_fn(move |request: Request<Incoming>| {
                         let headers = headers.clone();
                         async move { Ok::<_, Infallible>(route(request, &headers).await) }
@@ -172,6 +182,7 @@ impl Upstream {
             address,
             root: authority_certificate.der().clone(),
             last_headers,
+            last_kx_group,
         }
     }
 }

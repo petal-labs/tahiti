@@ -51,6 +51,7 @@ impl std::fmt::Display for Failure {
 }
 
 fn main() -> ExitCode {
+    tahiti_tls::install_default_provider();
     init_logging();
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     match parse_command(&args) {

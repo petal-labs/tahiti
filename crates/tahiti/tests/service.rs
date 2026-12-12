@@ -55,9 +55,9 @@ fn renew(sandbox: &str) -> LeaseRenewRequest {
 }
 
 fn sha256_hex(content: &[u8]) -> String {
+    use sha2::{Digest as _, Sha256};
     use std::fmt::Write as _;
-    ring::digest::digest(&ring::digest::SHA256, content)
-        .as_ref()
+    Sha256::digest(content)
         .iter()
         .fold(String::new(), |mut text, byte| {
             let _written = write!(text, "{byte:02x}");
@@ -775,5 +775,77 @@ async fn control_plane_rejects_tls12_only_client_hello() {
         reply.is_empty() || reply[0] == 0x15,
         "control plane must reject TLS 1.2 ClientHello, got record type {:?}",
         reply.first()
+    );
+}
+
+#[tokio::test]
+async fn control_plane_mtls_negotiates_x25519_mlkem768_and_preserves_spiffe_identity() {
+    use http_body_util::{BodyExt as _, Full};
+    use rustls_pki_types::PrivateKeyDer;
+    use std::sync::Arc;
+
+    let service = TestService::start().await;
+    let leaf = service.pki.workload(&[WORKLOAD_A]);
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(service.pki.root.clone()).expect("root");
+    let mut config = tahiti_tls::client_config_builder()
+        .expect("tls13")
+        .with_root_certificates(roots)
+        .with_client_auth_cert(
+            leaf.chain.clone(),
+            PrivateKeyDer::Pkcs8(leaf.key.clone_key()),
+        )
+        .expect("client auth");
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+
+    let tcp = tokio::net::TcpStream::connect(service.address)
+        .await
+        .expect("connect");
+    let stream = tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(
+            rustls_pki_types::ServerName::try_from("localhost").expect("name"),
+            tcp,
+        )
+        .await
+        .expect("mTLS handshake");
+    assert_eq!(
+        stream.get_ref().1.protocol_version(),
+        Some(rustls::ProtocolVersion::TLSv1_3)
+    );
+    assert_eq!(
+        stream
+            .get_ref()
+            .1
+            .negotiated_key_exchange_group()
+            .map(rustls::crypto::SupportedKxGroup::name),
+        Some(rustls::NamedGroup::X25519MLKEM768),
+        "control-plane mTLS listener must negotiate X25519MLKEM768"
+    );
+
+    // Confirm SPIFFE URI SAN identity binding works end-to-end on the same connection.
+    let (mut sender, connection) =
+        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
+            .await
+            .expect("http handshake");
+    tokio::spawn(connection);
+    let body = serde_json::to_vec(&spec("sbx-pqc", &[FS_READ_SCOPE])).expect("json");
+    let request = http::Request::builder()
+        .method("POST")
+        .uri("/v1/sandboxes")
+        .header("host", "localhost")
+        .header("content-type", "application/json")
+        .header("tahiti-protocol-version", "1.9")
+        .header("idempotency-key", "pqc-claim-1")
+        .body(Full::new(bytes::Bytes::from(body)))
+        .expect("request");
+    let response = sender.send_request(request).await.expect("response");
+    assert_eq!(response.status(), http::StatusCode::OK);
+    let _collected = response.into_body().collect().await.expect("body");
+    let events = service.control_audit.events().expect("audit");
+    assert!(
+        events
+            .iter()
+            .any(|event| event.tenant() == "tenant-a" && event.sandbox_id() == Some("sbx-pqc")),
+        "SPIFFE URI SAN identity must map to tenant-a"
     );
 }

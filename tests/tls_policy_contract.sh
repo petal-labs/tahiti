@@ -23,9 +23,13 @@ assert_file crates/tahiti-tls/tests/tls_policy.rs
 assert_file scripts/check-tls-features.sh
 assert_file docs/security.md
 
-# Single crypto_provider() boundary: crypto::ring or crypto::aws_lc_rs may
-# appear only inside crates/tahiti-tls/src/lib.rs.
-provider_hits="$(grep -R -l -E 'crypto::ring|crypto::aws_lc_rs' "${ROOT_DIR}/crates" || true)"
+# Single crypto_provider() boundary: crypto::ring is forbidden anywhere in
+# crates/, and crypto::aws_lc_rs may appear only inside crates/tahiti-tls/src/lib.rs.
+if grep -R -Eq 'crypto::ring' "${ROOT_DIR}/crates"; then
+  fail 'deprecated rustls::crypto::ring reference found in crates/'
+fi
+
+provider_hits="$(grep -R -l -E 'crypto::aws_lc_rs' "${ROOT_DIR}/crates" || true)"
 if [[ "${provider_hits}" != "${ROOT_DIR}/crates/tahiti-tls/src/lib.rs" ]]; then
   fail "crypto provider reference found outside crates/tahiti-tls/src/lib.rs: ${provider_hits}"
 fi
@@ -42,8 +46,10 @@ if [[ "${builder_hits}" != "${ROOT_DIR}/crates/tahiti-tls/src/lib.rs" ]]; then
   fail "direct rustls builder_with_* call found outside crates/tahiti-tls/src/lib.rs: ${builder_hits}"
 fi
 
-# tahiti-tls enforces explicit TLS 1.3, 256-bit internal cipher suites,
-# explicit key-exchange policy, and pinned key algorithm.
+# tahiti-tls enforces aws-lc-rs, explicit TLS 1.3, 256-bit internal cipher
+# suites, explicit key-exchange policy, and pinned key algorithm.
+assert_contains crates/tahiti-tls/Cargo.toml 'rustls = { version = "0.23.49"'
+assert_contains crates/tahiti-tls/src/lib.rs 'rustls::crypto::aws_lc_rs::default_provider'
 assert_contains crates/tahiti-tls/src/lib.rs 'builder_with_provider'
 assert_contains crates/tahiti-tls/src/lib.rs 'builder_with_details'
 assert_contains crates/tahiti-tls/src/lib.rs '&[&rustls::version::TLS13]'
@@ -57,9 +63,9 @@ if grep -R -Eq 'dangerous\(|println!|eprintln!|dbg!|tracing::|log::' "${ROOT_DIR
   fail 'crates/tahiti-tls/src contains dangerous() verifier or logging'
 fi
 
-# No Tahiti workspace manifest may enable rustls/tls12 directly.
-if grep -Eq 'tls12' "${ROOT_DIR}"/crates/*/Cargo.toml; then
-  fail 'a workspace Cargo.toml directly enables tls12'
+# No Tahiti workspace manifest may enable rustls/tls12 or ring directly.
+if grep -Eq 'tls12|"ring"|^ring[[:space:]]*=' "${ROOT_DIR}"/crates/*/Cargo.toml; then
+  fail 'a workspace Cargo.toml directly enables tls12 or ring'
 fi
 
 # CI and development docs must wire both the static contract and feature-tree check.

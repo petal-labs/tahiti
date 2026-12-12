@@ -167,10 +167,29 @@ pub fn crypto_provider() -> Arc<CryptoProvider> {
 /// Returns a TLS 1.3 [`CryptoProvider`] configured for `policy`.
 #[must_use]
 pub fn crypto_provider_with(policy: TlsPolicy) -> Arc<CryptoProvider> {
-    let mut provider = rustls::crypto::ring::default_provider();
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
     provider.cipher_suites = select_cipher_suites(policy.cipher, &provider.cipher_suites);
     provider.kx_groups = select_kx_groups(policy.key_exchange, provider.kx_groups);
     Arc::new(provider)
+}
+
+/// Installs the `aws-lc-rs` crypto provider as the process default for crates
+/// (such as `kube-client`) that build rustls configurations without an
+/// explicit provider. Idempotent when called more than once.
+pub fn install_default_provider() {
+    let _already_installed = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
+/// Fills `dest` with cryptographically secure random bytes from the active
+/// crypto provider.
+///
+/// # Errors
+///
+/// Returns [`rustls::crypto::GetRandomFailed`] if the OS/provider CSPRNG fails.
+pub fn fill_random(dest: &mut [u8]) -> Result<(), rustls::crypto::GetRandomFailed> {
+    rustls::crypto::aws_lc_rs::default_provider()
+        .secure_random
+        .fill(dest)
 }
 
 /// Starts a TLS 1.3 [`ServerConfig`] builder using [`crypto_provider`].
