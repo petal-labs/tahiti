@@ -32,7 +32,7 @@ Forward these files with your standard cluster log shipper (for example, Fluent 
 
 ### Reload Policy Without Downtime
 
-You can update `identities`, per-identity `egress` rules, and `allowed_images` while `tahiti` runs:
+You can update `identities`, per-identity `egress` rules, `egress.upstream_tls`, and `allowed_images` while `tahiti` runs:
 
 1. Update `config.json` (or `ConfigMap/tahiti-config`).
 2. Send `SIGHUP`:
@@ -44,6 +44,36 @@ kubectl -n tahiti-system exec deployment/tahiti -- kill -HUP 1
 3. Check the structured JSON log to confirm reload succeeded.
 
 Active leases are not interrupted. If validation fails, `tahiti` rejects the change and keeps the previous policy.
+
+### Egress Upstream Hybrid PQC Telemetry and Classical Fallback
+
+By default, the egress proxy offers hybrid post-quantum key exchange (`X25519MLKEM768`) on every upstream TLS 1.3 connection (`egress.upstream_tls.kx = "hybrid"`). Hybrid key exchange adds ~1.2 KiB to the TLS `ClientHello`, which can cause legacy WAFs or middleboxes to reset or time out the connection within the 5-second `REQUEST_TIMEOUT`.
+
+Every upstream connection attempt is recorded in `egress.jsonl` (`egress.audit`):
+
+- Successful upstream handshakes write `decision: "upstream_connected"` with `upstream_tls.kx_policy`, `upstream_tls.override_applied`, and `upstream_tls.negotiated_kx_group` (for example `"X25519MLKEM768"` or `"X25519"`).
+- Failed upstream handshakes write `decision: "upstream_failed"` with `upstream_tls.negotiated_kx_group: null` and `upstream_tls.failure_reason`:
+  - `"hybrid_handshake_failed"` — TLS handshake timed out, was reset/closed by the peer, or received a TLS alert while `hybrid` was active (candidate for a per-destination `classical` override).
+  - `"tls_handshake_failed"` — certificate verification failure, protocol mismatch, or failure with `classical` already active.
+  - `"connect_failed"` — TCP connect to the pinned address failed or timed out.
+
+Tahiti does **not** automatically retry failed hybrid handshakes with `classical` key exchange, preventing active network attackers from silently forcing a harvest-now-decrypt-later downgrade. To isolate a single legacy destination without weakening cluster-internal PQC or other destinations:
+
+1. Identify affected destinations in `egress.jsonl`:
+   ```sh
+   jq 'select(.decision == "upstream_failed" and .upstream_tls.failure_reason == "hybrid_handshake_failed") | {destination, upstream_tls}' /var/lib/tahiti/egress.jsonl
+   ```
+2. Add a narrow per-destination override under `egress.upstream_tls.overrides` in `config.json`:
+   ```json
+   "upstream_tls": {
+     "kx": "hybrid",
+     "overrides": [
+       { "host": "legacy-waf.example.com", "ports": [443], "kx": "classical" }
+     ]
+   }
+   ```
+3. Reload policy live with `SIGHUP` (no restart required).
+4. Verify subsequent `upstream_connected` records for that destination show `upstream_tls.override_applied: true` and a classical `negotiated_kx_group` while other destinations continue negotiating `"X25519MLKEM768"`.
 
 ### Rotate TLS Certificates
 

@@ -18,11 +18,13 @@ mod redirect;
 mod relay;
 mod request;
 mod resolver;
+mod upstream_tls;
 
 pub use address::is_public;
 pub use audit::{
     EgressAuditError, EgressAuditEvent, EgressAuditSink, EgressDecision, EgressSubject,
     FileEgressAuditSink, MemoryEgressAuditSink, ProtocolDenial, RedirectDenial, RequestSummary,
+    UpstreamFailureReason, UpstreamTlsTelemetry,
 };
 pub use client::{EgressClient, EgressTunnel};
 pub use destination::{Destination, DestinationHost, InvalidDestination};
@@ -44,3 +46,6 @@ pub use redirect::MAX_LOCATION_BYTES;
 pub use relay::{MAX_AUDIT_PATH_BYTES, MAX_REDIRECTS};
 pub use request::{MAX_HEAD_BYTES, MAX_HEADERS};
 pub use resolver::{ResolveError, ResolveFuture, Resolver, SystemResolver};
+pub use upstream_tls::{
+    MAX_UPSTREAM_TLS_OVERRIDES, ResolvedUpstreamTls, UpstreamTlsOverride, UpstreamTlsPolicy,
+};

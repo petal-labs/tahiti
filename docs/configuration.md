@@ -36,8 +36,19 @@ Components grant no access until configured:
 | `audit.runtime` | Yes | Absolute path to the append-only runtime decision JSONL audit log. |
 | `audit.reference_key` | Yes | Absolute path to the HMAC reference key file (`32` to `4,096` raw bytes). Keys path references in `audit.files`. |
 | `kubernetes.namespace` | Yes | Target Kubernetes namespace for sandbox pods (valid DNS label). |
-| `egress` | No | In-process egress proxy settings (`listen`, `roots`, `audit`). Required if any identity lists `egress` rules. Needs `TAHITI_POD_IP` in the environment. |
+| `egress` | No | In-process egress proxy settings (`listen`, `roots`, `audit`, optional `upstream_tls`). Required if any identity lists `egress` rules. Needs `TAHITI_POD_IP` in the environment. |
 | `operators` | No | Operator management settings (`audit` log path and `identities` list). |
+
+### Egress Upstream TLS (`egress.upstream_tls`)
+
+Controls post-quantum hybrid key exchange on the egress proxy's upstream leg to public internet destinations without affecting TLS 1.3 enforcement or cluster-internal mTLS endpoints:
+
+| Field | Required | Rules |
+| --- | --- | --- |
+| `kx` | No | `"hybrid"` (default, prefers `X25519MLKEM768`) or `"classical"` (restricts upstream key exchange to classical groups without ML-KEM). Unknown values are rejected. |
+| `overrides` | No | `0` to `256` per-destination overrides of `{ "host": "<exact-or-*.suffix>", "ports": [443], "kx": "hybrid" \| "classical" }`. `ports` is optional (`1` to `16` non-zero ports when present; matches any port when omitted). IP literals and duplicate overlapping rules are rejected. |
+
+Precedence: exact host + port → exact host (any port) → longest wildcard suffix + port → longest wildcard suffix (any port) → `egress.upstream_tls.kx` default.
 
 ### Identity Egress Rules (`identities[].egress`)
 
@@ -72,6 +83,7 @@ Tahiti reloads these sections atomically on `SIGHUP` without dropping active lea
 
 - `identities` (including per-identity `egress` rules)
 - `allowed_images`
+- `egress.upstream_tls` (default `kx` and per-destination `overrides`)
 
 Other fields (`listen`, `tls`, `state`, `audit`, `kubernetes`, `operators`) require a service restart. If the updated file fails validation, Tahiti logs a structured error and keeps the previous policy.
 

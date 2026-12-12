@@ -430,7 +430,9 @@ impl Fixture {
             .filter(|decision| {
                 !matches!(
                     decision,
-                    EgressDecision::RequestStarted | EgressDecision::RequestCompleted
+                    EgressDecision::UpstreamConnected
+                        | EgressDecision::RequestStarted
+                        | EgressDecision::RequestCompleted
                 )
             })
             .collect()

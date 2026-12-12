@@ -27,10 +27,12 @@ use tokio_rustls::{TlsAcceptor, TlsConnector, server::TlsStream};
 use crate::{
     DenyReason, DestinationHost, DestinationPolicy, EgressAuditEvent, EgressAuditSink,
     EgressDecision, EgressError, EgressSubject, PolicyDecision, PolicyVerdict, ProtocolDenial,
-    QuotaKind, RedirectDenial, RequestSummary,
+    QuotaKind, RedirectDenial, RequestSummary, ResolvedUpstreamTls, UpstreamFailureReason,
+    UpstreamTlsPolicy, UpstreamTlsTelemetry,
     quota::{EgressQuotas, QuotaLedger, TunnelPermit},
     relay::Relay,
     request::{HeadError, read_head},
+    upstream_tls::kx_policy_name,
 };
 
 /// Maximum simultaneously served guest connections.
@@ -86,7 +88,9 @@ pub(crate) struct Inner {
     pub(crate) policy: Arc<dyn DestinationPolicy>,
     audit: Arc<dyn EgressAuditSink>,
     upstream: Arc<dyn UpstreamConnector>,
-    upstream_tls: Arc<ClientConfig>,
+    upstream_tls_hybrid: Arc<ClientConfig>,
+    upstream_tls_classical: Arc<ClientConfig>,
+    upstream_tls_policy: RwLock<Arc<UpstreamTlsPolicy>>,
     pub(crate) ledger: Arc<QuotaLedger>,
     next_tunnel: AtomicU64,
     pub(crate) clock: Arc<dyn Clock>,
@@ -98,6 +102,7 @@ pub struct ProxyOptions {
     upstream: Arc<dyn UpstreamConnector>,
     upstream_roots: Arc<RootCertStore>,
     quotas: EgressQuotas,
+    upstream_tls: UpstreamTlsPolicy,
 }
 
 impl ProxyOptions {
@@ -126,6 +131,7 @@ impl ProxyOptions {
             upstream,
             upstream_roots: Arc::new(upstream_roots),
             quotas: EgressQuotas::default(),
+            upstream_tls: UpstreamTlsPolicy::default(),
         }
     }
 
@@ -133,6 +139,14 @@ impl ProxyOptions {
     #[must_use]
     pub fn with_quotas(mut self, quotas: EgressQuotas) -> Self {
         self.quotas = quotas;
+        self
+    }
+
+    /// Replaces the upstream TLS key-exchange policy and per-destination
+    /// overrides (#214).
+    #[must_use]
+    pub fn with_upstream_tls(mut self, upstream_tls: UpstreamTlsPolicy) -> Self {
+        self.upstream_tls = upstream_tls;
         self
     }
 }
@@ -202,7 +216,16 @@ impl EgressProxy {
     ) -> Result<Self, EgressError> {
         let clock: Arc<dyn Clock> = Arc::new(clock);
         let config = server_config(identity, &clock)?;
-        let upstream_tls = upstream_config(&options.upstream_roots, &clock)?;
+        let upstream_tls_hybrid = upstream_config(
+            &options.upstream_roots,
+            &clock,
+            tahiti_tls::KeyExchangePolicy::Hybrid,
+        )?;
+        let upstream_tls_classical = upstream_config(
+            &options.upstream_roots,
+            &clock,
+            tahiti_tls::KeyExchangePolicy::Classical,
+        )?;
         let upstream = options.upstream;
         let ledger = Arc::new(QuotaLedger::new(options.quotas));
         Ok(Self {
@@ -214,12 +237,38 @@ impl EgressProxy {
                 policy,
                 audit,
                 upstream,
-                upstream_tls,
+                upstream_tls_hybrid,
+                upstream_tls_classical,
+                upstream_tls_policy: RwLock::new(Arc::new(options.upstream_tls)),
                 ledger,
                 next_tunnel: AtomicU64::new(1),
                 clock,
             }),
         })
+    }
+
+    /// Atomically replaces the upstream TLS key-exchange policy and
+    /// per-destination overrides (#214). Affects subsequent upstream handshakes
+    /// without interrupting active tunnels.
+    pub fn replace_upstream_tls(&self, policy: UpstreamTlsPolicy) {
+        let mut guard = self
+            .inner
+            .upstream_tls_policy
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Arc::new(policy);
+    }
+
+    /// Returns a snapshot of the active upstream TLS key-exchange policy.
+    #[must_use]
+    pub fn upstream_tls_policy(&self) -> Arc<UpstreamTlsPolicy> {
+        Arc::clone(
+            &self
+                .inner
+                .upstream_tls_policy
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
     }
 
     /// Replaces the proxy's server certificate with one from the same
@@ -349,6 +398,13 @@ impl Inner {
             && self.leases.is_active(grant.authorization(), grant.target())
     }
 
+    fn upstream_tls_for(&self, host: &str, port: u16) -> ResolvedUpstreamTls {
+        self.upstream_tls_policy
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .resolve(host, port)
+    }
+
     pub(crate) fn record(&self, record: Record) -> bool {
         let Some(at_unix_ms) = self.now_ms() else {
             return false;
@@ -365,6 +421,7 @@ impl Inner {
                 tunnel: record.tunnel,
                 request: record.request,
                 quota: record.quota,
+                upstream_tls: record.upstream_tls,
                 at_unix_ms,
             })
             .is_ok()
@@ -383,6 +440,7 @@ pub(crate) struct Record {
     pub(crate) tunnel: Option<u64>,
     pub(crate) request: Option<RequestSummary>,
     pub(crate) quota: Option<QuotaKind>,
+    pub(crate) upstream_tls: Option<UpstreamTlsTelemetry>,
 }
 
 impl Record {
@@ -398,6 +456,7 @@ impl Record {
             tunnel: None,
             request: None,
             quota: None,
+            upstream_tls: None,
         }
     }
 }
@@ -597,13 +656,30 @@ async fn intercept(
     target: Target,
 ) -> Option<()> {
     let destination = format!("{}:{}", target.name, target.port);
-    let Some(upstream) = connect_upstream(inner, &target).await else {
-        let mut record = Record::new(EgressDecision::UpstreamFailed, Some(target.subject.clone()));
-        record.destination = Some(destination);
-        record.tunnel = Some(target.tunnel);
-        let _recorded = inner.record(record);
-        return reply_and_close(guest, BAD_GATEWAY).await;
+    let (upstream, upstream_tls) = match connect_upstream(inner, &target).await {
+        Ok(connected) => connected,
+        Err(telemetry) => {
+            let mut record =
+                Record::new(EgressDecision::UpstreamFailed, Some(target.subject.clone()));
+            record.destination = Some(destination);
+            record.pinned = Some(target.address);
+            record.tunnel = Some(target.tunnel);
+            record.upstream_tls = Some(telemetry);
+            let _recorded = inner.record(record);
+            return reply_and_close(guest, BAD_GATEWAY).await;
+        }
     };
+    let mut connected_record = Record::new(
+        EgressDecision::UpstreamConnected,
+        Some(target.subject.clone()),
+    );
+    connected_record.destination = Some(destination.clone());
+    connected_record.pinned = Some(target.address);
+    connected_record.tunnel = Some(target.tunnel);
+    connected_record.upstream_tls = Some(upstream_tls);
+    if !inner.record(connected_record) {
+        return reply_and_close(guest, UNAVAILABLE).await;
+    }
     guest.write_all(ESTABLISHED).await.ok()?;
     guest.flush().await.ok()?;
 
@@ -682,30 +758,106 @@ async fn intercept(
 }
 
 /// TCP to the pinned address through the connector, then TLS verified for
-/// the destination name against the configured roots.
+/// the destination name against the configured roots using the resolved
+/// key-exchange policy (`hybrid` or per-destination `classical` override).
 async fn connect_upstream(
     inner: &Inner,
     target: &Target,
-) -> Option<tokio_rustls::client::TlsStream<TcpStream>> {
-    let server_name = ServerName::try_from(target.name.clone()).ok()?;
-    tokio::time::timeout(REQUEST_TIMEOUT, async {
-        let stream = inner.upstream.connect(target.address).await.ok()?;
-        TlsConnector::from(Arc::clone(&inner.upstream_tls))
-            .connect(server_name, stream)
-            .await
-            .ok()
-    })
-    .await
-    .ok()?
+) -> Result<
+    (
+        tokio_rustls::client::TlsStream<TcpStream>,
+        UpstreamTlsTelemetry,
+    ),
+    UpstreamTlsTelemetry,
+> {
+    let resolved = inner.upstream_tls_for(&target.name, target.port);
+    let kx_policy = kx_policy_name(resolved.key_exchange);
+    let failure = |reason: UpstreamFailureReason| UpstreamTlsTelemetry {
+        kx_policy,
+        override_applied: resolved.override_applied,
+        negotiated_kx_group: None,
+        failure_reason: Some(reason),
+    };
+    let Ok(server_name) = ServerName::try_from(target.name.clone()) else {
+        return Err(failure(UpstreamFailureReason::TlsHandshakeFailed));
+    };
+    let config = match resolved.key_exchange {
+        tahiti_tls::KeyExchangePolicy::Hybrid => Arc::clone(&inner.upstream_tls_hybrid),
+        tahiti_tls::KeyExchangePolicy::Classical => Arc::clone(&inner.upstream_tls_classical),
+    };
+    let deadline = tokio::time::Instant::now() + REQUEST_TIMEOUT;
+    let Ok(Ok(stream)) =
+        tokio::time::timeout_at(deadline, inner.upstream.connect(target.address)).await
+    else {
+        return Err(failure(UpstreamFailureReason::ConnectFailed));
+    };
+    let handshake = tokio::time::timeout_at(
+        deadline,
+        TlsConnector::from(config).connect(server_name, stream),
+    )
+    .await;
+    let tls = match handshake {
+        Ok(Ok(tls)) => tls,
+        Err(_elapsed) => {
+            let reason = if resolved.key_exchange == tahiti_tls::KeyExchangePolicy::Hybrid {
+                UpstreamFailureReason::HybridHandshakeFailed
+            } else {
+                UpstreamFailureReason::TlsHandshakeFailed
+            };
+            return Err(failure(reason));
+        }
+        Ok(Err(error)) => {
+            return Err(failure(classify_tls_failure(resolved.key_exchange, &error)));
+        }
+    };
+    let negotiated_kx_group = tls
+        .get_ref()
+        .1
+        .negotiated_key_exchange_group()
+        .map(|group| format!("{:?}", group.name()));
+    Ok((
+        tls,
+        UpstreamTlsTelemetry {
+            kx_policy,
+            override_applied: resolved.override_applied,
+            negotiated_kx_group,
+            failure_reason: None,
+        },
+    ))
+}
+
+fn classify_tls_failure(
+    key_exchange: tahiti_tls::KeyExchangePolicy,
+    error: &std::io::Error,
+) -> UpstreamFailureReason {
+    if key_exchange != tahiti_tls::KeyExchangePolicy::Hybrid {
+        return UpstreamFailureReason::TlsHandshakeFailed;
+    }
+    if let Some(tls_err) = error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+    {
+        return match tls_err {
+            rustls::Error::AlertReceived(_) => UpstreamFailureReason::HybridHandshakeFailed,
+            _ => UpstreamFailureReason::TlsHandshakeFailed,
+        };
+    }
+    match error.kind() {
+        std::io::ErrorKind::ConnectionReset
+        | std::io::ErrorKind::UnexpectedEof
+        | std::io::ErrorKind::BrokenPipe
+        | std::io::ErrorKind::ConnectionAborted
+        | std::io::ErrorKind::TimedOut => UpstreamFailureReason::HybridHandshakeFailed,
+        _ => UpstreamFailureReason::TlsHandshakeFailed,
+    }
 }
 
 fn upstream_config(
     roots: &Arc<RootCertStore>,
     clock: &Arc<dyn Clock>,
+    key_exchange: tahiti_tls::KeyExchangePolicy,
 ) -> Result<Arc<ClientConfig>, EgressError> {
-    let provider = tahiti_tls::crypto_provider_with(tahiti_tls::TlsPolicy::upstream(
-        tahiti_tls::KeyExchangePolicy::Hybrid,
-    ));
+    let provider = tahiti_tls::crypto_provider_with(tahiti_tls::TlsPolicy::upstream(key_exchange));
     let mut config = tahiti_tls::client_config_builder_with_details(
         provider,
         Arc::new(ClockTimeProvider::new(Arc::clone(clock))),

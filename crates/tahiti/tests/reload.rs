@@ -227,3 +227,105 @@ async fn reloading_invalid_policy_fails_closed_and_keeps_previous_policy_intact(
         .expect_err("previous policy still refuses IMAGE_B");
     assert_eq!(still_refused.kind(), ServiceErrorKind::Forbidden);
 }
+
+#[tokio::test]
+async fn reloading_egress_upstream_tls_updates_live_and_rejects_invalid_config() {
+    use tahiti_tls::KeyExchangePolicy;
+
+    let dir = TempDir::new("reload-upstream-tls");
+    let pki = Pki::new();
+    let mut doc = config_document(&dir, &pki);
+    let roots_path = dir.join("roots.pem");
+    std::fs::write(&roots_path, pki.root_pem()).expect("roots pem");
+    doc["egress"] = json!({
+        "listen": "127.0.0.1:8444",
+        "roots": roots_path,
+        "audit": dir.join("egress.jsonl"),
+        "upstream_tls": {
+            "kx": "hybrid",
+            "overrides": [
+                {"host": "legacy.example.com", "ports": [443], "kx": "classical"},
+            ],
+        },
+    });
+    let config_path = dir.join("config.json");
+    std::fs::write(&config_path, serde_json::to_vec(&doc).expect("json")).expect("write");
+
+    let mut initial = ServiceConfig::load(&config_path).expect("initial config");
+    initial.advertise_egress_at("127.0.0.1".parse().expect("ip"));
+    let prepared = prepare(
+        initial,
+        Arc::new(TestBackend::default()),
+        Arc::new(NoGuestHelper),
+        None,
+        None,
+    )
+    .await
+    .expect("prepared");
+    let reloader = prepared.reloader();
+    let proxy = prepared
+        .egress
+        .as_ref()
+        .expect("egress proxy")
+        .proxy
+        .clone();
+
+    // Initial policy: default hybrid, legacy.example.com:443 overridden to classical.
+    let active = proxy.upstream_tls_policy();
+    assert_eq!(active.default_kx(), KeyExchangePolicy::Hybrid);
+    let legacy = active.resolve("legacy.example.com", 443);
+    assert_eq!(legacy.key_exchange, KeyExchangePolicy::Classical);
+    assert!(legacy.override_applied);
+    let modern = active.resolve("modern.example.com", 443);
+    assert_eq!(modern.key_exchange, KeyExchangePolicy::Hybrid);
+    assert!(!modern.override_applied);
+
+    // Invalid reload candidates fail closed and keep the previous upstream_tls intact.
+    for invalid in [
+        json!({"kx": "rsa"}),
+        json!({"kx": "hybrid", "unknown_field": true}),
+        json!({"kx": "hybrid", "overrides": [{"host": "10.0.0.1", "kx": "classical"}]}),
+        json!({"kx": "hybrid", "overrides": [{"host": "legacy.example.com", "ports": [0], "kx": "classical"}]}),
+        json!({"kx": "hybrid", "overrides": [
+            {"host": "legacy.example.com", "ports": [443], "kx": "classical"},
+            {"host": "legacy.example.com", "ports": [443], "kx": "hybrid"},
+        ]}),
+    ] {
+        let mut bad = doc.clone();
+        bad["egress"]["upstream_tls"] = invalid;
+        std::fs::write(&config_path, serde_json::to_vec(&bad).expect("json")).expect("write");
+        assert_eq!(
+            reloader.reload_from_file(&config_path),
+            Err(StartupError::Configuration)
+        );
+        let unchanged = proxy.upstream_tls_policy();
+        assert_eq!(
+            unchanged.resolve("legacy.example.com", 443).key_exchange,
+            KeyExchangePolicy::Classical
+        );
+        assert_eq!(
+            unchanged.resolve("modern.example.com", 443).key_exchange,
+            KeyExchangePolicy::Hybrid
+        );
+    }
+
+    // Valid reload updates default kx and overrides atomically on the live proxy.
+    let mut updated = doc.clone();
+    updated["egress"]["upstream_tls"] = json!({
+        "kx": "classical",
+        "overrides": [{"host": "*.pqc.example.com", "kx": "hybrid"}],
+    });
+    std::fs::write(&config_path, serde_json::to_vec(&updated).expect("json")).expect("write");
+    reloader
+        .reload_from_file(&config_path)
+        .expect("valid upstream_tls reload");
+
+    let next_policy = proxy.upstream_tls_policy();
+    assert_eq!(next_policy.default_kx(), KeyExchangePolicy::Classical);
+    let pqc = next_policy.resolve("api.pqc.example.com", 443);
+    assert_eq!(pqc.key_exchange, KeyExchangePolicy::Hybrid);
+    assert!(pqc.override_applied);
+    let other = next_policy.resolve("other.example.com", 443);
+    assert_eq!(other.key_exchange, KeyExchangePolicy::Classical);
+    assert!(!other.override_applied);
+}
