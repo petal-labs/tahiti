@@ -55,8 +55,19 @@ assert_contains crates/tahiti-tls/src/lib.rs 'builder_with_details'
 assert_contains crates/tahiti-tls/src/lib.rs '&[&rustls::version::TLS13]'
 assert_contains crates/tahiti-tls/src/lib.rs 'CipherSuite::TLS13_AES_256_GCM_SHA384'
 assert_contains crates/tahiti-tls/src/lib.rs 'CipherSuite::TLS13_CHACHA20_POLY1305_SHA256'
-assert_contains crates/tahiti-tls/src/lib.rs 'pub static KEY_ALGORITHM'
+assert_contains crates/tahiti-tls/src/lib.rs 'pub static KEY_ALGORITHM: &rcgen::SignatureAlgorithm = &rcgen::PKCS_ECDSA_P384_SHA384;'
 assert_contains crates/tahiti-tls/src/lib.rs 'pub enum KeyExchangePolicy'
+
+# No implicit rcgen::KeyPair::generate() calls anywhere in crates/, and no
+# direct KeyPair::generate_for() calls in production code outside tahiti-tls.
+if grep -R -Eq 'KeyPair::generate\(' "${ROOT_DIR}/crates"; then
+  fail 'implicit rcgen::KeyPair::generate() call found in crates/'
+fi
+
+keygen_hits="$(grep -R -l -E 'KeyPair::generate_for\(' "${ROOT_DIR}"/crates/*/src || true)"
+if [[ "${keygen_hits}" != "${ROOT_DIR}/crates/tahiti-tls/src/lib.rs" ]]; then
+  fail "direct KeyPair::generate_for() call found in production code outside crates/tahiti-tls/src/lib.rs: ${keygen_hits}"
+fi
 
 # tahiti-tls must never expose dangerous verifiers or log key material.
 if grep -R -Eq 'dangerous\(|println!|eprintln!|dbg!|tracing::|log::' "${ROOT_DIR}/crates/tahiti-tls/src"; then

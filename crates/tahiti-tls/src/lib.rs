@@ -16,9 +16,12 @@ use rustls::{
 
 /// The key and signature algorithm used for every Tahiti-minted key pair.
 ///
-/// Pinning the algorithm explicitly prevents `rcgen` upgrades or provider
-/// swaps from silently changing generated keys.
-pub static KEY_ALGORITHM: &rcgen::SignatureAlgorithm = &rcgen::PKCS_ECDSA_P256_SHA256;
+/// Pinning `PKCS_ECDSA_P384_SHA384` explicitly prevents `rcgen` upgrades or
+/// provider swaps from silently changing generated keys and aligns ephemeral
+/// certificates with NSA/CNSA interim guidance and `rustls`'s P-384
+/// prioritization. Note that this provides crypto-agility rather than
+/// post-quantum signature security; ML-DSA readiness is tracked separately.
+pub static KEY_ALGORITHM: &rcgen::SignatureAlgorithm = &rcgen::PKCS_ECDSA_P384_SHA384;
 
 /// Ordered 256-bit TLS 1.3 cipher suites permitted on internal and mTLS links.
 const INTERNAL_CIPHER_SUITES: [CipherSuite; 2] = [
