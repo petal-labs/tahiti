@@ -12,6 +12,7 @@ Components grant no access until configured:
 - **Images:** When `allowed_images` is set, only listed SHA-256 digest-pinned images can start.
 - **Operators:** Without `operators`, Tahiti serves no operator endpoints.
 - **Runtime:** Production always uses Kata Containers (`kata-qemu`). No configuration field selects a weaker runtime.
+- **TLS & Cryptography:** Every endpoint requires TLS 1.3 via `tahiti-tls` (`aws-lc-rs`) with hybrid `X25519MLKEM768` key exchange preferred by default, 256-bit AEAD suites on internal mTLS links, pinned `ECDSA-P384` ephemeral keys, and no silent classical downgrade on upstream handshake failure.
 
 ## Service
 
@@ -112,4 +113,6 @@ These limits are fixed in code and cannot be raised by workloads:
 | Egress redirects | `10` hops (each hop re-checked) |
 | Egress default per-workspace quota | `1,000` requests/hour, `1 GiB`/hour, `16` tunnels, `10 min`/tunnel |
 | Guest local forwarder (`127.0.0.1:3128`) | `64` connections, `5 s` forward timeout |
+| Guest mTLS bundle / interception CA ceilings (`tahiti-tls`) | `65,536` bytes (`64 KiB`) guest bundle; `16,384` bytes (`16 KiB`) interception CA (ML-DSA-65/87 ready) |
+| Egress upstream CA bundle (`egress.roots`) | `1 MiB` maximum PEM file; `30`-day freshness warning threshold (`MAX_TRUST_BUNDLE_AGE_DAYS`) |
 | Sandbox pod resources (fixed by driver) | Requests: `100m` CPU, `128 MiB` RAM; Limits: `1` CPU, `1 GiB` RAM; `/workspace`: `1 GiB`; `/tmp`: `256 MiB` |

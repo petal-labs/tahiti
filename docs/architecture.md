@@ -24,21 +24,21 @@ Tahiti consists of ten focused crates:
 | `tahiti-manager` | Exclusive lease ownership, idempotent create/release, file locking, and orphan reaping. |
 | `tahiti-guest-channel` | Per-lease mTLS channel, unprivileged `tahiti-guest` helper, and local egress forwarder. |
 | `tahiti-egress` | Lease-authenticated, SSRF-safe outbound HTTP/HTTPS egress proxy and `tahiti-egress-probe`. |
-| `tahiti-tls` | Centralized TLS 1.3-only rustls configuration, 256-bit internal cipher policy, key-exchange policy, and pinned `rcgen` key generation. |
-| `tahiti-workspace` | Pluggable encrypted workspace volume ownership and attachment boundary. |
+| `tahiti-tls` | Centralized TLS 1.3-only `rustls`/`aws-lc-rs` policy, hybrid `X25519MLKEM768` key exchange, 256-bit internal cipher suites, pinned `ECDSA-P384` `rcgen` key generation, and ML-DSA-ready bundle ceilings. |
+| `tahiti-workspace` | Pluggable encrypted workspace volume ownership, attachment boundary, and `zeroize`-hardened snapshot manifest MACs. |
 
 ## Request Flow
 
 ```text
 Agent / Orchestrator (Client with mTLS SPIFFE cert)
-        │  TLS 1.3 mTLS (HTTP/1.1, Protocol v1.9.0)
+        │  TLS 1.3 hybrid (X25519MLKEM768) mTLS (HTTP/1.1, Protocol v1.9.0)
         ▼
 tahiti Control-Plane Daemon
   ├── Auth: verify SPIFFE URI -> immutable AuthorizationContext
   ├── Manager: lock state file, check exclusive lease & idempotency
   ├── Driver: create/reap Kata Sandbox CRD in sandbox namespace
-  ├── Guest Channel: call tahiti-guest inside VM over per-lease mTLS
-  └── Egress Proxy: mediate allowed outbound HTTPS from guest
+  ├── Guest Channel: call tahiti-guest inside VM over per-lease hybrid TLS 1.3 mTLS
+  └── Egress Proxy: re-originate allowed outbound HTTPS over hybrid TLS 1.3
         │
         ▼
 Sandbox VM (Kata Containers / kata-qemu)
@@ -52,9 +52,20 @@ Sandbox VM (Kata Containers / kata-qemu)
 
 ### Authentication and Authorization (`tahiti-auth`)
 
-Every client connects over TLS 1.3 with a client certificate signed by `tls.client_ca`. The certificate must contain one SPIFFE URI SAN.
+Every client connects over TLS 1.3 hybrid (`X25519MLKEM768`) mutual TLS with a client certificate signed by `tls.client_ca`. The certificate must contain one SPIFFE URI SAN.
 
 Tahiti maps that SPIFFE URI to an immutable `AuthorizationContext` containing `(tenant, workspace, run)`. Requests cannot override tenant, workspace, or run fields. Operator principals are separate from workload principals and cannot overlap.
+
+### Cryptographic Policy and Post-Quantum Hardening (`tahiti-tls`)
+
+Every TLS listener, client, Kubernetes API client (`kube-client`), CSPRNG call, and ephemeral `rcgen` certificate issuer routes through `tahiti-tls` on `aws-lc-rs`:
+
+- **TLS 1.3 only with hybrid `X25519MLKEM768`:** All control-plane, guest-channel, egress mTLS, egress interception, egress upstream, and `kube-client` connections negotiate TLS 1.3 only and offer hybrid `X25519MLKEM768` key exchange first by default, mitigating harvest-now-decrypt-later attacks while remaining compatible with classical TLS 1.3 peers.
+- **256-bit internal cipher suites:** Internal mTLS endpoints (`TlsPolicy::INTERNAL`) permit only `TLS13_AES_256_GCM_SHA384` and `TLS13_CHACHA20_POLY1305_SHA256`; only the public egress upstream leg retains `TLS13_AES_128_GCM_SHA256` as a lowest-priority compatibility fallback.
+- **Pinned `ECDSA-P384` ephemeral PKI & ML-DSA readiness:** Ephemeral guest-channel and interception CAs/leaves are minted exclusively with `KEY_ALGORITHM` (`PKCS_ECDSA_P384_SHA384`). Internal transport and Kubernetes Secret ceilings (`MAX_GUEST_BUNDLE_BYTES = 64 KiB`, `MAX_INTERCEPTION_AUTHORITY_BYTES = 16 KiB`) are synchronized in `tahiti-tls` ahead of ML-DSA certificate adoption.
+- **Zeroized symmetric keys:** Both file-audit `Pseudonymizer` and workspace `SnapshotIntegrityKey` store HMAC-SHA256 key material in `zeroize::Zeroizing` wrappers.
+
+See [`docs/security.md#cryptography-and-post-quantum-status`](security.md#cryptography-and-post-quantum-status) for the full Cryptographic Bill of Materials (CBOM), guest OpenSSL 3.0 boundary, and ADR-038 ML-DSA benchmarking gate.
 
 ### Sandbox Lifecycle and Leases (`tahiti-manager`, `tahiti-driver`, `tahiti-driver-k8s`)
 
@@ -72,7 +83,7 @@ The Kubernetes driver creates hardened Agent Sandbox resources pinned to `Runtim
 
 ### Guest Channel and Helper (`tahiti-guest-channel`)
 
-Each leased sandbox receives a unique, short-lived mutual TLS bundle mounted at startup. The unprivileged `tahiti-guest` binary serves control-plane requests over that channel:
+Each leased sandbox receives a unique, short-lived `ECDSA-P384` mutual TLS bundle mounted at startup (capped at `64 KiB` for ML-DSA readiness). The unprivileged `tahiti-guest` binary serves control-plane requests over that TLS 1.3 hybrid (`X25519MLKEM768`) channel:
 
 - **Command execution (`execSandbox`):** Runs `argv` directly without a shell. Enforces timeouts, output caps, and process-tree cleanup.
 - **Confined file access:** Resolves every path component inside `/workspace` with no-follow semantics to block path traversal and symlink escape.
@@ -85,8 +96,8 @@ Sandbox nodes run a host-level `nftables` deny-all ruleset that does not rely on
 When an identity binding includes `egress` allow rules and the sandbox requests scope `network.egress`:
 
 1. `tahiti-guest` starts a local HTTP `CONNECT` forwarder on `127.0.0.1:3128`.
-2. The forwarder connects over per-lease mutual TLS to the in-process `tahiti-egress` proxy on the control plane.
-3. The proxy checks the live lease, resolves DNS on the proxy side, blocks all private/link-local/metadata/IP-literal targets, re-checks redirects, and enforces request, byte, and tunnel quotas.
+2. The forwarder connects over per-lease hybrid TLS 1.3 mutual TLS to the in-process `tahiti-egress` proxy on the control plane.
+3. The proxy checks the live lease, resolves DNS on the proxy side, blocks all private/link-local/metadata/IP-literal targets, re-checks redirects, terminates the guest's inner TLS session and re-originates a fresh hybrid `X25519MLKEM768` TLS 1.3 upstream session (with optional explicit, audited per-destination `classical` overrides and `SIGHUP`-reloadable `egress.roots`), and enforces request, byte, and tunnel quotas.
 
 ### Namespace Admission (`deploy/service/admission.yaml`)
 
