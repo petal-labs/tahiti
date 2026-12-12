@@ -92,4 +92,16 @@ assert_file deploy/cluster/encryption-config.example.yaml
 assert_contains deploy/cluster/kubeadm.yaml 'encryptionAlgorithm: ECDSA-P384'
 assert_contains deploy/cluster/encryption-config.example.yaml 'kind: EncryptionConfiguration'
 
+# ML-DSA readiness ceilings stay synchronized in tahiti-tls, and
+# SnapshotIntegrityKey uses zeroize rather than elidable fill(0) (#220).
+assert_contains crates/tahiti-tls/src/lib.rs 'pub const MAX_GUEST_BUNDLE_BYTES: usize = 65_536;'
+assert_contains crates/tahiti-tls/src/lib.rs 'pub const MAX_INTERCEPTION_AUTHORITY_BYTES: usize = 16_384;'
+assert_contains crates/tahiti-guest-channel/src/bundle.rs 'pub const MAX_BUNDLE_BYTES: usize = tahiti_tls::MAX_GUEST_BUNDLE_BYTES;'
+assert_contains crates/tahiti-driver-k8s/src/guest.rs 'pub const MAX_GUEST_BUNDLE_BYTES: usize = tahiti_tls::MAX_GUEST_BUNDLE_BYTES;'
+assert_contains crates/tahiti-driver-k8s/src/guest.rs 'pub const MAX_INTERCEPTION_AUTHORITY_BYTES: usize = tahiti_tls::MAX_INTERCEPTION_AUTHORITY_BYTES;'
+assert_contains crates/tahiti-workspace/src/snapshot.rs 'Zeroizing<[u8; 32]>'
+if grep -Fq '.fill(0)' "${ROOT_DIR}/crates/tahiti-workspace/src/snapshot.rs"; then
+  fail 'SnapshotIntegrityKey uses elidable fill(0) instead of zeroize'
+fi
+
 printf 'TLS policy contract passed\n'

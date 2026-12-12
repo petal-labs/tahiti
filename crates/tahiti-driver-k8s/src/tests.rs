@@ -1796,7 +1796,7 @@ async fn a_bundle_is_written_rotated_and_withdrawn_only_for_its_lease() {
         json!({"bundle.json": "eyJzZWNvbmQiOjJ9", "interception-ca.pem": ""})
     );
 
-    for bad in [Vec::new(), vec![b'x'; 16_385]] {
+    for bad in [Vec::new(), vec![b'x'; crate::MAX_GUEST_BUNDLE_BYTES + 1]] {
         let error = rig
             .driver
             .deliver_guest_bundle(&authorization(), LEASE, "sandbox-1", &bad, &cancellation)
@@ -1989,12 +1989,88 @@ async fn a_granted_guests_interception_authority_is_mounted_beside_its_bundle() 
             LEASE,
             "sandbox-1",
             b"{}",
-            Some(&vec![b'x'; 16_385]),
+            Some(&vec![
+                b'x';
+                crate::guest::MAX_INTERCEPTION_AUTHORITY_BYTES + 1
+            ]),
             &cancellation,
         )
         .await
         .expect_err("an oversized authority");
     assert_eq!(error.code(), DriverErrorCode::InvalidRequest);
+}
+
+#[tokio::test]
+async fn ml_dsa_sized_bundle_and_interception_authority_pass_while_oversized_fail_closed() {
+    const K8S_SECRET_LIMIT_BYTES: usize = 1_048_576;
+    const {
+        assert!(
+            crate::MAX_GUEST_BUNDLE_BYTES >= 65_536,
+            "MAX_GUEST_BUNDLE_BYTES must be >= 65_536 for ML-DSA readiness"
+        );
+        assert!(
+            crate::guest::MAX_INTERCEPTION_AUTHORITY_BYTES >= 16_384,
+            "MAX_INTERCEPTION_AUTHORITY_BYTES must be >= 16_384 for ML-DSA-87 CA certs"
+        );
+    }
+
+    let rig = guest_rig();
+    let cancellation = CancellationToken::new();
+    let ml_dsa_bundle = vec![b'a'; 42_000];
+    let ml_dsa_authority = vec![b'b'; 10_240];
+    rig.driver
+        .deliver_guest_credentials(
+            &authorization(),
+            LEASE,
+            "sandbox-1",
+            &ml_dsa_bundle,
+            Some(&ml_dsa_authority),
+            &cancellation,
+        )
+        .await
+        .expect("42 KiB bundle + 10 KiB authority must be accepted");
+
+    let secret = rig.secrets.secret(&bundle_secret()).expect("secret");
+    let encoded_secret = serde_json::to_vec(&secret).expect("serialize secret");
+    assert!(
+        encoded_secret.len() < K8S_SECRET_LIMIT_BYTES,
+        "rendered Secret ({} bytes) must remain well under Kubernetes 1 MiB limit",
+        encoded_secret.len()
+    );
+
+    let oversized_bundle = vec![b'a'; crate::MAX_GUEST_BUNDLE_BYTES + 1];
+    assert_eq!(
+        rig.driver
+            .deliver_guest_credentials(
+                &authorization(),
+                LEASE,
+                "sandbox-1",
+                &oversized_bundle,
+                Some(&ml_dsa_authority),
+                &cancellation,
+            )
+            .await
+            .expect_err("bundle above MAX_GUEST_BUNDLE_BYTES must fail closed")
+            .code(),
+        DriverErrorCode::InvalidRequest
+    );
+
+    let oversized_authority = vec![b'b'; crate::guest::MAX_INTERCEPTION_AUTHORITY_BYTES + 1];
+    assert_eq!(
+        rig.driver
+            .deliver_guest_credentials(
+                &authorization(),
+                LEASE,
+                "sandbox-1",
+                &ml_dsa_bundle,
+                Some(&oversized_authority),
+                &cancellation,
+            )
+            .await
+            .expect_err("authority above MAX_INTERCEPTION_AUTHORITY_BYTES must fail closed")
+            .code(),
+        DriverErrorCode::InvalidRequest
+    );
 }
 
 /// The admission policy (ADR-060) is tested against the driver's own

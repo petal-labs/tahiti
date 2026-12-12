@@ -7,6 +7,7 @@ use sha2::Sha256;
 use tahiti_auth::AuthorizationContext;
 use tahiti_driver::CancellationToken;
 use tahiti_manager::Clock;
+use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::model::{WorkspaceScope, validate_compute_id};
 use crate::{
@@ -27,7 +28,7 @@ type HmacSha256 = Hmac<Sha256>;
 /// A control-plane-only key used to authenticate secret-free manifests.
 pub struct SnapshotIntegrityKey {
     version: u32,
-    bytes: [u8; 32],
+    bytes: Zeroizing<[u8; 32]>,
 }
 
 impl SnapshotIntegrityKey {
@@ -36,17 +37,17 @@ impl SnapshotIntegrityKey {
     /// # Errors
     ///
     /// Rejects the all-zero placeholder so an unset key cannot silently sign manifests.
-    pub fn new(version: u32, bytes: [u8; 32]) -> Result<Self, WorkspaceVolumeError> {
+    pub fn new(version: u32, mut bytes: [u8; 32]) -> Result<Self, WorkspaceVolumeError> {
         if version == 0 || bytes.iter().all(|byte| *byte == 0) {
+            bytes.zeroize();
             return Err(WorkspaceVolumeError::invalid_request());
         }
-        Ok(Self { version, bytes })
-    }
-}
-
-impl Drop for SnapshotIntegrityKey {
-    fn drop(&mut self) {
-        self.bytes.fill(0);
+        let key = Zeroizing::new(bytes);
+        bytes.zeroize();
+        Ok(Self {
+            version,
+            bytes: key,
+        })
     }
 }
 
@@ -485,7 +486,8 @@ fn sign(
     key: &SnapshotIntegrityKey,
 ) -> Result<String, WorkspaceVolumeError> {
     let bytes = serde_json::to_vec(manifest).map_err(|_error| invalid_manifest())?;
-    let mut mac = HmacSha256::new_from_slice(&key.bytes).map_err(|_error| integrity_error())?;
+    let mut mac =
+        HmacSha256::new_from_slice(key.bytes.as_slice()).map_err(|_error| integrity_error())?;
     mac.update(&bytes);
     Ok(format!("{:x}", mac.finalize().into_bytes()))
 }
@@ -500,7 +502,8 @@ fn verify_signature(
     }
     let bytes = serde_json::to_vec(&unsigned).map_err(|_error| invalid_manifest())?;
     let signature = decode_checksum(&stored.integrity_checksum).ok_or_else(integrity_error)?;
-    let mut mac = HmacSha256::new_from_slice(&key.bytes).map_err(|_error| integrity_error())?;
+    let mut mac =
+        HmacSha256::new_from_slice(key.bytes.as_slice()).map_err(|_error| integrity_error())?;
     mac.update(&bytes);
     mac.verify_slice(&signature)
         .map_err(|_error| integrity_error())

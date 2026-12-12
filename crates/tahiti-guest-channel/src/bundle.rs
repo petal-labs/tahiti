@@ -6,8 +6,8 @@ use tahiti_protocol::{ProtocolVersion, Validate};
 
 use crate::{EgressIdentity, GuestBinding, GuestChannelError};
 
-/// Maximum encoded guest credential bundle size.
-pub const MAX_BUNDLE_BYTES: usize = 16_384;
+/// Maximum encoded guest credential bundle size, shared with `tahiti-driver-k8s` (#220).
+pub const MAX_BUNDLE_BYTES: usize = tahiti_tls::MAX_GUEST_BUNDLE_BYTES;
 
 /// Credential material delivered to exactly one guest.
 ///
