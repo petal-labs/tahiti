@@ -76,6 +76,10 @@ readonly GUEST_IMAGE="ghcr.io/petal-labs/tahiti-guest@sha256:1111111111111111111
 
 if [[ ! -f "${CA_CERT}" ]]; then
   printf '==> Generating ephemeral local dev mTLS PKI in %s/pki\n' "${DEV_DIR}"
+  # Local dev PKI intentionally stays Ed25519 (fast key generation, compact
+  # 7-day ephemeral certificates, and accepted by rustls/rustls-webpki under
+  # aws-lc-rs—verified in crates/tahiti/tests/dev_pki.rs). Production clusters
+  # pin ECDSA-P384 in deploy/cluster/kubeadm.yaml and tahiti_tls::KEY_ALGORITHM.
   openssl req -x509 -newkey ed25519 -nodes -days 7 \
     -subj "/CN=tahiti-dev-ca" \
     -addext "basicConstraints=critical,CA:TRUE" \

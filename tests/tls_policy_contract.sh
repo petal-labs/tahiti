@@ -85,4 +85,11 @@ assert_contains .github/workflows/ci.yml './scripts/check-tls-features.sh'
 assert_contains docs/development.md './tests/tls_policy_contract.sh'
 assert_contains docs/development.md './scripts/check-tls-features.sh'
 
+# Cluster PKI pins an explicit kubeadm encryptionAlgorithm and provides an
+# etcd Secrets EncryptionConfiguration template (#217).
+assert_file deploy/cluster/kubeadm.yaml
+assert_file deploy/cluster/encryption-config.example.yaml
+assert_contains deploy/cluster/kubeadm.yaml 'encryptionAlgorithm: ECDSA-P384'
+assert_contains deploy/cluster/encryption-config.example.yaml 'kind: EncryptionConfiguration'
+
 printf 'TLS policy contract passed\n'
