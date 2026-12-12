@@ -474,6 +474,82 @@ fn guest_bundle_contains_no_control_plane_credential() {
 }
 
 #[test]
+fn ml_dsa_sized_bundle_passes_size_ceiling_and_oversized_fails_closed() {
+    const {
+        assert!(
+            tahiti_guest_channel::MAX_BUNDLE_BYTES >= 65_536,
+            "MAX_BUNDLE_BYTES must be >= 65_536 for ML-DSA-65/87 4-cert + 2-key bundles"
+        );
+    }
+    let clock = FakeClock::new(NOW_MS);
+    let manager =
+        LeaseManager::open(MemoryStateStore::new(), clock.clone()).expect("manager opens");
+    let owner = owner("tenant-a", "workspace-a", "run-a");
+    let target = LeaseTarget::new("lease-ml-dsa", "sandbox-1").expect("target");
+    manager
+        .acquire(
+            &owner,
+            &LeaseRequest::new("lease-ml-dsa", "sandbox-1", LEASE_MS).expect("request"),
+        )
+        .expect("acquire");
+    let issuer = GuestCredentialIssuer::new(clock).expect("issuer");
+    let (bundle, _credential) = issuer
+        .issue_with(
+            &manager,
+            &owner,
+            &target,
+            tahiti_guest_channel::IssueOptions { egress: true },
+        )
+        .expect("issue")
+        .into_parts();
+
+    // Pad a real issued bundle JSON with trailing JSON whitespace to ~42 KiB
+    // (simulating an ML-DSA-65/87 4-cert + 2-key payload).
+    let mut padded = bundle.to_json().expect("encode");
+    assert!(padded.len() < 42_000);
+    padded.resize(42_000, b' ');
+    let parsed =
+        GuestBundle::from_json(&padded).expect("42 KiB ML-DSA-sized bundle must pass validation");
+    assert_eq!(parsed.binding_name(), bundle.binding_name());
+
+    // Loading a 42 KiB bundle from disk also succeeds, while MAX_BUNDLE_BYTES + 1 fails closed.
+    let dir = TempRoot::new("ml-dsa-bundle");
+    let valid_path = dir.path.join("bundle-42k.json");
+    std::fs::write(&valid_path, &padded).expect("write 42 KiB bundle");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&valid_path, std::fs::Permissions::from_mode(0o400))
+            .expect("chmod 0400");
+    }
+    let loaded = GuestBundle::load(&valid_path).expect("42 KiB bundle file must load");
+    assert_eq!(loaded.binding_name(), bundle.binding_name());
+
+    let mut oversized = bundle.to_json().expect("encode");
+    oversized.resize(tahiti_guest_channel::MAX_BUNDLE_BYTES + 1, b' ');
+    assert_eq!(
+        GuestBundle::from_json(&oversized)
+            .expect_err("oversized bundle must fail closed")
+            .code(),
+        GuestChannelErrorCode::InvalidBundle
+    );
+    let oversized_path = dir.path.join("bundle-oversized.json");
+    std::fs::write(&oversized_path, &oversized).expect("write oversized bundle");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&oversized_path, std::fs::Permissions::from_mode(0o400))
+            .expect("chmod 0400");
+    }
+    assert_eq!(
+        GuestBundle::load(&oversized_path)
+            .expect_err("oversized bundle file must fail closed")
+            .code(),
+        GuestChannelErrorCode::InvalidBundle
+    );
+}
+
+#[test]
 fn guest_refuses_to_start_privileged_or_with_ambient_credentials() {
     let root = TempRoot::new("startup");
     let clean = StartupEnvironment::new(65_532, ["PATH".to_owned()], root.path.clone());

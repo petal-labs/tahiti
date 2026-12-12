@@ -25,13 +25,13 @@ const BUNDLE_KEY: &str = "bundle.json";
 /// The interception authority's certificate, which a guest granted egress
 /// trusts; empty for every other guest (ADR-059).
 const INTERCEPTION_AUTHORITY_KEY: &str = "interception-ca.pem";
-/// The largest interception authority certificate a Secret carries.
-pub const MAX_INTERCEPTION_AUTHORITY_BYTES: usize = 8_192;
+/// The largest interception authority certificate a Secret carries (#220).
+pub const MAX_INTERCEPTION_AUTHORITY_BYTES: usize = tahiti_tls::MAX_INTERCEPTION_AUTHORITY_BYTES;
 /// Readable by its owner, root; the pod's `fsGroup` adds group read, so only
 /// the guest's group can read it, and nothing can write it.
 const BUNDLE_MODE: u16 = 0o400;
-/// The largest bundle a Secret may carry, matching the helper's own limit.
-pub const MAX_GUEST_BUNDLE_BYTES: usize = 16_384;
+/// The largest bundle a Secret may carry, matching the helper's own limit (#220).
+pub const MAX_GUEST_BUNDLE_BYTES: usize = tahiti_tls::MAX_GUEST_BUNDLE_BYTES;
 
 pub(crate) const GUEST_INGRESS_POLICY_NAME: &str = "tahiti-guest-ingress";
 pub(crate) const GUEST_EGRESS_POLICY_NAME: &str = "tahiti-guest-egress";

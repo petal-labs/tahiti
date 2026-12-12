@@ -10,7 +10,9 @@ mod state;
 
 pub use config::{Adr005LocalDevelopment, KubernetesDriverConfig, RuntimeProfile};
 pub use driver::KubernetesSandboxDriver;
-pub use guest::{GUEST_BINARY, GUEST_PORT, MAX_GUEST_BUNDLE_BYTES};
+pub use guest::{
+    GUEST_BINARY, GUEST_PORT, MAX_GUEST_BUNDLE_BYTES, MAX_INTERCEPTION_AUTHORITY_BYTES,
+};
 pub use runtime::{
     InMemoryRuntimeAuditSink, RUNTIME_AUDIT_VERSION, RuntimeAuditDecision, RuntimeAuditError,
     RuntimeAuditEvent, RuntimeAuditSink, RuntimeRefusal,

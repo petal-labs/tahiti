@@ -23,6 +23,20 @@ use rustls::{
 /// post-quantum signature security; ML-DSA readiness is tracked separately.
 pub static KEY_ALGORITHM: &rcgen::SignatureAlgorithm = &rcgen::PKCS_ECDSA_P384_SHA384;
 
+/// Maximum encoded guest credential bundle size (64 KiB).
+///
+/// Sized for post-quantum ML-DSA-65/87 readiness (4 PEM certificates + 2 PEM
+/// private keys ≈ 31–42 KiB) while staying well below Kubernetes' 1 MiB Secret
+/// limit (#220). Shared by `tahiti-guest-channel` and `tahiti-driver-k8s` so
+/// producer and consumer bounds can never drift.
+pub const MAX_GUEST_BUNDLE_BYTES: usize = 65_536;
+
+/// Maximum encoded per-lease egress interception CA certificate size (16 KiB).
+///
+/// Sized for post-quantum ML-DSA-87 CA certificates (~10 KiB PEM) while
+/// staying strictly bounded before parsing (#220).
+pub const MAX_INTERCEPTION_AUTHORITY_BYTES: usize = 16_384;
+
 /// Ordered 256-bit TLS 1.3 cipher suites permitted on internal and mTLS links.
 const INTERNAL_CIPHER_SUITES: [CipherSuite; 2] = [
     CipherSuite::TLS13_AES_256_GCM_SHA384,
