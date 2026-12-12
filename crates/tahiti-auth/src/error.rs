@@ -32,24 +32,8 @@ impl AuthError {
         }
     }
 
-    pub(crate) fn missing_credential() -> Self {
-        Self::new(ErrorCode::MissingCredential)
-    }
-
     pub(crate) fn invalid_identity() -> Self {
         Self::new(ErrorCode::InvalidIdentity)
-    }
-
-    pub(crate) fn expired_identity() -> Self {
-        Self::new(ErrorCode::ExpiredIdentity)
-    }
-
-    pub(crate) fn untrusted_identity() -> Self {
-        Self::new(ErrorCode::UntrustedIdentity)
-    }
-
-    pub(crate) fn forbidden() -> Self {
-        Self::new(ErrorCode::Forbidden)
     }
 
     pub(crate) fn configuration() -> Self {

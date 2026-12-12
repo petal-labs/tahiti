@@ -31,7 +31,7 @@ fi
 # Identity comes from the certificate's SPIFFE URI, never from a header.
 assert_contains "${SRC}/identity.rs" 'spiffe://'
 assert_contains "${SRC}/http.rs" 'UntrustedIdentity'
-if grep -Eq 'AuthMiddleware|RequestMetadata' "${ROOT_DIR}/${SRC}"/*.rs; then
+if grep -Eq 'AuthMiddleware|RequestMetadata|Ed25519Authenticator' "${ROOT_DIR}/${SRC}"/*.rs; then
   fail 'the service accepts bearer or header identity'
 fi
 # The configuration is closed, and no field selects a weaker runtime.
