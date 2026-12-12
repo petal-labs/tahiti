@@ -22,7 +22,9 @@ fn last(fixture: &Fixture) -> EgressAuditEvent {
         .rfind(|event| {
             !matches!(
                 event.decision(),
-                EgressDecision::RequestStarted | EgressDecision::RequestCompleted
+                EgressDecision::UpstreamConnected
+                    | EgressDecision::RequestStarted
+                    | EgressDecision::RequestCompleted
             )
         })
         .expect("event")
@@ -369,7 +371,15 @@ async fn the_upstream_certificate_is_verified_for_the_destination() {
         .await
         .expect_err("unverifiable upstream");
     assert_eq!(error.code(), EgressClientErrorCode::Unavailable);
-    assert_eq!(last(&fixture).decision(), EgressDecision::UpstreamFailed);
+    let event = last(&fixture);
+    assert_eq!(event.decision(), EgressDecision::UpstreamFailed);
+    assert_eq!(
+        event
+            .upstream_tls()
+            .and_then(tahiti_egress::UpstreamTlsTelemetry::failure_reason),
+        Some(tahiti_egress::UpstreamFailureReason::TlsHandshakeFailed),
+        "certificate verification errors must not be misclassified as hybrid handshake failures"
+    );
 }
 
 /// Stores every record except redirect decisions, which fail.

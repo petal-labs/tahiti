@@ -99,11 +99,12 @@ pub struct PreparedEgress {
 }
 
 /// Live-reloadable handle for identity bindings, digest-pinned `allowed_images`,
-/// and per-identity egress rules (#204).
+/// per-identity egress rules, and `egress.upstream_tls` policy (#204, #214).
 #[derive(Clone)]
 pub struct PolicyReloader {
     service: Arc<Service<FileStateStore, SystemClock>>,
     egress_policy: Option<Arc<ReloadableDestinationPolicy>>,
+    egress_proxy: Option<EgressProxy>,
 }
 
 impl fmt::Debug for PolicyReloader {
@@ -113,9 +114,9 @@ impl fmt::Debug for PolicyReloader {
 }
 
 impl PolicyReloader {
-    /// Reloads identity bindings, `allowed_images`, and egress allowlist rules
-    /// from `path`. Any read, parse, or validation error leaves the previous
-    /// valid policy intact.
+    /// Reloads identity bindings, `allowed_images`, egress allowlist rules, and
+    /// `egress.upstream_tls` from `path`. Any read, parse, or validation error
+    /// leaves the previous valid policy intact.
     ///
     /// # Errors
     ///
@@ -153,6 +154,9 @@ impl PolicyReloader {
             }
             None => None,
         };
+        let next_upstream_tls = config
+            .egress()
+            .map_or_default(|settings| settings.upstream_tls().clone());
         // Swap service policy first so operator/workload separation failures
         // leave both the service and egress proxy on their prior policies.
         self.service
@@ -160,6 +164,9 @@ impl PolicyReloader {
             .map_err(|_error| StartupError::Internal)?;
         if let (Some(target), Some(next)) = (&self.egress_policy, next_egress) {
             target.replace(next);
+        }
+        if let Some(proxy) = &self.egress_proxy {
+            proxy.replace_upstream_tls(next_upstream_tls);
         }
         Ok(())
     }
@@ -267,9 +274,9 @@ pub async fn prepare(
             let identity = service
                 .proxy_identity()
                 .map_err(|_error| StartupError::Internal)?;
-            let audit = config
+            let (audit, upstream_tls) = config
                 .egress()
-                .map(|settings| settings.audit().to_owned())
+                .map(|settings| (settings.audit().to_owned(), settings.upstream_tls().clone()))
                 .ok_or(StartupError::Configuration)?;
             let reloadable = Arc::new(ReloadableDestinationPolicy::new(policy));
             let proxy = EgressProxy::with_options(
@@ -277,7 +284,7 @@ pub async fn prepare(
                 service.leases(),
                 Arc::clone(&reloadable) as Arc<dyn DestinationPolicy>,
                 Arc::new(FileEgressAuditSink::new(audit)),
-                ProxyOptions::new(Arc::new(DirectConnector), roots),
+                ProxyOptions::new(Arc::new(DirectConnector), roots).with_upstream_tls(upstream_tls),
                 SystemClock,
             )
             .map_err(|_error| StartupError::Internal)?;
@@ -418,12 +425,14 @@ fn roots(path: &std::path::Path) -> Option<RootCertStore> {
 
 impl Prepared {
     /// Returns a cloneable handle that atomically reloads workload identities,
-    /// `allowed_images`, and egress rules without restarting the service.
+    /// `allowed_images`, egress rules, and `egress.upstream_tls` without
+    /// restarting the service.
     #[must_use]
     pub fn reloader(&self) -> PolicyReloader {
         PolicyReloader {
             service: Arc::clone(&self.service),
             egress_policy: self.egress_policy.as_ref().map(Arc::clone),
+            egress_proxy: self.egress.as_ref().map(|egress| egress.proxy.clone()),
         }
     }
 

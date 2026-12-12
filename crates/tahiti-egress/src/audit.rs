@@ -93,6 +93,9 @@ pub enum EgressDecision {
     /// The grant's lease was released, expired, or replaced.
     InactiveLease,
     MalformedRequest,
+    /// Upstream TLS 1.3 handshake to the pinned address succeeded, carrying
+    /// negotiated key-exchange group and policy override telemetry.
+    UpstreamConnected,
     /// The allowlisted destination's certificate did not verify, or it could
     /// not be reached.
     UpstreamFailed,
@@ -203,6 +206,59 @@ pub enum ProtocolDenial {
     MissingHost,
 }
 
+/// Why connecting or completing TLS to an allowlisted upstream failed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpstreamFailureReason {
+    /// TCP connection to the pinned upstream address failed or timed out.
+    ConnectFailed,
+    /// TLS handshake timed out or was reset/aborted while hybrid key exchange
+    /// (`X25519MLKEM768`) was enabled — candidate for a per-destination
+    /// `classical` override.
+    HybridHandshakeFailed,
+    /// TLS handshake failed (certificate verification, protocol mismatch, or
+    /// classical handshake error).
+    TlsHandshakeFailed,
+}
+
+/// Upstream TLS key-exchange telemetry recorded on [`EgressDecision::UpstreamConnected`]
+/// and [`EgressDecision::UpstreamFailed`] audit events.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct UpstreamTlsTelemetry {
+    pub(crate) kx_policy: &'static str,
+    pub(crate) override_applied: bool,
+    pub(crate) negotiated_kx_group: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) failure_reason: Option<UpstreamFailureReason>,
+}
+
+impl UpstreamTlsTelemetry {
+    /// Effective key-exchange policy (`"hybrid"` or `"classical"`).
+    #[must_use]
+    pub const fn kx_policy(&self) -> &'static str {
+        self.kx_policy
+    }
+
+    /// Whether a per-destination override selected [`Self::kx_policy`].
+    #[must_use]
+    pub const fn override_applied(&self) -> bool {
+        self.override_applied
+    }
+
+    /// Negotiated TLS key-exchange group name (for example `"X25519MLKEM768"`
+    /// or `"X25519"`), or `None` when the handshake did not complete.
+    #[must_use]
+    pub fn negotiated_kx_group(&self) -> Option<&str> {
+        self.negotiated_kx_group.as_deref()
+    }
+
+    /// Failure classification on [`EgressDecision::UpstreamFailed`], if any.
+    #[must_use]
+    pub const fn failure_reason(&self) -> Option<UpstreamFailureReason> {
+        self.failure_reason
+    }
+}
+
 /// One authorization decision. It is recorded before any upstream
 /// connection is made.
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
@@ -217,6 +273,8 @@ pub struct EgressAuditEvent {
     pub(crate) tunnel: Option<u64>,
     pub(crate) request: Option<RequestSummary>,
     pub(crate) quota: Option<QuotaKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) upstream_tls: Option<UpstreamTlsTelemetry>,
     pub(crate) at_unix_ms: u64,
 }
 
@@ -279,6 +337,13 @@ impl EgressAuditEvent {
     #[must_use]
     pub const fn quota(&self) -> Option<QuotaKind> {
         self.quota
+    }
+
+    /// Upstream TLS key-exchange telemetry for [`EgressDecision::UpstreamConnected`]
+    /// and [`EgressDecision::UpstreamFailed`] records.
+    #[must_use]
+    pub const fn upstream_tls(&self) -> Option<&UpstreamTlsTelemetry> {
+        self.upstream_tls.as_ref()
     }
 
     #[must_use]
@@ -412,6 +477,7 @@ mod tests {
             tunnel: None,
             request: None,
             quota: None,
+            upstream_tls: None,
             at_unix_ms,
         }
     }
@@ -485,6 +551,7 @@ mod tests {
                 duration_ms: 9,
             }),
             quota: Some(QuotaKind::Bytes),
+            upstream_tls: None,
             at_unix_ms: 7,
         };
         assert_eq!(

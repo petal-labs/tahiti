@@ -14,8 +14,9 @@ use std::{
 
 use serde::Deserialize;
 use tahiti_auth::IdentityBinding;
-use tahiti_egress::{AllowRule, MAX_RULES};
+use tahiti_egress::{AllowRule, MAX_RULES, UpstreamTlsOverride, UpstreamTlsPolicy};
 use tahiti_manager::MAX_LEASE_DURATION_MS;
+use tahiti_tls::KeyExchangePolicy;
 
 use crate::operator::{MAX_OPERATORS, OperatorBinding};
 
@@ -85,12 +86,49 @@ struct OperatorDocument {
     tenants: Vec<String>,
 }
 
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum UpstreamKx {
+    #[default]
+    Hybrid,
+    Classical,
+}
+
+impl From<UpstreamKx> for KeyExchangePolicy {
+    fn from(kx: UpstreamKx) -> Self {
+        match kx {
+            UpstreamKx::Hybrid => Self::Hybrid,
+            UpstreamKx::Classical => Self::Classical,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpstreamTlsDocument {
+    #[serde(default)]
+    kx: UpstreamKx,
+    #[serde(default)]
+    overrides: Vec<UpstreamTlsOverrideDocument>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpstreamTlsOverrideDocument {
+    host: String,
+    #[serde(default)]
+    ports: Option<Vec<u16>>,
+    kx: UpstreamKx,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EgressDocument {
     listen: SocketAddr,
     roots: PathBuf,
     audit: PathBuf,
+    #[serde(default)]
+    upstream_tls: Option<UpstreamTlsDocument>,
 }
 
 #[derive(Deserialize)]
@@ -165,6 +203,7 @@ pub struct EgressSettings {
     audit: PathBuf,
     rules: Vec<AllowRule>,
     principals: Vec<String>,
+    upstream_tls: UpstreamTlsPolicy,
     advertised: Option<IpAddr>,
 }
 
@@ -193,6 +232,12 @@ impl EgressSettings {
     #[must_use]
     pub fn principals(&self) -> &[String] {
         &self.principals
+    }
+
+    /// Upstream TLS key-exchange policy and per-destination overrides (#214).
+    #[must_use]
+    pub const fn upstream_tls(&self) -> &UpstreamTlsPolicy {
+        &self.upstream_tls
     }
 
     /// Where guests reach the proxy: the address set with
@@ -359,12 +404,17 @@ impl ServiceConfig {
         let (rules, principals) = egress_rules(&document.identities)?;
         let egress = match (document.egress, egress_paths) {
             (Some(egress), Some((roots, audit))) if egress.listen.port() != 0 => {
+                let upstream_tls = match egress.upstream_tls {
+                    Some(doc) => upstream_tls_policy(doc)?,
+                    None => UpstreamTlsPolicy::default(),
+                };
                 Some(EgressSettings {
                     listen: egress.listen,
                     roots,
                     audit,
                     rules,
                     principals,
+                    upstream_tls,
                     advertised: None,
                 })
             }
@@ -637,4 +687,16 @@ fn operator_settings(
 fn namespace(value: String) -> Result<String, ConfigError> {
     tahiti_driver_k8s::KubernetesDriverConfig::new(value.clone()).map_err(|_error| ConfigError)?;
     Ok(value)
+}
+
+fn upstream_tls_policy(document: UpstreamTlsDocument) -> Result<UpstreamTlsPolicy, ConfigError> {
+    let overrides = document
+        .overrides
+        .into_iter()
+        .map(|entry| {
+            UpstreamTlsOverride::new(&entry.host, entry.ports.as_deref(), entry.kx.into())
+                .map_err(|_error| ConfigError)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    UpstreamTlsPolicy::new(document.kx.into(), overrides).map_err(|_error| ConfigError)
 }
