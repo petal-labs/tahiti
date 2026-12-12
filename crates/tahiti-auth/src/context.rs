@@ -90,8 +90,8 @@ impl IdentityBinding {
 
     /// Binds trusted policy identity to a verified credential expiry.
     ///
-    /// This is the integration point for authenticated transports other than
-    /// `AuthMiddleware`; callers must only pass expiry from a verified credential.
+    /// Callers must only pass expiry derived from a cryptographically verified
+    /// mTLS peer certificate.
     ///
     /// # Errors
     ///
@@ -107,10 +107,6 @@ impl IdentityBinding {
             .context
             .clone()
             .with_credential_expiry(expires_at_unix_ms))
-    }
-
-    pub(crate) fn into_context(self) -> AuthorizationContext {
-        self.context
     }
 }
 
@@ -136,7 +132,7 @@ mod tests {
         )
         .expect("fixture binding should be valid");
         assert_eq!(format!("{binding:?}"), "IdentityBinding { redacted: true }");
-        let context = binding.into_context();
+        let context = binding.context();
 
         let rendered = format!("{context:?}");
         assert_eq!(rendered, "AuthorizationContext { redacted: true }");
