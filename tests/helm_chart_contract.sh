@@ -52,7 +52,8 @@ assert_contains deploy/helm/tahiti/templates/configmap.yaml 'include "tahiti.req
 # Deployment hardening invariants match deploy/service/tahiti.yaml.
 for setting in 'replicas: 1' 'type: Recreate' 'runAsNonRoot: true' 'readOnlyRootFilesystem: true' \
   'allowPrivilegeEscalation: false' 'drop: ["ALL"]' 'type: RuntimeDefault' \
-  'key: tahiti.dev/network-baseline' 'operator: DoesNotExist'; do
+  'key: tahiti.dev/network-baseline' 'operator: DoesNotExist' \
+  '"/usr/local/bin/tahiti"'; do
   assert_contains deploy/helm/tahiti/templates/deployment.yaml "${setting}"
 done
 

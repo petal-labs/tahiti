@@ -43,6 +43,8 @@ spec:
         - name: tahiti
           image: {{ $image | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command:
+            - "/usr/local/bin/tahiti"
           args:
             - "--config"
             - "/etc/tahiti/config.json"
